@@ -20,8 +20,7 @@ enum {
 enum {
     BAMM_ARENA_MAIN = 0,
     BAMM_ARENA_NAMED = 1,
-    BAMM_ARENA_SUBARENA = 2,
-    BAMM_ARENA_STORAGE = 3
+    BAMM_ARENA_STORAGE = 2
 };
 
 enum {
@@ -31,23 +30,19 @@ enum {
 };
 
 #define BAMM_MAGIC_STRING UINT64_C(0x42414d4d53545221)
-#define BAMM_CHUNK_DEFAULT (64u * 1024u)
-
-typedef struct bamm_chunk {
-    struct bamm_chunk *next;
-    uint8_t *data;
-    size_t cap;
-    size_t used;
-    size_t map_len;
-} bamm_chunk;
+#define BAMM_ARENA_RESERVE (UINT64_C(16) << 20)
+#define BAMM_COMMIT_BATCH (UINT64_C(64) << 10)
 
 typedef struct bamm_arena {
     bamm_arena_id id;
     int kind;
     int destroying;
     char name[48];
-    bamm_chunk *chunks;
-    bamm_chunk *cur;
+    uint8_t *base;
+    size_t reserve;
+    size_t committed;
+    size_t used;
+    size_t max_align;
     bamm_handle owner;
 } bamm_arena;
 
@@ -57,6 +52,7 @@ typedef struct bamm_handle_entry {
     uint8_t alive;
     uint8_t kind;
     uint8_t pad[2];
+    uint64_t order;
     bamm_arena *arena;
     bamm_arena *storage;
     uint8_t *base;
@@ -78,6 +74,8 @@ typedef struct bamm_context {
     bamm_arena *arena;
     bamm_arena_id id;
     bamm_handle owner;
+    size_t ckpt_used;
+    uint64_t ckpt_order;
 } bamm_context;
 
 typedef struct bamm_string {
@@ -110,8 +108,10 @@ typedef struct bamm_state {
 
     bamm_arena *main_arena;
     bamm_arena_id main_id;
+    uint64_t next_order;
 
-    size_t live_chunk_bytes;
+    size_t live_arena_bytes;
+    size_t live_committed_bytes;
     size_t live_meta_bytes;
 } bamm_state;
 
@@ -212,52 +212,115 @@ static void sys_free(void *p, size_t size) {
     if (munmap(p, n) != 0) bamm_panic("munmap failed");
 }
 
-static bamm_chunk *chunk_new(size_t need, size_t hint) {
-    size_t header = align_up_size(sizeof(bamm_chunk), 64);
-    size_t data_cap = need > hint ? need : hint;
-    size_t total = align_up_size(checked_add(header, data_cap), g.page_size);
-    void *mem = mmap(NULL, total, PROT_READ | PROT_WRITE,
+static uint8_t *arena_map(size_t reserve, size_t align, uintptr_t residue) {
+    if (align <= g.page_size) {
+        void *p = mmap(NULL, reserve, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) bamm_panic("out of memory");
+        return (uint8_t *)p;
+    }
+    size_t total = checked_add(reserve, align);
+    void *raw = mmap(NULL, total, PROT_NONE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) bamm_panic("out of memory");
-    bamm_chunk *c = (bamm_chunk *)mem;
-    c->next = NULL;
-    c->data = (uint8_t *)mem + header;
-    c->cap = total - header;
-    c->used = 0;
-    c->map_len = total;
-    g.live_chunk_bytes += total;
-    return c;
+    if (raw == MAP_FAILED) bamm_panic("out of memory");
+    uintptr_t r = (uintptr_t)raw;
+    uintptr_t off = (residue - (r % align)) & (align - 1);
+    uintptr_t chosen = r + off;
+    if (chosen > r && munmap((void *)r, (size_t)(chosen - r)) != 0)
+        bamm_panic("munmap alignment prefix failed");
+    uintptr_t end = r + total;
+    uintptr_t chosen_end = chosen + reserve;
+    if (chosen_end < end &&
+        munmap((void *)chosen_end, (size_t)(end - chosen_end)) != 0)
+        bamm_panic("munmap alignment suffix failed");
+    return (uint8_t *)chosen;
 }
 
-static void chunk_free(bamm_chunk *c) {
-    BAMM_ASSERT(g.live_chunk_bytes >= c->map_len, "chunk accounting underflow");
-    g.live_chunk_bytes -= c->map_len;
-    if (munmap(c, c->map_len) != 0) bamm_panic("munmap chunk failed");
+static void arena_commit(bamm_arena *a, size_t need) {
+    BAMM_ASSERT(need <= a->reserve, "commit past reservation");
+    if (need <= a->committed) return;
+    size_t batch = BAMM_COMMIT_BATCH;
+    if (batch < g.page_size) batch = g.page_size;
+    size_t target;
+    if (need > SIZE_MAX - (batch - 1)) {
+        target = a->reserve;
+    } else {
+        target = align_up_size(need, batch);
+        if (target < need || target > a->reserve) target = a->reserve;
+    }
+    size_t delta = target - a->committed;
+    if (mprotect(a->base + a->committed, delta,
+                 PROT_READ | PROT_WRITE) != 0)
+        bamm_panic("mprotect arena commit failed");
+    a->committed = target;
+    g.live_committed_bytes += delta;
+}
+
+static void arena_grow(bamm_arena *a, size_t needed) {
+    size_t new_reserve = a->reserve;
+    while (new_reserve < needed) {
+        if (new_reserve > SIZE_MAX / 2) {
+            new_reserve = align_up_size(needed, g.page_size);
+            break;
+        }
+        new_reserve *= 2;
+    }
+    new_reserve = align_up_size(new_reserve, g.page_size);
+    if (new_reserve < needed) bamm_panic("arena reservation overflow");
+
+    size_t align = a->max_align > g.page_size ? a->max_align : g.page_size;
+    uintptr_t residue =
+        align > g.page_size ? ((uintptr_t)a->base % align) : 0;
+    uint8_t *new_base = arena_map(new_reserve, align, residue);
+    size_t copied_pages = align_up_size(a->used, g.page_size);
+    if (copied_pages != 0) {
+        if (mprotect(new_base, copied_pages, PROT_READ | PROT_WRITE) != 0)
+            bamm_panic("mprotect arena grow failed");
+        if (a->used != 0) memmove(new_base, a->base, a->used);
+    }
+    uint8_t *old_base = a->base;
+    size_t old_reserve = a->reserve;
+    size_t old_committed = a->committed;
+    uint32_t high = g.handle_high;
+    for (uint32_t i = 1; i < high; i++) {
+        bamm_handle_entry *e = &g.handles[i];
+        if (e->alive && e->arena == a) {
+            size_t off = (size_t)((uintptr_t)e->base - (uintptr_t)old_base);
+            e->base = new_base + off;
+        }
+    }
+    BAMM_ASSERT(g.live_arena_bytes >= old_reserve,
+                "arena reservation accounting underflow");
+    BAMM_ASSERT(g.live_committed_bytes >= old_committed,
+                "committed accounting underflow");
+    g.live_arena_bytes = g.live_arena_bytes - old_reserve + new_reserve;
+    g.live_committed_bytes = g.live_committed_bytes - old_committed + copied_pages;
+    a->base = new_base;
+    a->reserve = new_reserve;
+    a->committed = copied_pages;
+    if (munmap(old_base, old_reserve) != 0)
+        bamm_panic("munmap old arena failed");
 }
 
 static uint8_t *arena_bump(bamm_arena *a, size_t size, size_t align) {
-    size_t reserve = size ? size : 1;
-    bamm_chunk *c = a->cur;
-    if (c) {
-        uintptr_t base = (uintptr_t)c->data;
-        uintptr_t p = align_up_ptr(base + c->used, align);
+    size_t want = size ? size : 1;
+    if (align > a->max_align) a->max_align = align;
+    for (;;) {
+        uintptr_t base = (uintptr_t)a->base;
+        uintptr_t raw = base + a->used;
+        if (raw < base) bamm_panic("arena address overflow");
+        uintptr_t p = align_up_ptr(raw, align);
+        if (p < raw) bamm_panic("arena address overflow");
         size_t off = (size_t)(p - base);
-        if (off <= c->cap && reserve <= c->cap - off) {
-            c->used = off + reserve;
-            return c->data + off;
+        if (off > a->reserve || want > a->reserve - off) {
+            arena_grow(a, checked_add(off, want));
+            continue;
         }
+        size_t next = off + want;
+        arena_commit(a, align_up_size(next, g.page_size));
+        a->used = next;
+        return a->base + off;
     }
-    size_t hint = a->kind == BAMM_ARENA_STORAGE ? g.page_size : BAMM_CHUNK_DEFAULT;
-    c = chunk_new(checked_add(reserve, align), hint);
-    if (a->cur) a->cur->next = c;
-    else a->chunks = c;
-    a->cur = c;
-    uintptr_t base = (uintptr_t)c->data;
-    uintptr_t p = align_up_ptr(base, align);
-    size_t off = (size_t)(p - base);
-    BAMM_ASSERT(off <= c->cap && reserve <= c->cap - off, "chunk too small");
-    c->used = off + reserve;
-    return c->data + off;
 }
 
 // --- handle table -----------------------------------------------------------
@@ -396,11 +459,20 @@ static void copy_name(char *dst, size_t cap, const char *name) {
 static bamm_arena *arena_new(int kind, const char *name) {
     bamm_arena *a = sys_alloc(sizeof *a);
     memset(a, 0, sizeof *a);
+    size_t reserve = kind == BAMM_ARENA_STORAGE
+                         ? g.page_size
+                         : align_up_size(BAMM_ARENA_RESERVE, g.page_size);
     a->kind = kind;
     a->owner = BAMM_HANDLE_NONE;
     copy_name(a->name, sizeof a->name, name);
+    a->base = arena_map(reserve, g.page_size, 0);
+    a->reserve = reserve;
+    a->committed = 0;
+    a->used = 0;
+    a->max_align = 1;
     a->id = arena_register(a);
     g.live_arenas++;
+    g.live_arena_bytes += reserve;
     if (kind == BAMM_ARENA_STORAGE) g.live_storage_arenas++;
     return a;
 }
@@ -487,14 +559,18 @@ static void arena_destroy(bamm_arena *a) {
         if (g.handles[i].alive && g.handles[i].arena == a)
             invalidate_entry_index(i);
     }
-    bamm_chunk *c = a->chunks;
-    while (c) {
-        bamm_chunk *next = c->next;
-        chunk_free(c);
-        c = next;
-    }
-    a->chunks = NULL;
-    a->cur = NULL;
+    BAMM_ASSERT(g.live_arena_bytes >= a->reserve,
+                "arena reservation accounting underflow");
+    BAMM_ASSERT(g.live_committed_bytes >= a->committed,
+                "committed accounting underflow");
+    g.live_arena_bytes -= a->reserve;
+    g.live_committed_bytes -= a->committed;
+    if (munmap(a->base, a->reserve) != 0)
+        bamm_panic("munmap arena failed");
+    a->base = NULL;
+    a->reserve = 0;
+    a->committed = 0;
+    a->used = 0;
     arena_unregister(a);
     BAMM_ASSERT(g.live_arenas > 0, "arena accounting underflow");
     g.live_arenas--;
@@ -514,6 +590,7 @@ static bamm_handle alloc_entry_in(bamm_arena *a, size_t size, size_t align,
     bamm_handle_entry *e = handle_new_slot(&idx);
     e->alive = 1;
     e->kind = (uint8_t)kind;
+    e->order = ++g.next_order;
     e->arena = a;
     e->storage = NULL;
     e->base = base;
@@ -536,6 +613,23 @@ static bamm_handle alloc_owner_in(bamm_arena *dest, size_t size, size_t align,
     bamm_arena *st = arena_new(BAMM_ARENA_STORAGE, "storage");
     attach_storage(h, st);
     return h;
+}
+
+static void invalidate_handles_after(bamm_arena *a, uint64_t order,
+                                     uint32_t skip_idx) {
+    uint32_t high = g.handle_high;
+    for (uint32_t i = 1; i < high; i++) {
+        bamm_handle_entry *e = &g.handles[i];
+        if (e->alive && e->arena == a && e->order > order && i != skip_idx)
+            invalidate_entry_index(i);
+    }
+}
+
+static void arena_rewind(bamm_arena *a, size_t ckpt_used) {
+    BAMM_ASSERT(a->used >= ckpt_used, "arena rewind past checkpoint");
+    if (a->used > ckpt_used)
+        memset(a->base + ckpt_used, 0, a->used - ckpt_used);
+    a->used = ckpt_used;
 }
 
 // --- public lifecycle, accounting ------------------------------------------
@@ -584,7 +678,8 @@ void bamm_stats_get(bamm_stats *out) {
     out->live_arenas = g.live_arenas;
     out->live_handles = g.live_handles;
     out->live_bytes = g.live_handle_bytes;
-    out->arena_bytes = g.live_chunk_bytes;
+    out->arena_bytes = g.live_arena_bytes;
+    out->committed_bytes = g.live_committed_bytes;
     out->internal_bytes = g.live_meta_bytes;
     out->open_contexts = g.context_len;
     out->storage_arenas = g.live_storage_arenas;
@@ -600,8 +695,7 @@ int bamm_leak_check(bamm_stats *out) {
         if (!g.arena_slots[i].alive) continue;
         bamm_arena *a = g.arena_slots[i].arena;
         if (!a) continue;
-        if (a->kind == BAMM_ARENA_NAMED || a->kind == BAMM_ARENA_SUBARENA)
-            leak = 1;
+        if (a->kind == BAMM_ARENA_NAMED) leak = 1;
         if (a->kind == BAMM_ARENA_STORAGE && a->owner == BAMM_HANDLE_NONE)
             leak = 1;
     }
@@ -623,7 +717,10 @@ int bamm_shutdown(void) {
     BAMM_ASSERT(g.live_arenas == 0, "arenas left after shutdown");
     BAMM_ASSERT(g.live_storage_arenas == 0,
                 "storage arenas left after shutdown");
-    BAMM_ASSERT(g.live_chunk_bytes == 0, "chunks left after shutdown");
+    BAMM_ASSERT(g.live_arena_bytes == 0,
+                "arena reservations left after shutdown");
+    BAMM_ASSERT(g.live_committed_bytes == 0,
+                "committed pages left after shutdown");
     if (g.handles)
         sys_free(g.handles,
                  checked_mul(g.handle_cap, sizeof(bamm_handle_entry)));
@@ -668,19 +765,25 @@ void bamm_arena_close(bamm_arena_id id) {
 
 bamm_arena_id bamm_subarena_open(const char *name) {
     require_init();
-    bamm_arena *a = arena_new(BAMM_ARENA_SUBARENA, name);
+    (void)name;
+    bamm_arena *a = current_target();
+    size_t ckpt_used = a->used;
     context_push(BAMM_CTX_SUBARENA, a, a->id, BAMM_HANDLE_NONE);
+    bamm_context *c = &g.contexts[g.context_len - 1];
+    c->ckpt_used = ckpt_used;
+    c->ckpt_order = g.next_order;
     return a->id;
 }
 
 void bamm_subarena_close(bamm_arena_id id) {
     require_init();
-    bamm_arena *a = arena_required(id, "subarena_close");
     bamm_context *top = context_top();
-    if (!top || top->kind != BAMM_CTX_SUBARENA || top->arena != a)
+    if (!top || top->kind != BAMM_CTX_SUBARENA || top->arena->id != id)
         bamm_panic("subarena_close: not the active subarena");
+    bamm_arena *a = top->arena;
+    invalidate_handles_after(a, top->ckpt_order, 0);
+    arena_rewind(a, top->ckpt_used);
     context_pop();
-    arena_destroy(a);
 }
 
 void bamm_using_open(bamm_handle owner) {
@@ -784,10 +887,12 @@ bamm_handle bamm_copy(bamm_handle src, bamm_arena_id dest) {
     bamm_arena *a = arena_required(dest, "copy");
     size_t size = se->size;
     size_t align = se->align;
-    uint8_t *old_base = se->base;
     bamm_handle out = alloc_entry_in(a, size, align, BAMM_KIND_RAW);
     bamm_handle_entry *oe = entry_required(out, "copy");
-    if (size != 0) memcpy(oe->base, old_base, size);
+    if (size != 0) {
+        bamm_handle_entry *cur = entry_required(src, "copy");
+        memcpy(oe->base, cur->base, size);
+    }
     return out;
 }
 
@@ -798,12 +903,14 @@ bamm_handle bamm_transmute(bamm_handle src, bamm_arena_id dest) {
     size_t size = se->size;
     size_t align = se->align;
     int kind = se->kind;
-    uint8_t *old_base = se->base;
     bamm_arena *storage = se->storage;
     uint32_t old_idx = handle_index(src);
     bamm_handle out = alloc_entry_in(a, size, align, kind);
     bamm_handle_entry *oe = entry_required(out, "transmute");
-    move_bytes(oe->base, old_base, size);
+    if (size != 0) {
+        bamm_handle_entry *cur = entry_required(src, "transmute");
+        move_bytes(oe->base, cur->base, size);
+    }
     oe->storage = storage;
     if (storage) storage->owner = out;
     bamm_handle_entry *old = &g.handles[old_idx];
@@ -822,10 +929,12 @@ bamm_handle bamm_clone(bamm_handle src, bamm_arena_id dest) {
     if (se->kind == BAMM_KIND_RAW) {
         size_t size = se->size;
         size_t align = se->align;
-        uint8_t *old_base = se->base;
         bamm_handle out = alloc_entry_in(a, size, align, BAMM_KIND_RAW);
         bamm_handle_entry *oe = entry_required(out, "clone");
-        if (size != 0) memcpy(oe->base, old_base, size);
+        if (size != 0) {
+            bamm_handle_entry *cur = entry_required(src, "clone");
+            memcpy(oe->base, cur->base, size);
+        }
         return out;
     }
     if (se->kind == BAMM_KIND_STRING) return string_clone(src, a);
@@ -857,30 +966,38 @@ bamm_handle bamm_escape(bamm_handle value) {
     if (!top || top->kind != BAMM_CTX_SUBARENA)
         bamm_panic("escape: not inside a subarena");
     bamm_arena *sub = top->arena;
-    if (se->arena != sub)
+    if (se->arena != sub || se->order <= top->ckpt_order)
         bamm_panic("escape: value is not allocated in the active subarena");
-    bamm_arena *parent = g.context_len >= 2
-                             ? g.contexts[g.context_len - 2].arena
-                             : g.main_arena;
-    if (se->storage && parent == se->storage)
+    if (se->storage && se->storage == sub)
         bamm_panic("escape: parent target is the value's own storage");
     size_t size = se->size;
     size_t align = se->align;
     int kind = se->kind;
-    uint8_t *old_base = se->base;
+    size_t old_off = (size_t)((uintptr_t)se->base - (uintptr_t)sub->base);
     bamm_arena *storage = se->storage;
     uint32_t old_idx = handle_index(value);
-    // Append only the escaped header to the parent's checkpoint, then drop
-    // the subarena wholesale; parent bump ends at checkpoint + header.
-    bamm_handle out = alloc_entry_in(parent, size, align, kind);
+    size_t ckpt_used = top->ckpt_used;
+    size_t old_used = sub->used;
+    BAMM_ASSERT(old_off <= old_used && size <= old_used - old_off,
+                "escaped value outside subarena range");
+    invalidate_handles_after(sub, top->ckpt_order, old_idx);
+
+    // Rewind to the checkpoint before placing the escaped header. The
+    // destination fits inside the old used range, so no growth/syscall.
+    sub->used = ckpt_used;
+    bamm_handle out = alloc_entry_in(sub, size, align, kind);
     bamm_handle_entry *oe = entry_required(out, "escape");
-    move_bytes(oe->base, old_base, size);
+    size_t dest_off = (size_t)((uintptr_t)oe->base - (uintptr_t)sub->base);
+    if (dest_off > ckpt_used)
+        memset(sub->base + ckpt_used, 0, dest_off - ckpt_used);
+    move_bytes(oe->base, sub->base + old_off, size);
+    if (sub->used < old_used)
+        memset(sub->base + sub->used, 0, old_used - sub->used);
     oe->storage = storage;
     if (storage) storage->owner = out;
     g.handles[old_idx].storage = NULL;
     invalidate_entry_index(old_idx);
     context_pop();
-    arena_destroy(sub);
     return out;
 }
 
@@ -1019,10 +1136,12 @@ static bamm_handle string_clone(bamm_handle src, bamm_arena *dest) {
 static bamm_handle string_move_deep(bamm_handle src, bamm_arena *dest) {
     bamm_string *s = string_of(src);
     size_t len = s->len;
-    bamm_handle_entry *de = entry_required(s->data, "transmute/deep: dead backing");
+    bamm_handle data_handle = s->data;
+    bamm_handle_entry *de = entry_required(data_handle, "transmute/deep: dead backing");
     if (de->size < len) bamm_panic("transmute/deep: backing bounds");
     bamm_handle out = string_alloc_in(dest, len);
     if (len != 0) {
+        de = entry_required(data_handle, "transmute/deep: dead backing");
         bamm_string *ns = (bamm_string *)entry_required(out, "transmute/deep")->base;
         bamm_handle_entry *ne = entry_required(ns->data, "transmute/deep");
         move_bytes(ne->base, de->base, len);

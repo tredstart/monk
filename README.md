@@ -8,7 +8,8 @@ specification.
 
 Current runtime supports:
 
-- root `main` arena, named arena scopes, subarenas, and `using` owner storage
+- root `main` arena, named arena scopes, retractable subarena checkpoints, and
+  `using` owner storage
 - owning headers with separate tied storage arenas
 - bounds-checked handles and non-owning slices
 - movement forms `copy`, `clone`, `transmute`, `transmute/deep`, and `escape`
@@ -39,19 +40,30 @@ User-defined owning types are lowered by the compiler using owner/storage
 primitives; `bamm_clone` and `bamm_transmute_deep` directly support plain
 values and `string`.
 
+## Arena backing
+
+Each arena owns one virtual reservation made with `mmap(PROT_NONE)`: 16 MiB
+for `main` and named arenas, one page for an owning value's storage arena.
+Pages are committed on demand in 64 KiB batches with `mprotect`, and the whole
+reservation is released with one `munmap` when the arena closes. If an arena
+outgrows its reservation, a larger reservation is mapped, live handle base
+pointers are rebased, used bytes are copied, and the old mapping is unmapped.
+Subarena open/close/escape only move the bump offset inside the parent arena;
+no mapping syscalls happen there.
+
 ## Leak verification
 
-All runtime memory, both arena chunks and bookkeeping tables, is mapped through
-`mmap` and tracked internally. No external leak checker is required.
+All runtime memory, both arena reservations and bookkeeping tables, is mapped
+through `mmap` and tracked internally. No external leak checker is required.
 
-- `bamm_stats_get` reports live arenas, handles, bytes, mapped bytes, open
-  contexts, tied storage arenas, and orphaned storage arenas.
+- `bamm_stats_get` reports live arenas, handles, bytes, reserved and committed
+  arena bytes, open contexts, tied storage arenas, and orphaned storage arenas.
 - `bamm_leak_check` returns `1` when no open arena/subarena/`using` context,
   named/subarena leak, or orphaned storage arena remains; live handles in
   `main` are not leaks because `main` releases them at shutdown.
 - `bamm_shutdown` returns the clean flag from `bamm_leak_check`, releases all
-  runtime mappings, and asserts that live handles, arenas, chunks, and
-  bookkeeping return to zero.
+  runtime mappings, and asserts that live handles, arenas, reservations,
+  committed pages, and bookkeeping return to zero.
 
 ## Build and test
 

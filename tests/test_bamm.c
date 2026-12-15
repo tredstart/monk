@@ -92,6 +92,92 @@ static void expect_trap(void (*fn)(void), const char *name) {
     }
 }
 
+static void test_reserve_commit(void) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    bamm_stats base;
+    bamm_stats_get(&base);
+    CHECK(base.arena_bytes == (size_t)16 * 1024 * 1024);
+    CHECK(base.committed_bytes == 0);
+
+    bamm_arena_id a = bamm_arena_open("reserve");
+    bamm_stats open;
+    bamm_stats_get(&open);
+    CHECK(open.arena_bytes == base.arena_bytes + (size_t)16 * 1024 * 1024);
+    CHECK(open.committed_bytes == base.committed_bytes);
+
+    bamm_handle h = bamm_alloc(250, 1);
+    bamm_stats allocated;
+    bamm_stats_get(&allocated);
+    CHECK(allocated.arena_bytes == open.arena_bytes);
+    CHECK(allocated.committed_bytes >= base.committed_bytes + page);
+    CHECK(allocated.committed_bytes <= (size_t)16 * 1024 * 1024);
+
+    bamm_arena_id sub = bamm_subarena_open("reserve-sub");
+    CHECK(sub == a);
+    bamm_handle throwaway = bamm_alloc(64, 8);
+    bamm_subarena_close(sub);
+    CHECK(!bamm_handle_is_alive(throwaway));
+    bamm_stats closed_sub;
+    bamm_stats_get(&closed_sub);
+    CHECK(closed_sub.arena_bytes == open.arena_bytes);
+    CHECK(closed_sub.committed_bytes == allocated.committed_bytes);
+
+    bamm_invalidate(h);
+    bamm_arena_close(a);
+    bamm_stats after;
+    bamm_stats_get(&after);
+    CHECK(after.arena_bytes == base.arena_bytes);
+    CHECK(after.committed_bytes == base.committed_bytes);
+    check_clean("reserve_commit");
+}
+
+static void test_growth(void) {
+    bamm_stats before;
+    bamm_stats_get(&before);
+    bamm_arena_id a = bamm_arena_open("growth");
+    bamm_stats open;
+    bamm_stats_get(&open);
+    CHECK(open.arena_bytes == before.arena_bytes + (size_t)16 * 1024 * 1024);
+
+    size_t big = 15u * 1024u * 1024u;
+    bamm_handle anchor = bamm_alloc(big, 65536);
+    CHECK(((uintptr_t)bamm_handle_at(anchor, 0, 0) % 65536) == 0);
+    uint64_t marker = UINT64_C(0xabcdef0123456789);
+    bamm_handle_write(anchor, 0, &marker, sizeof marker);
+    bamm_handle_write(anchor, big - sizeof marker, &marker, sizeof marker);
+
+    bamm_handle push = bamm_alloc(2u * 1024u * 1024u, 8);
+    CHECK(bamm_handle_is_alive(anchor));
+    CHECK(bamm_handle_is_alive(push));
+    CHECK(((uintptr_t)bamm_handle_at(anchor, 0, 0) % 65536) == 0);
+    uint64_t got = 0;
+    bamm_handle_read(anchor, 0, &got, sizeof got);
+    CHECK(got == marker);
+    got = 0;
+    bamm_handle_read(anchor, big - sizeof marker, &got, sizeof got);
+    CHECK(got == marker);
+
+    bamm_stats grown;
+    bamm_stats_get(&grown);
+    CHECK(grown.arena_bytes == open.arena_bytes + (size_t)16 * 1024 * 1024);
+    CHECK(grown.committed_bytes >= open.committed_bytes + big);
+
+    uint64_t push_marker = UINT64_C(0x13579bdf2468ace0);
+    bamm_handle_write(push, 0, &push_marker, sizeof push_marker);
+    got = 0;
+    bamm_handle_read(push, 0, &got, sizeof got);
+    CHECK(got == push_marker);
+
+    bamm_invalidate(anchor);
+    bamm_invalidate(push);
+    bamm_arena_close(a);
+    bamm_stats after;
+    bamm_stats_get(&after);
+    CHECK(after.arena_bytes == before.arena_bytes);
+    CHECK(after.committed_bytes == before.committed_bytes);
+    check_clean("growth");
+}
+
 static void test_handles(void) {
     CHECK(!bamm_handle_is_alive(BAMM_HANDLE_NONE));
     bamm_handle h = bamm_alloc(16, 8);
@@ -152,6 +238,54 @@ static void test_escape_retract(void) {
     bamm_invalidate(moved);
     bamm_invalidate(after);
     check_clean("escape_retract");
+}
+
+static void test_subarena_inline(void) {
+    bamm_arena_id parent = bamm_current_arena();
+    bamm_stats before;
+    bamm_stats_get(&before);
+    bamm_handle anchor = bamm_alloc(16, 8);
+    uint8_t *anchor_p = bamm_handle_at(anchor, 0, 0);
+
+    bamm_arena_id outer_id = bamm_subarena_open("outer");
+    CHECK(outer_id == parent);
+    CHECK(bamm_current_arena() == parent);
+    bamm_stats open_stats;
+    bamm_stats_get(&open_stats);
+    CHECK(open_stats.live_arenas == before.live_arenas);
+    CHECK(open_stats.open_contexts == 1);
+    bamm_handle outer = bamm_alloc(16, 8);
+    uint8_t *outer_p = bamm_handle_at(outer, 0, 0);
+    CHECK(outer_p == anchor_p + 16);
+    bamm_handle outer_dead = bamm_alloc(16, 8);
+
+    bamm_subarena_open("inner");
+    bamm_handle inner = bamm_alloc(16, 8);
+    uint8_t *inner_p = bamm_handle_at(inner, 0, 0);
+    CHECK(inner_p == anchor_p + 48);
+    bamm_handle moved = bamm_escape(inner);
+    CHECK(!bamm_handle_is_alive(inner));
+    CHECK(bamm_handle_is_alive(outer));
+    CHECK(bamm_handle_is_alive(outer_dead));
+    CHECK(bamm_handle_is_alive(moved));
+    CHECK(bamm_handle_at(moved, 0, 0) == (void *)inner_p);
+    CHECK(bamm_current_arena() == parent);
+
+    bamm_handle after_inner = bamm_alloc(8, 8);
+    CHECK((uint8_t *)bamm_handle_at(after_inner, 0, 0) == inner_p + 16);
+    bamm_subarena_close(outer_id);
+    CHECK(!bamm_handle_is_alive(outer));
+    CHECK(!bamm_handle_is_alive(outer_dead));
+    CHECK(!bamm_handle_is_alive(moved));
+    CHECK(!bamm_handle_is_alive(after_inner));
+    CHECK(bamm_handle_is_alive(anchor));
+    CHECK(bamm_current_arena() == parent);
+
+    bamm_handle reused = bamm_alloc(16, 8);
+    CHECK(bamm_handle_at(reused, 0, 0) == (void *)outer_p);
+    bamm_invalidate(anchor);
+    bamm_invalidate(reused);
+    check_clean("subarena_inline");
 }
 
 static void test_arena_scopes(void) {
@@ -309,6 +443,42 @@ static void test_owning_storage(void) {
     bamm_using_close();
     CHECK(bamm_leak_check(NULL) == 1);
     bamm_invalidate(owner3);
+
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    bamm_stats storage_base;
+    bamm_stats_get(&storage_base);
+    bamm_handle grow_owner = bamm_alloc_owner(8, 8);
+    bamm_arena_id grow_storage = bamm_owner_storage(grow_owner);
+    bamm_stats storage_owned;
+    bamm_stats_get(&storage_owned);
+    CHECK(storage_owned.arena_bytes == storage_base.arena_bytes + page);
+
+    bamm_handle fill = bamm_alloc_in(grow_storage, page - 16, 8);
+    bamm_handle src = bamm_alloc_in(grow_storage, 16, 8);
+    uint64_t fill_marker = UINT64_C(0x1111222233334444);
+    uint64_t src_marker = UINT64_C(0x5555666677778888);
+    bamm_handle_write(fill, 0, &fill_marker, sizeof fill_marker);
+    bamm_handle_write(src, 0, &src_marker, sizeof src_marker);
+    bamm_handle moved = bamm_transmute(src, grow_storage);
+    CHECK(!bamm_handle_is_alive(src));
+    CHECK(bamm_handle_is_alive(moved));
+    CHECK(bamm_handle_is_alive(fill));
+    uint64_t got = 0;
+    bamm_handle_read(moved, 0, &got, sizeof got);
+    CHECK(got == src_marker);
+    got = 0;
+    bamm_handle_read(fill, 0, &got, sizeof got);
+    CHECK(got == fill_marker);
+    bamm_stats storage_grown;
+    bamm_stats_get(&storage_grown);
+    CHECK(storage_grown.arena_bytes == storage_owned.arena_bytes + page);
+
+    bamm_invalidate(moved);
+    bamm_invalidate(fill);
+    bamm_invalidate(grow_owner);
+    bamm_stats storage_done;
+    bamm_stats_get(&storage_done);
+    CHECK(storage_done.arena_bytes == storage_base.arena_bytes);
     check_clean("owning_storage");
 }
 
@@ -501,8 +671,11 @@ int main(int argc, char **argv) {
     CHECK(baseline.live_arenas == 1);
     CHECK(baseline.live_handles == 0);
 
+    test_reserve_commit();
     test_handles();
     test_escape_retract();
+    test_growth();
+    test_subarena_inline();
     test_arena_scopes();
     test_subarena_and_escape();
     test_owning_storage();

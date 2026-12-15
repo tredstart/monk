@@ -39,7 +39,8 @@ typedef struct bamm_stats {
     size_t live_arenas;      // all live arenas, including main and storage
     size_t live_handles;     // live handle slots
     size_t live_bytes;       // live handle payload bytes
-    size_t arena_bytes;      // mapped bytes held by live arena chunks
+    size_t arena_bytes;      // reserved virtual bytes held by live arenas
+    size_t committed_bytes;  // committed writable arena bytes
     size_t internal_bytes;   // mapped bytes held by runtime bookkeeping
     size_t open_contexts;    // open arena/subarena/using scopes
     size_t storage_arenas;   // live owner-tied storage arenas
@@ -62,12 +63,14 @@ bamm_arena_id bamm_current_arena(void);
 bamm_arena_id bamm_arena_open(const char *name);
 void bamm_arena_close(bamm_arena_id id);
 
-// Named subarena: retractable region nested in the current target.
+// Named subarena: retractable checkpoint in the current target arena.
+// No new arena is created; open returns the containing arena id and close
+// rewinds only that arena's bump state and invalidates later handles.
 bamm_arena_id bamm_subarena_open(const char *name);
 void bamm_subarena_close(bamm_arena_id id);
 
-// Pops the innermost subarena, moves the value header to the parent context,
-// retracts the rest, and returns the value in the parent context.
+// Pops the innermost subarena, moves the value header to the subarena's
+// checkpoint, retracts the rest, and returns the value in the parent context.
 // Owning storage survives because it belongs to the header, not the subarena.
 // Only one escape per subarena; a second call finds no active subarena.
 bamm_handle bamm_escape(bamm_handle value);
