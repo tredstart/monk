@@ -1,8 +1,17 @@
-# monk runtime
+# monk
 
-Runtime for Monk's Bolt Action Memory Model (BAMM), exposing a C ABI for QBE
-generated code. See `/home/salty/projects/monk-tour/bamm.md` for the language
-specification.
+Compiler front end and runtime for Monk. The runtime implements the Bolt
+Action Memory Model (BAMM) and exposes a C ABI for QBE generated code. See
+`/home/salty/projects/monk-tour/bamm.md` for the language specification.
+
+## Compiler front end
+
+The Rust crate in `src/` lexes and parses Monk. `monk <file.mk>` parses one
+source file and reports the top-level item count or the first syntax error.
+The parser keeps spans on every item, statement, expression, type, and pattern.
+
+Identifiers are symbols: uppercase letters and punctuation are allowed.
+Keywords are lowercase and are recognized by the parser in context.
 
 ## Scope
 
@@ -71,6 +80,10 @@ through `mmap` and tracked internally. No external leak checker is required.
 ## Build and test
 
 ```sh
+cargo test
+cargo run -- tests/fixtures/tour.mk
+
 make test
 make test-sanitize
+make test-compiler
 ```

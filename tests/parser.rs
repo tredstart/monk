@@ -1,0 +1,239 @@
+use monk::{ExprKind, ItemKind, PatternKind, StmtKind, TypeBody, TypeExprKind, parse};
+
+fn item<'a>(program: &'a monk::Program, name: &str) -> &'a ItemKind {
+    program
+        .items
+        .iter()
+        .map(|item| &item.kind)
+        .find(|kind| match kind {
+            ItemKind::Let { name: item, .. }
+            | ItemKind::Fn { name: item, .. }
+            | ItemKind::Type {
+                head: monk::TypeHead { name: item, .. },
+                ..
+            }
+            | ItemKind::Union {
+                head: monk::TypeHead { name: item, .. },
+                ..
+            }
+            | ItemKind::Enum {
+                head: monk::TypeHead { name: item, .. },
+                ..
+            } => item == name,
+            ItemKind::Import(_) => false,
+        })
+        .unwrap()
+}
+
+#[test]
+fn parses_tour() {
+    let program = parse(include_str!("fixtures/tour.mk")).unwrap();
+    assert_eq!(program.items.len(), 78);
+    assert!(matches!(item(&program, "app-name"), ItemKind::Let { .. }));
+    assert!(matches!(item(&program, "answer"), ItemKind::Fn { .. }));
+    assert!(matches!(item(&program, "shape"), ItemKind::Union { .. }));
+    assert!(matches!(item(&program, "color"), ItemKind::Enum { .. }));
+    assert!(matches!(item(&program, "point"), ItemKind::Type { .. }));
+}
+
+#[test]
+fn parses_json_examples() {
+    for source in [
+        include_str!("fixtures/json/value.mk"),
+        include_str!("fixtures/json/lexer.mk"),
+        include_str!("fixtures/json/parse.mk"),
+        include_str!("fixtures/json/emit.mk"),
+        include_str!("fixtures/text.mk"),
+    ] {
+        parse(source).unwrap();
+    }
+}
+
+#[test]
+fn union_variants_may_omit_payloads() {
+    let program = parse(include_str!("fixtures/json/value.mk")).unwrap();
+    let ItemKind::Union { variants, .. } = item(&program, "json-value") else {
+        panic!("json-value should be a union");
+    };
+    assert!(
+        variants
+            .iter()
+            .any(|variant| variant.name == "null" && variant.payload.is_none())
+    );
+    assert!(
+        variants
+            .iter()
+            .any(|variant| variant.name == "boolean" && variant.payload.is_some())
+    );
+}
+
+#[test]
+fn immutable_top_level_values_are_lets() {
+    let program = parse("answer = 42\nmain = answer end\n").unwrap();
+    assert!(matches!(
+        program.items[0].kind,
+        ItemKind::Let { ref name, .. } if name == "answer"
+    ));
+    assert!(matches!(
+        program.items[1].kind,
+        ItemKind::Fn { ref name, .. } if name == "main"
+    ));
+}
+
+#[test]
+fn else_if_is_one_chain() {
+    let program = parse(
+        "f x =\n    if (> x 0)\n        x\n    else if (= x 0)\n        1\n    else\n        2\n    end\nend\n",
+    )
+    .unwrap();
+    let ItemKind::Fn { body, .. } = &program.items[0].kind else {
+        panic!("f should be a function");
+    };
+    let StmtKind::Expr(expr) = &body.stmts[0].kind else {
+        panic!("if should be an expression");
+    };
+    let ExprKind::If {
+        branches,
+        otherwise,
+    } = &expr.kind
+    else {
+        panic!("expected if");
+    };
+    assert_eq!(branches.len(), 2);
+    assert!(otherwise.is_some());
+}
+
+#[test]
+fn nested_match_patterns_and_slices() {
+    let program = parse(
+        "f tok s =\n    match tok\n    .punct .lbrace\n        s[1:3]\n    .word\n        s[0]\n    end\nend\n",
+    )
+    .unwrap();
+    let ItemKind::Fn { body, .. } = &program.items[0].kind else {
+        panic!("f should be a function");
+    };
+    let StmtKind::Expr(expr) = &body.stmts[0].kind else {
+        panic!("match should be an expression");
+    };
+    let ExprKind::Match { arms, .. } = &expr.kind else {
+        panic!("expected match");
+    };
+    let PatternKind::Variant { name, fields } = &arms[0].pattern.kind else {
+        panic!("expected variant pattern");
+    };
+    assert_eq!(name, "punct");
+    assert!(matches!(
+        &fields[0].kind,
+        PatternKind::Variant { name, .. } if name == "lbrace"
+    ));
+    let StmtKind::Expr(slice) = &arms[0].body.stmts[0].kind else {
+        panic!("expected slice expression");
+    };
+    assert!(matches!(slice.kind, ExprKind::Slice { .. }));
+}
+
+#[test]
+fn closures_and_or_fail() {
+    let program =
+        parse("f x =\n    scale := (fn y = (* y x) end)\n    (scale x) or fail\nend\n").unwrap();
+    let ItemKind::Fn { body, .. } = &program.items[0].kind else {
+        panic!("f should be a function");
+    };
+    let StmtKind::Let { value, .. } = &body.stmts[0].kind else {
+        panic!("scale should be a binding");
+    };
+    assert!(matches!(value.kind, ExprKind::Fn { .. }));
+    let StmtKind::Expr(expr) = &body.stmts[1].kind else {
+        panic!("or should be an expression");
+    };
+    assert!(matches!(expr.kind, ExprKind::Or { .. }));
+}
+
+#[test]
+fn types_slices_and_function_types() {
+    let program = parse(
+        "type (owning map k v) =\n    keys []k\n    values []v\nend\n\ntype handler =\n    fn (pair i32 i32) void\nend\n",
+    )
+    .unwrap();
+    let ItemKind::Type { head, body } = &program.items[0].kind else {
+        panic!("map should be a type");
+    };
+    assert!(head.owning);
+    assert_eq!(head.params, ["k", "v"]);
+    let TypeBody::Fields(fields) = body else {
+        panic!("map should have fields");
+    };
+    assert!(matches!(fields[0].ty.kind, TypeExprKind::Slice(_)));
+    let ItemKind::Type { body, .. } = &program.items[1].kind else {
+        panic!("handler should be a type");
+    };
+    assert!(matches!(body, TypeBody::Fn { .. }));
+}
+
+#[test]
+fn mutable_bindings_and_assignments() {
+    let program = parse("f =\n    mut i := 0\n    i = (+ i 1)\nend\n").unwrap();
+    let ItemKind::Fn { body, .. } = &program.items[0].kind else {
+        panic!("f should be a function");
+    };
+    assert!(matches!(
+        &body.stmts[0].kind,
+        StmtKind::Let { mutable: true, .. }
+    ));
+    assert!(matches!(&body.stmts[1].kind, StmtKind::Assign { .. }));
+}
+
+#[test]
+fn arena_subarena_and_using_blocks() {
+    let program = parse(
+        "f =\n    arena local\n        x := 1\n    end\n    subarena scratch\n        y := 2\n    end\n    using p\n        z := 3\n    end\nend\n",
+    )
+    .unwrap();
+    let ItemKind::Fn { body, .. } = &program.items[0].kind else {
+        panic!("f should be a function");
+    };
+    let kinds: Vec<_> = body
+        .stmts
+        .iter()
+        .map(|stmt| match &stmt.kind {
+            StmtKind::Expr(expr) => &expr.kind,
+            _ => panic!("expected expression statement"),
+        })
+        .collect();
+    assert!(matches!(kinds[0], ExprKind::Arena { name: Some(name), .. } if name == "local"));
+    assert!(matches!(kinds[1], ExprKind::Subarena { name: Some(name), .. } if name == "scratch"));
+    assert!(matches!(kinds[2], ExprKind::Using { .. }));
+}
+
+#[test]
+fn variants_work_bare_and_in_parens() {
+    let program = parse("f =\n    .some 1\nend\ng =\n    (.none)\nend\n").unwrap();
+    let ItemKind::Fn { body, .. } = &program.items[0].kind else {
+        panic!("f should be a function");
+    };
+    let StmtKind::Expr(expr) = &body.stmts[0].kind else {
+        panic!("variant should be an expression");
+    };
+    let ExprKind::Variant { name, payload } = &expr.kind else {
+        panic!("expected variant");
+    };
+    assert_eq!(name, "some");
+    assert_eq!(payload.len(), 1);
+
+    let ItemKind::Fn { body, .. } = &program.items[1].kind else {
+        panic!("g should be a function");
+    };
+    let StmtKind::Expr(expr) = &body.stmts[0].kind else {
+        panic!("variant should be an expression");
+    };
+    assert!(matches!(
+        &expr.kind,
+        ExprKind::Variant { name, payload } if name == "none" && payload.is_empty()
+    ));
+}
+
+#[test]
+fn missing_end_reports_a_parse_error() {
+    let error = parse("f =\n    1\n").unwrap_err();
+    assert_eq!(error.span.line, 3);
+}
