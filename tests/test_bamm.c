@@ -118,6 +118,42 @@ static void test_handles(void) {
     check_clean("handles");
 }
 
+static void test_escape_retract(void) {
+    bamm_handle before = bamm_alloc(16, 8);
+    uint8_t *before_p = bamm_handle_at(before, 0, 0);
+    bamm_stats before_stats;
+    bamm_stats_get(&before_stats);
+
+    bamm_arena_id sub = bamm_subarena_open("retract");
+    CHECK(bamm_current_arena() == sub);
+    bamm_handle throwaway = bamm_alloc(256, 8);
+    bamm_handle escaping = bamm_alloc(24, 8);
+    uint64_t marker = UINT64_C(0xfeedface12345678);
+    bamm_handle_write(escaping, 0, &marker, sizeof marker);
+
+    bamm_handle moved = bamm_escape(escaping);
+    uint8_t *moved_p = bamm_handle_at(moved, 0, 0);
+    CHECK(bamm_current_arena() == bamm_main_arena());
+    CHECK(!bamm_handle_is_alive(escaping));
+    CHECK(!bamm_handle_is_alive(throwaway));
+    CHECK(moved_p == before_p + 16);
+    uint64_t got = 0;
+    bamm_handle_read(moved, 0, &got, sizeof got);
+    CHECK(got == marker);
+
+    bamm_handle after = bamm_alloc(8, 8);
+    CHECK((uint8_t *)bamm_handle_at(after, 0, 0) == moved_p + 24);
+    bamm_stats after_stats;
+    bamm_stats_get(&after_stats);
+    CHECK(after_stats.live_arenas == 1);
+    CHECK(after_stats.arena_bytes == before_stats.arena_bytes);
+    CHECK(after_stats.live_handles == 3);
+    bamm_invalidate(before);
+    bamm_invalidate(moved);
+    bamm_invalidate(after);
+    check_clean("escape_retract");
+}
+
 static void test_arena_scopes(void) {
     bamm_arena_id main_id = bamm_main_arena();
     CHECK(bamm_current_arena() == main_id);
@@ -466,6 +502,7 @@ int main(int argc, char **argv) {
     CHECK(baseline.live_handles == 0);
 
     test_handles();
+    test_escape_retract();
     test_arena_scopes();
     test_subarena_and_escape();
     test_owning_storage();

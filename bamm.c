@@ -870,6 +870,8 @@ bamm_handle bamm_escape(bamm_handle value) {
     uint8_t *old_base = se->base;
     bamm_arena *storage = se->storage;
     uint32_t old_idx = handle_index(value);
+    // Append only the escaped header to the parent's checkpoint, then drop
+    // the subarena wholesale; parent bump ends at checkpoint + header.
     bamm_handle out = alloc_entry_in(parent, size, align, kind);
     bamm_handle_entry *oe = entry_required(out, "escape");
     move_bytes(oe->base, old_base, size);
