@@ -1,0 +1,145 @@
+#ifndef BAMM_H
+#define BAMM_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+// Bolt Action Memory Model runtime, QBE-facing API.
+// All exported functions take and return scalars or pointers. No structs
+// cross the ABI by value, so QBE calls these directly with `w`/`l` values.
+// Handles and arena ids are opaque 64-bit scalars; zero is never valid.
+
+typedef uint64_t bamm_handle;
+typedef uint64_t bamm_arena_id;
+
+#define BAMM_HANDLE_NONE ((bamm_handle)0)
+#define BAMM_ARENA_NONE ((bamm_arena_id)0)
+
+// Non-owning slice: backing allocation handle, offset, length.
+// Representation is internal; source uses (len s), s[i], and s[a:b].
+typedef struct bamm_slice {
+    bamm_handle storage;
+    size_t offset;
+    size_t len;
+} bamm_slice;
+
+// --- lifecycle, accounting, leak verification ------------------------------
+
+extern int bamm_argc;
+extern char **bamm_argv;
+
+void bamm_init(int argc, char **argv);
+
+// Returns 1 when no unclosed arena/subarena/using context, leaked named arena,
+// or orphaned owning storage was found before cleanup; 0 otherwise.
+// Shutdown still releases everything, then verifies all internal maps are gone.
+int bamm_shutdown(void);
+
+typedef struct bamm_stats {
+    size_t live_arenas;      // all live arenas, including main and storage
+    size_t live_handles;     // live handle slots
+    size_t live_bytes;       // live handle payload bytes
+    size_t arena_bytes;      // mapped bytes held by live arena chunks
+    size_t internal_bytes;   // mapped bytes held by runtime bookkeeping
+    size_t open_contexts;    // open arena/subarena/using scopes
+    size_t storage_arenas;   // live owner-tied storage arenas
+    size_t orphan_storages;  // storage arenas with no owning handle
+} bamm_stats;
+
+void bamm_stats_get(bamm_stats *out);
+
+// 1 = clean, 0 = leak. Fills out when non-null.
+// Live handles and their storage in main are not leaks: main releases them
+// wholesale at shutdown. Open scopes and named/storage arenas are.
+int bamm_leak_check(bamm_stats *out);
+
+// --- arenas, subarenas, using ----------------------------------------------
+
+bamm_arena_id bamm_main_arena(void);
+bamm_arena_id bamm_current_arena(void);
+
+// Named full arena: opens a lexical scope and selects it as allocation target.
+bamm_arena_id bamm_arena_open(const char *name);
+void bamm_arena_close(bamm_arena_id id);
+
+// Named subarena: retractable region nested in the current target.
+bamm_arena_id bamm_subarena_open(const char *name);
+void bamm_subarena_close(bamm_arena_id id);
+
+// Pops the innermost subarena, moves the value header to the parent context,
+// retracts the rest, and returns the value in the parent context.
+// Owning storage survives because it belongs to the header, not the subarena.
+// Only one escape per subarena; a second call finds no active subarena.
+bamm_handle bamm_escape(bamm_handle value);
+
+// Selects an owning value's storage arena for subsequent allocations.
+void bamm_using_open(bamm_handle owner);
+void bamm_using_close(void);
+
+// Storage arena tied to an owning header, or BAMM_ARENA_NONE.
+bamm_arena_id bamm_owner_storage(bamm_handle owner);
+
+// --- handles and bounds-checked access -------------------------------------
+
+// Allocate a plain header in the current target.
+bamm_handle bamm_alloc(size_t size, size_t align);
+
+// Allocate an owning header in the current target plus tied storage arena.
+bamm_handle bamm_alloc_owner(size_t size, size_t align);
+
+// Explicit destinations used by movement lowering and generated clone code.
+bamm_handle bamm_alloc_in(bamm_arena_id dest, size_t size, size_t align);
+bamm_handle bamm_alloc_owner_in(bamm_arena_id dest, size_t size, size_t align);
+
+int bamm_handle_is_alive(bamm_handle h);
+size_t bamm_handle_size(bamm_handle h);
+
+// Bounds-checked access. Panics on dead handles or out-of-range access.
+void *bamm_handle_at(bamm_handle h, size_t offset, size_t len);
+void bamm_handle_read(bamm_handle h, size_t offset, void *out, size_t len);
+void bamm_handle_write(bamm_handle h, size_t offset, const void *in, size_t len);
+
+// --- movement forms ---------------------------------------------------------
+
+// copy: flat shallow copy, non-owning only. Panics on owning values and
+// suggests clone in the diagnostic.
+bamm_handle bamm_copy(bamm_handle src, bamm_arena_id dest);
+
+// clone: deep copy. Runtime handles plain values and string. User owning
+// types are lowered by the compiler with alloc_owner_in and field-wise
+// copy/move calls, because only the compiler knows their layout.
+bamm_handle bamm_clone(bamm_handle src, bamm_arena_id dest);
+
+// transmute: shallow header move into dest; source handle dies. An owning
+// header's tied storage travels with the header; embedded handle fields stay
+// pointing at their original storage.
+bamm_handle bamm_transmute(bamm_handle src, bamm_arena_id dest);
+
+// transmute/deep: move the full owning graph into dest; source dies.
+// Runtime handles plain values and string; user owning types are lowered.
+bamm_handle bamm_transmute_deep(bamm_handle src, bamm_arena_id dest);
+
+// invalidate: ends a value's life and marks its memory free to compact.
+// It is not drop and does not free the arena. It is not shallow: storage
+// held through the handle is invalidated/dead with it, including nested
+// owning handles destroyed when the storage arena is torn down.
+// In this runtime compaction is not implemented; holes are reclaimed when
+// the containing arena closes.
+void bamm_invalidate(bamm_handle h);
+
+// --- built-in string --------------------------------------------------------
+
+bamm_handle bamm_string_new(const void *bytes, size_t len);
+size_t bamm_string_len(bamm_handle s);
+void bamm_string_bytes(bamm_handle s, bamm_slice *out);
+
+// --- non-owning slices ------------------------------------------------------
+
+// Covers the whole backing allocation (length = size / elem_size).
+void bamm_slice_all(bamm_handle storage, size_t elem_size, bamm_slice *out);
+void bamm_slice_sub(const bamm_slice *s, size_t start, size_t end, bamm_slice *out);
+size_t bamm_slice_len(const bamm_slice *s);
+void *bamm_slice_at(const bamm_slice *s, size_t elem_size, size_t index);
+void bamm_slice_copy(const bamm_slice *dst, const bamm_slice *src, size_t elem_size);
+
+#endif // BAMM_H
