@@ -31,7 +31,10 @@ cross the ABI; predicate results are `int` (`0` or `1`).
 
 Handles and arena ids are opaque 64-bit integers; zero is never valid.
 Allocation targets are selected through open arena/subarena/`using` contexts or
-passed explicitly as destination arena ids to the movement forms.
+passed explicitly as destination arena ids to the movement forms. Raw pointers
+returned by `bamm_handle_at`/`bamm_slice_at` are transient ABI values for the
+immediate access; generated code must not keep them live across calls that may
+grow or compact an arena.
 
 Movement paths copy bytes to their fresh destination with `memmove` and
 invalidate the source handle. `copy` and `clone` remain byte copies by

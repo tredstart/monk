@@ -98,6 +98,7 @@ int bamm_handle_is_alive(bamm_handle h);
 size_t bamm_handle_size(bamm_handle h);
 
 // Bounds-checked access. Panics on dead handles or out-of-range access.
+// Returned pointers are transient: reload after calls that may grow/compact.
 void *bamm_handle_at(bamm_handle h, size_t offset, size_t len);
 void bamm_handle_read(bamm_handle h, size_t offset, void *out, size_t len);
 void bamm_handle_write(bamm_handle h, size_t offset, const void *in, size_t len);
