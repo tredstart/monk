@@ -4,25 +4,22 @@
 // sections are topic-ordered; the last section is the entry point.
 //
 // conventions:
-//   - modules are files; import binds the module name
 //   - top-level immutable values are constants
 //   - calls are parenthesized
 //   - definitions are `name params = ... end`
 //   - blocks close with bare `end`
 //   - indentation is visual only; the parser never uses it for scope
 
-import core/io
-
 app-name = "monk-tour"
 max-depth = 128
-initial-capacity = 8
+default-count = 8
+initial-points = 2
 
 // ---------------------------------------------------------------------------
-// 1. modules, constants, comments
+// 1. constants and comments
 // ---------------------------------------------------------------------------
 //
-// `import core/io` binds `io`.
-// a module is a file. top-level immutable values are constants.
+// top-level immutable values are constants.
 // `//` is the only comment form. `--@` is an annotation, not a comment.
 
 // ---------------------------------------------------------------------------
@@ -46,6 +43,7 @@ end
 // []T is a built-in non-owning slice: a handle plus a length.
 // source uses `(len s)`, `s[i]`, and `s[a:b]`; the fields are not exposed.
 // `(new T n)` allocates an array of n values; the binder is a []T.
+// text is []u8.
 --@ []u8
 sample-bytes =
     mut bytes := (new u8 4)
@@ -54,26 +52,6 @@ sample-bytes =
     bytes[2] = 'n'
     bytes[3] = 'k'
     bytes
-end
-
-// string is a built-in owning type; it is not a slice.
-//   type (owning string) =
-//       bytes []u8
-//   end
-// `(copy-bytes dest src)` copies every byte of src; dest must be at least as long.
---@ []u8 string
-string-copy bytes =
-    mut s := (new string)
-    using s
-        s.bytes = (new u8 (len bytes))
-        (copy-bytes s.bytes bytes)
-    end
-    s
-end
-
---@ string
-sample-string =
-    (string-copy "monk")
 end
 
 --@ bool
@@ -92,6 +70,12 @@ end
 --@ i32
 sample-length =
     (len (sample-bytes))
+end
+
+--@ []u8
+middle-bytes =
+    bytes := (sample-bytes)
+    bytes[1:3]
 end
 
 // ---------------------------------------------------------------------------
@@ -126,11 +110,8 @@ pair-new a b =
 end
 
 // ownership is declared in the type head, not inferred from fields.
-// the header is movable; the storage is a separate arena tied to the header.
-// `points` is a user-defined owning type. `(buffer t)` is the built-in
-// owning dynamic array, shown in section 8.
-
-// an owning value may keep data in an external arena that cannot outlive it.
+// the header is movable; the storage is a separate region tied to the header.
+// `points` is a user-defined owning type.
 type (owning points) =
     values []point
 end
@@ -189,52 +170,51 @@ add a b =
     (+ a b)
 end
 
+// `as` casts between primitive scalars. the source type must be known.
+--@ f32 i32
+truncate x =
+    (as i32 x)
+end
+
 // full positional annotation: parameter types in order, then return type.
---@ string i32 void
-print-name name count =
-    mut i := 0
-    while (< i count)
-        (io.write io.stdout name.bytes)
-        i = (+ i 1)
-    end
+--@ []u8 i32 u8
+byte-at bytes index =
+    bytes[index]
 end
 
 // partial annotation: only the parameter that cannot be inferred.
---@ (capacity i32)
-capacity-or-default capacity =
-    if (= capacity 0)
-        initial-capacity
+--@ (count i32)
+count-or-default count =
+    if (= count 0)
+        default-count
     else
-        capacity
+        count
     end
 end
 
-// generic function: `b` is an ordinary parameter marked with the partial
+// generic function: `t` is an ordinary parameter marked with the partial
 // annotation shape `(param type)`. `type` is a compile-time kind, not a
-// runtime value type; `b` is monomorphized, not a runtime value. the head
-// binder plus a type-position use such as `(buffer b)` establishes the type
-// parameter; the annotation is optional when that kind is inferable.
---@ (b type)
-map-slice b items f =
-    out := (new (buffer b) (len items))
-    mut i := 0
-    while (< i (len items))
-        (push out (f items[i]))
-        i = (+ i 1)
-    end
-    out
+// runtime value type; `t` is monomorphized, not a runtime value. the
+// annotation `(value t)` gives the value parameter type `t`.
+--@ (t type) (value t)
+pair-duplicate t value =
+    (pair value value)
 end
 
 // calls name a type in each type-kind parameter position:
-// `(map-slice i32 nums double)`. type arguments are explicit, not inferred.
-// a function declares only the type parameters whose types its body names.
+// `(pair-duplicate i32 x)`. type arguments are explicit, not inferred.
+--@ i32 (pair i32 i32)
+duplicate-number x =
+    (pair-duplicate i32 x)
+end
 
 // `consume` is a callee parameter contract, written on the parameter.
 // the caller writes a plain call. the callee ends the parameter's life.
-// `invalidate` marks memory free to compact; it is not drop.
---@ string void
-release-string (consume s) =
-    (invalidate s)
+// `invalidate` ends the value; the region releases its storage at scope end.
+// it is not drop.
+--@ points void
+release-points (consume p) =
+    (invalidate p)
 end
 
 // no `return`, no `defer`; the tail expression is the result.
@@ -363,9 +343,13 @@ end
 //     err e
 // end
 //
-// no `try` block. on an option, `or <expr>` provides a default on `none`.
-// on a result, use `or fail` or `match`; there is no result `or <expr>`.
+// no `try` block. on an option, `option-value or fallback` provides a
+// default on `none`. boolean logical or is `(or a b)`.
+// on a result, use `value or fail` or `match`; there is no result
+// `or <expr>`.
 
+// integer comparisons widen the smaller type to the larger one:
+// bytes[i] is u8 and byte is i32, so the comparison is checked at i32.
 --@ []u8 i32 (option i32)
 find-index bytes byte =
     mut i := 0
@@ -417,19 +401,19 @@ type parse-error =
     where location
 end
 
-enum io-error-kind =
-    not-found
-    read-failed
+enum input-error-kind =
+    missing
+    malformed
 end
 
-type io-error =
-    kind io-error-kind
+type input-error =
+    kind input-error-kind
     code i32
 end
 
 // a function that combines layers declares its own error union.
 union load-error =
-    io io-error
+    input input-error
     parse parse-error
 end
 
@@ -446,8 +430,8 @@ end
 --@ load-error []u8
 load-error-message e =
     match e
-    .io
-        "io error"
+    .input
+        "input error"
     .parse pe
         (parse-error-message pe.kind)
     end
@@ -456,8 +440,8 @@ end
 --@ load-error i32
 load-error-code e =
     match e
-    .io ioe
-        ioe.code
+    .input ie
+        ie.code
     .parse pe
         0
     end
@@ -467,6 +451,15 @@ end
 parse-int bytes =
     if (= (len bytes) 0)
         .err (parse-error .unexpected-eof (location 0 0))
+    else
+        .ok 0
+    end
+end
+
+--@ []u8 (result i32 input-error)
+read-count bytes =
+    if (= (len bytes) 0)
+        .err (input-error .missing 0)
     else
         .ok 0
     end
@@ -485,79 +478,41 @@ end
 
 // `or fail` propagates the failure. the compiler tags it into the
 // function's error union:
-//   io-error    -> .io
+//   input-error -> .input
 //   parse-error -> .parse
 // if the function's error type is the same, it propagates unchanged.
---@ string (result i32 load-error)
-parse-number path =
-    source := (io.read-file path) or fail
-    value := (parse-int source.bytes) or fail
-    .ok value
+--@ []u8 (result i32 load-error)
+parse-number bytes =
+    count := (read-count bytes) or fail
+    value := (parse-int bytes) or fail
+    .ok (+ count value)
 end
 
 // error payloads follow normal lifetime rules. there is no automatic escape.
 // allocate an owning error payload where it must live, or escape it explicitly.
 
 // ---------------------------------------------------------------------------
-// 8. arenas and ownership
+// 8. regions and ownership
 // ---------------------------------------------------------------------------
 //
 // no raw pointers: values use compiler-managed handles with bounds checks.
-// no arena parameters and no loose arena variables. storage is selected
+// no region parameters and no loose region variables. storage is selected
 // through `using owner` or through an owning value's constructor.
 // `using p` is correct. `using points` is a type name and is invalid.
-// allocation follows the nearest open arena, subarena, or using block.
+// allocation follows the nearest open region, subregion, or using block.
 // close the block to return to the outer target.
 
-// the root arena is `main`, opened at entry. it is the default allocation
-// target. other arenas are named; you cannot switch to an arena with no name.
-arena-demo =
-    arena local
+// the root region is `main`, opened at entry. it is the default allocation
+// target. other regions are named; you cannot switch to a region with no name.
+region-demo =
+    region local
         mut bytes := (new u8 4)
         bytes[0] = 's'
     end
 end
 
-// pinning is a marker on the arena, not a verb. the pinned arena's storage
-// address is stable for FFI or hardware buffers.
-pinned-demo =
-    arena (pinned shared)
-        mut bytes := (new u8 64)
-        bytes[0] = 'p'
-    end
-end
-
-// `(buffer t)` is the built-in owning dynamic array. it owns its storage.
-// `(new (buffer t) capacity)` starts empty with that capacity.
---@ i32 (buffer u8)
-make-buffer capacity =
-    (new (buffer u8) capacity)
-end
-
-// `(append buf bytes)` appends every element of a slice.
-// `(push buf value)` appends one element. `(reserve buf n)` ensures room.
-// growth is automatic; there is no `..` spread.
---@ (buffer u8)
-sample-buffer =
-    buf := (make-buffer initial-capacity)
-    (append buf "monk")
-    (push buf '!')
-    (reserve buf 32)
-    middle := buf[1:3]
-    (push buf buf[0])
-    (push buf middle[0])
-    buf
-end
-
-// `(len b)` and `(cap b)` report length and capacity; `b[i]` indexes.
-// `b[a:b]` is a non-owning slice (`buf[1:3]` above; `b[:]` in absorb).
---@ (buffer u8) (pair i32 i32)
-buffer-shape b =
-    (pair (len b) (cap b))
-end
-
-// an owning value's header lives in the current arena. its storage is a
-// separate arena tied to the header. `using p` selects the points storage.
+// an owning value's header lives in the current region. its storage is a
+// separate region tied to the header. `using p` selects the points storage.
 --@ (count i32)
 points-new count =
     mut p := (new points)
@@ -567,51 +522,45 @@ points-new count =
     p
 end
 
-// a subarena is scratch space. `escape` moves the owning header to the
+// a subregion is scratch space. `escape` moves the owning header to the
 // parent and retracts the rest. the storage survives because it belongs
-// to the header, not to the subarena. escape is a context pop: it yields
+// to the header, not to the subregion. escape is a context pop: it yields
 // the handle in the parent context and code after it runs there, so the
-// subarena can return it.
---@ i32 (buffer u8)
-make-escaped-buffer capacity =
-    subarena scratch
-        buf := (make-buffer capacity)
-        (append buf "escaped")
-        (escape buf)
+// subregion can return it.
+--@ i32 points
+make-escaped-points count =
+    subregion scratch
+        p := (points-new count)
+        (escape p)
     end
 end
 
 // if two results must survive, pack them into one owning value and
-// escape once. one escape per subarena.
+// escape once. one escape per subregion.
 
 // ---------------------------------------------------------------------------
 // 9. bamm movement forms
 // ---------------------------------------------------------------------------
 //
 // copy, clone, transmute, and transmute/deep take the source first and the
-// destination arena last. they are special forms, not user-definable
+// destination region last. they are special forms, not user-definable
 // functions.
 
 // copy: shallow copy. owning types are rejected. handle-bearing types are
 // accepted only when the compiler can prove the source storage outlives the
-// destination arena; otherwise it fails and suggests clone.
+// destination region; otherwise it fails and suggests clone.
 --@ point point
 copy-point p =
     (copy p main)
 end
 
-// clone: always deep, into the named arena.
---@ (buffer u8) (buffer u8)
-clone-buffer buf =
-    (clone buf main)
-end
-
+// clone: always deep, into the named region.
 --@ points points
 clone-points p =
     (clone p main)
 end
 
-// transmute: shallow move into the named arena; the source alias dies.
+// transmute: shallow move into the named region; the source alias dies.
 --@ points points
 move-points (consume src) =
     (transmute src main)
@@ -625,18 +574,16 @@ end
 
 // consume: callee parameter contract. call sites stay plain.
 // the callee must end the parameter's life on every path.
-// invalidate ends the value and anything held through its handle, marking it
-// free to compact; it is not drop. scope end still releases the arena.
---@ (buffer u8) (buffer u8) void
+// invalidate ends the value and anything held through its handle. it is not
+// drop; the region releases its storage at scope end.
+--@ points points void
 absorb out (consume src) =
-    (append out src[:])
+    out.values[0] = src.values[0]
     (invalidate src)
 end
 
-// escape is shown in make-escaped-buffer. escape moves only the header.
-// one escape per subarena.
-
-// pinning is an arena marker, shown in section 8.
+// escape is shown in make-escaped-points. escape moves only the header.
+// one escape per subregion.
 
 // local uniqueness: transmute and invalidate require the target to be the
 // only live handle. a `consume` parameter grants that right to the callee.
@@ -655,12 +602,6 @@ end
 --@ i32 i32
 double x =
     (* x 2)
-end
-
-// the type argument in the call selects the monomorphization.
---@ []i32 (buffer i32)
-map-double nums =
-    (map-slice i32 nums double)
 end
 
 // a named function matches the handle type.
@@ -689,34 +630,37 @@ end
 // mutate value types and scalars.
 // a typed handle for a writer: the state is an explicit parameter.
 type write-handler =
-    fn (buffer u8) []u8 void
+    fn []u8 []u8 void
 end
 
---@ (buffer u8) []u8 void
-write-buffer out bytes =
-    (append out bytes)
+--@ []u8 []u8 void
+write-bytes out bytes =
+    mut i := 0
+    while (and (< i (len bytes)) (< i (len out)))
+        out[i] = bytes[i]
+        i = (+ i 1)
+    end
 end
 
---@ write-handler (buffer u8) void
+--@ write-handler []u8 void
 greet handler out =
     (handler out "hello, monk\n")
 end
 
 // a named function matches the handle type at the call.
---@ (buffer u8) void
+--@ []u8 void
 write-greeting out =
-    (greet write-buffer out)
+    (greet write-bytes out)
 end
 
 // ---------------------------------------------------------------------------
 // 11. entry point
 // ---------------------------------------------------------------------------
 
-// the root arena `main` is opened here and is the default allocation target.
+// the root region `main` is opened here and is the default allocation target.
 main =
-    greeting := (string-copy "monk")
-    (print-name greeting 1)
-    (io.write io.stdout "\n")
-    (release-string greeting)
+    mut p := (points-new initial-points)
+    p.values[0] = (point 1 2)
+    p.values[1] = (point 3 4)
+    (release-points p)
 end
-

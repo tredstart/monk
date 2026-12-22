@@ -1,4 +1,4 @@
-use monk::{ExprKind, ItemKind, PatternKind, StmtKind, TypeBody, TypeExprKind, parse};
+use monk::{ExprKind, ItemKind, PatternKind, StmtKind, TypeBody, TypeExpr, TypeExprKind, parse};
 
 fn item<'a>(program: &'a monk::Program, name: &str) -> &'a ItemKind {
     program
@@ -28,7 +28,7 @@ fn item<'a>(program: &'a monk::Program, name: &str) -> &'a ItemKind {
 #[test]
 fn parses_tour() {
     let program = parse(include_str!("fixtures/tour.mk")).unwrap();
-    assert_eq!(program.items.len(), 78);
+    assert_eq!(program.items.len(), 74);
     assert!(matches!(item(&program, "app-name"), ItemKind::Let { .. }));
     assert!(matches!(item(&program, "answer"), ItemKind::Fn { .. }));
     assert!(matches!(item(&program, "shape"), ItemKind::Union { .. }));
@@ -184,9 +184,9 @@ fn mutable_bindings_and_assignments() {
 }
 
 #[test]
-fn arena_subarena_and_using_blocks() {
+fn region_subregion_and_using_blocks() {
     let program = parse(
-        "f =\n    arena local\n        x := 1\n    end\n    subarena scratch\n        y := 2\n    end\n    using p\n        z := 3\n    end\nend\n",
+        "f =\n    region local\n        x := 1\n    end\n    subregion scratch\n        y := 2\n    end\n    using p\n        z := 3\n    end\nend\n",
     )
     .unwrap();
     let ItemKind::Fn { body, .. } = &program.items[0].kind else {
@@ -200,8 +200,8 @@ fn arena_subarena_and_using_blocks() {
             _ => panic!("expected expression statement"),
         })
         .collect();
-    assert!(matches!(kinds[0], ExprKind::Arena { name: Some(name), .. } if name == "local"));
-    assert!(matches!(kinds[1], ExprKind::Subarena { name: Some(name), .. } if name == "scratch"));
+    assert!(matches!(kinds[0], ExprKind::Region { name: Some(name), .. } if name == "local"));
+    assert!(matches!(kinds[1], ExprKind::Subregion { name: Some(name), .. } if name == "scratch"));
     assert!(matches!(kinds[2], ExprKind::Using { .. }));
 }
 
@@ -230,6 +230,40 @@ fn variants_work_bare_and_in_parens() {
         &expr.kind,
         ExprKind::Variant { name, payload } if name == "none" && payload.is_empty()
     ));
+}
+
+#[test]
+fn binding_statements_take_annotations() {
+    let program =
+        parse("f =\n    --@ i32\n    x := 1\n    --@ []u8\n    mut bytes := \"hi\"\n    x\nend\n")
+            .unwrap();
+    let ItemKind::Fn { body, .. } = &program.items[0].kind else {
+        panic!("f should be a function");
+    };
+    assert_eq!(body.stmts.len(), 3);
+    assert!(matches!(
+        &body.stmts[0].annotations[..],
+        [TypeExpr {
+            kind: TypeExprKind::Name(name),
+            ..
+        }] if name == "i32"
+    ));
+    assert!(matches!(
+        &body.stmts[0].kind,
+        StmtKind::Let { mutable: false, .. }
+    ));
+    assert!(matches!(
+        &body.stmts[1].annotations[..],
+        [TypeExpr {
+            kind: TypeExprKind::Slice(_),
+            ..
+        }]
+    ));
+    assert!(matches!(
+        &body.stmts[1].kind,
+        StmtKind::Let { mutable: true, .. }
+    ));
+    assert!(body.stmts[2].annotations.is_empty());
 }
 
 #[test]

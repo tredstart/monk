@@ -1,0 +1,4681 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
+
+use crate::ast::*;
+use crate::span::{Error, Span};
+
+pub fn check(program: &Program) -> Vec<Error> {
+    Checker::new(program).run().0
+}
+
+pub fn check_typed(program: &Program) -> Result<Checked, Vec<Error>> {
+    let (errors, checked) = Checker::new(program).run();
+    if errors.is_empty() {
+        Ok(checked)
+    } else {
+        Err(errors)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Checked {
+    pub types: HashMap<String, TypeDef>,
+    pub values: HashMap<String, ValueDef>,
+    pub expr_types: HashMap<Span, Ty>,
+    pub binding_types: HashMap<Span, Ty>,
+    pub pattern_types: HashMap<Span, Ty>,
+    pub calls: HashMap<Span, CallInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ty {
+    Unknown,
+    Void,
+    Bool,
+    Int(Int),
+    IntLit,
+    Float(Float),
+    Slice(Box<Ty>),
+    Option(Box<Ty>),
+    Result(Box<Ty>, Box<Ty>),
+    Named(String, Vec<Ty>),
+    Fn(Vec<Ty>, Box<Ty>),
+    Closure(Vec<Ty>, Box<Ty>),
+    Param(String),
+    Generic(u32),
+    Infer(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Int {
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Float {
+    F32,
+    F64,
+}
+
+impl Int {
+    pub(crate) fn bits(self) -> u32 {
+        match self {
+            Int::I8 | Int::U8 => 8,
+            Int::I16 | Int::U16 => 16,
+            Int::I32 | Int::U32 => 32,
+            Int::I64 | Int::U64 => 64,
+        }
+    }
+}
+
+impl fmt::Display for Ty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Ty::Unknown => write!(f, "unknown"),
+            Ty::Void => write!(f, "void"),
+            Ty::Bool => write!(f, "bool"),
+            Ty::Int(Int::I8) => write!(f, "i8"),
+            Ty::Int(Int::I16) => write!(f, "i16"),
+            Ty::Int(Int::I32) => write!(f, "i32"),
+            Ty::Int(Int::I64) => write!(f, "i64"),
+            Ty::Int(Int::U8) => write!(f, "u8"),
+            Ty::Int(Int::U16) => write!(f, "u16"),
+            Ty::Int(Int::U32) => write!(f, "u32"),
+            Ty::Int(Int::U64) => write!(f, "u64"),
+            Ty::IntLit => write!(f, "integer literal"),
+            Ty::Float(Float::F32) => write!(f, "f32"),
+            Ty::Float(Float::F64) => write!(f, "f64"),
+            Ty::Slice(item) => write!(f, "[]{item}"),
+            Ty::Option(item) => write!(f, "(option {item})"),
+            Ty::Result(ok, err) => write!(f, "(result {ok} {err})"),
+            Ty::Named(name, args) if args.is_empty() => write!(f, "{name}"),
+            Ty::Named(name, args) => {
+                write!(f, "({name}")?;
+                for arg in args {
+                    write!(f, " {arg}")?;
+                }
+                write!(f, ")")
+            }
+            Ty::Fn(params, ret) => {
+                write!(f, "(fn")?;
+                for param in params {
+                    write!(f, " {param}")?;
+                }
+                write!(f, " {ret})")
+            }
+            Ty::Closure(params, ret) => {
+                write!(f, "(closure")?;
+                for param in params {
+                    write!(f, " {param}")?;
+                }
+                write!(f, " {ret})")
+            }
+            Ty::Param(name) => write!(f, "{name}"),
+            Ty::Generic(id) => write!(f, "t{id}"),
+            Ty::Infer(_) => write!(f, "_"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TypeDef {
+    pub params: Vec<String>,
+    pub owning: bool,
+    pub shape: TypeShape,
+}
+
+#[derive(Clone, Debug)]
+pub enum TypeShape {
+    Product(Vec<(String, Ty)>),
+    Union(Vec<(String, Option<Ty>)>),
+    Enum(Vec<String>),
+    Fn(Vec<Ty>, Ty),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VariantOwner {
+    Option,
+    Result,
+    Named(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct ValueDef {
+    pub ty: Ty,
+    pub sig: Option<FnSig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReturnRegion {
+    Main,
+    Caller,
+    Required(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct CallInfo {
+    pub callee: Ty,
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    pub type_args: Vec<(String, Ty)>,
+    pub generic_args: Vec<(u32, Ty)>,
+}
+
+#[derive(Clone, Default)]
+struct Infer {
+    vars: Vec<Option<Ty>>,
+    trail: Vec<(usize, Option<Ty>)>,
+}
+
+impl Infer {
+    fn fresh(&mut self) -> Ty {
+        let id = self.vars.len();
+        self.vars.push(None);
+        Ty::Infer(id as u32)
+    }
+
+    fn checkpoint(&self) -> usize {
+        self.trail.len()
+    }
+
+    fn whnf(&self, ty: &Ty) -> Ty {
+        let mut ty = ty.clone();
+        let mut steps = 0;
+        while let Ty::Infer(id) = ty {
+            let Some(Some(bound)) = self.vars.get(id as usize) else {
+                break;
+            };
+            ty = bound.clone();
+            steps += 1;
+            if steps > self.vars.len() {
+                break;
+            }
+        }
+        ty
+    }
+
+    fn occurs(&self, id: u32, ty: &Ty) -> bool {
+        match self.whnf(ty) {
+            Ty::Infer(other) => other == id,
+            Ty::Slice(item) | Ty::Option(item) => self.occurs(id, &item),
+            Ty::Result(ok, err) => self.occurs(id, &ok) || self.occurs(id, &err),
+            Ty::Named(_, args) => args.iter().any(|arg| self.occurs(id, arg)),
+            Ty::Fn(params, ret) | Ty::Closure(params, ret) => {
+                params.iter().any(|param| self.occurs(id, param)) || self.occurs(id, &ret)
+            }
+            _ => false,
+        }
+    }
+
+    fn bind(&mut self, id: u32, ty: &Ty) -> bool {
+        let ty = self.resolve(ty);
+        if self.occurs(id, &ty) {
+            return false;
+        }
+        let slot = &mut self.vars[id as usize];
+        self.trail.push((id as usize, slot.clone()));
+        *slot = Some(ty);
+        true
+    }
+
+    fn rollback(&mut self, mark: usize) {
+        while self.trail.len() > mark {
+            let (id, old) = self.trail.pop().unwrap();
+            self.vars[id] = old;
+        }
+    }
+
+    fn resolve(&self, ty: &Ty) -> Ty {
+        let ty = self.whnf(ty);
+        match &ty {
+            Ty::Slice(item) => Ty::Slice(Box::new(self.resolve(item))),
+            Ty::Option(item) => Ty::Option(Box::new(self.resolve(item))),
+            Ty::Result(ok, err) => {
+                Ty::Result(Box::new(self.resolve(ok)), Box::new(self.resolve(err)))
+            }
+            Ty::Named(name, args) => Ty::Named(
+                name.clone(),
+                args.iter().map(|arg| self.resolve(arg)).collect(),
+            ),
+            Ty::Fn(params, ret) => Ty::Fn(
+                params.iter().map(|param| self.resolve(param)).collect(),
+                Box::new(self.resolve(ret)),
+            ),
+            Ty::Closure(params, ret) => Ty::Closure(
+                params.iter().map(|param| self.resolve(param)).collect(),
+                Box::new(self.resolve(ret)),
+            ),
+            _ => ty,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FnSig {
+    pub params: Vec<ParamTy>,
+    pub consumes: Vec<bool>,
+    pub ret: Ty,
+    pub type_params: Vec<String>,
+    pub ret_region: ReturnRegion,
+    pub consume_marks: Vec<bool>,
+    pub required_regions: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ParamTy {
+    Value(Ty),
+    Type(String),
+}
+
+type RegionId = usize;
+const MAIN_REGION: RegionId = 0;
+const CALL_REGION: RegionId = 1;
+
+#[derive(Clone)]
+struct Var {
+    ty: Ty,
+    mutable: bool,
+    consume: bool,
+    creator: bool,
+    alive: bool,
+    dead: bool,
+    unique: bool,
+    region: RegionId,
+    storage: Option<RegionId>,
+    refs: Vec<RegionId>,
+    handle_param: bool,
+    handle_origin: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegionKind {
+    Root,
+    Caller,
+    Region,
+    Subregion,
+    Required,
+    Storage,
+}
+
+#[derive(Clone)]
+struct RegionNode {
+    parent: Option<RegionId>,
+    depth: usize,
+    name: Option<String>,
+    kind: RegionKind,
+}
+
+#[derive(Clone)]
+struct SubregionFrame {
+    id: RegionId,
+    parent: RegionId,
+    escaped: bool,
+}
+
+struct ClosureFrame {
+    base: usize,
+    captured: bool,
+}
+
+struct PendingType {
+    head: TypeHead,
+    shape: PendingShape,
+    span: Span,
+}
+
+enum PendingShape {
+    Body(TypeBody),
+    Union(Vec<Variant>),
+    Enum(Vec<String>),
+}
+
+struct Checker<'a> {
+    program: &'a Program,
+    infer: Infer,
+    types: HashMap<String, TypeDef>,
+    values: HashMap<String, ValueDef>,
+    modules: HashMap<String, String>,
+    scopes: Vec<HashMap<String, Var>>,
+    errors: Vec<Error>,
+    type_params: Vec<String>,
+    ret: Ty,
+    error_ty: Option<Ty>,
+    regions: Vec<RegionNode>,
+    region_stack: Vec<RegionId>,
+    region_names: Vec<(String, RegionId)>,
+    subregions: Vec<SubregionFrame>,
+    closure_frames: Vec<ClosureFrame>,
+    early_returns: Vec<Vec<HashMap<String, Var>>>,
+    declared_regions: HashSet<String>,
+    item_declared: Vec<HashSet<String>>,
+    required_nodes: HashMap<String, RegionId>,
+    current_fn: Option<String>,
+    func_handle_stores: HashMap<String, Vec<(String, String)>>,
+    fn_requirements: BTreeSet<String>,
+    local_types: Vec<(Span, String, Ty)>,
+    generalized: Vec<u32>,
+    last_region: RegionId,
+    report: bool,
+    typed_exprs: HashMap<Span, Ty>,
+    typed_bindings: HashMap<Span, Ty>,
+    typed_patterns: HashMap<Span, Ty>,
+    typed_calls: HashMap<Span, CallInfo>,
+    checked: Checked,
+}
+
+impl<'a> Checker<'a> {
+    fn new(program: &'a Program) -> Self {
+        Self {
+            program,
+            infer: Infer::default(),
+            types: HashMap::new(),
+            values: HashMap::new(),
+            modules: HashMap::new(),
+            scopes: Vec::new(),
+            errors: Vec::new(),
+            type_params: Vec::new(),
+            ret: Ty::Void,
+            error_ty: None,
+            regions: vec![
+                RegionNode {
+                    parent: None,
+                    depth: 0,
+                    name: Some("main".to_string()),
+                    kind: RegionKind::Root,
+                },
+                RegionNode {
+                    parent: Some(MAIN_REGION),
+                    depth: 1,
+                    name: None,
+                    kind: RegionKind::Caller,
+                },
+            ],
+            region_stack: vec![MAIN_REGION],
+            region_names: vec![("main".to_string(), MAIN_REGION)],
+            subregions: Vec::new(),
+            closure_frames: Vec::new(),
+            early_returns: Vec::new(),
+            declared_regions: HashSet::new(),
+            item_declared: Vec::new(),
+            required_nodes: HashMap::new(),
+            current_fn: None,
+            func_handle_stores: HashMap::new(),
+            fn_requirements: BTreeSet::new(),
+            local_types: Vec::new(),
+            generalized: Vec::new(),
+            last_region: MAIN_REGION,
+            report: true,
+            typed_exprs: HashMap::new(),
+            typed_bindings: HashMap::new(),
+            typed_patterns: HashMap::new(),
+            typed_calls: HashMap::new(),
+            checked: Checked::default(),
+        }
+    }
+
+    fn resolved(&self, ty: &Ty) -> Ty {
+        self.infer.resolve(ty)
+    }
+
+    fn whnf(&self, ty: &Ty) -> Ty {
+        self.infer.whnf(ty)
+    }
+
+    fn fresh(&mut self) -> Ty {
+        self.infer.fresh()
+    }
+
+    fn unify_types(&mut self, a: &Ty, b: &Ty) -> bool {
+        let a = self.whnf(a);
+        let b = self.whnf(b);
+        if a == b {
+            return true;
+        }
+        match (&a, &b) {
+            (Ty::Infer(id), _) if !has_unknown(&b) => return self.infer.bind(*id, &b),
+            (_, Ty::Infer(id)) if !has_unknown(&a) => return self.infer.bind(*id, &a),
+            _ => {}
+        }
+        if matches!(a, Ty::Named(..)) || matches!(b, Ty::Named(..)) {
+            if let (Some(left), Some(right)) = (self.fn_ty(&a), self.fn_ty(&b)) {
+                if matches!(left, Ty::Fn(..)) && matches!(right, Ty::Fn(..)) {
+                    return self.unify_types(&left, &right);
+                }
+            }
+        }
+        match (&a, &b) {
+            (Ty::Void, Ty::Void) | (Ty::Bool, Ty::Bool) => true,
+            (Ty::Int(left), Ty::Int(right)) => left == right,
+            (Ty::IntLit, Ty::Int(_)) | (Ty::Int(_), Ty::IntLit) => true,
+            (Ty::IntLit, Ty::Float(_)) | (Ty::Float(_), Ty::IntLit) => true,
+            (Ty::Float(left), Ty::Float(right)) => left == right,
+            (Ty::Slice(left), Ty::Slice(right)) => self.unify_types(left, right),
+            (Ty::Option(left), Ty::Option(right)) => self.unify_types(left, right),
+            (Ty::Result(ok, err), Ty::Result(ok2, err2)) => {
+                self.unify_types(ok, ok2) && self.unify_types(err, err2)
+            }
+            (Ty::Named(left, args), Ty::Named(right, args2)) => {
+                left == right
+                    && args.len() == args2.len()
+                    && args.iter().zip(args2).all(|(x, y)| self.unify_types(x, y))
+            }
+            (Ty::Fn(params, ret), Ty::Fn(params2, ret2))
+            | (Ty::Closure(params, ret), Ty::Closure(params2, ret2)) => {
+                params.len() == params2.len()
+                    && params
+                        .iter()
+                        .zip(params2)
+                        .all(|(x, y)| self.unify_types(x, y))
+                    && self.unify_types(ret, ret2)
+            }
+            (Ty::Generic(left), Ty::Generic(right)) => left == right,
+            _ => false,
+        }
+    }
+
+    fn instantiate_generic(&mut self, ty: &Ty, map: &mut HashMap<u32, Ty>) -> Ty {
+        let ty = self.whnf(ty);
+        match ty {
+            Ty::Generic(id) => {
+                if let Some(found) = map.get(&id) {
+                    return found.clone();
+                }
+                let fresh = self.fresh();
+                map.insert(id, fresh.clone());
+                fresh
+            }
+            Ty::Slice(item) => Ty::Slice(Box::new(self.instantiate_generic(&item, map))),
+            Ty::Option(item) => Ty::Option(Box::new(self.instantiate_generic(&item, map))),
+            Ty::Result(ok, err) => Ty::Result(
+                Box::new(self.instantiate_generic(&ok, map)),
+                Box::new(self.instantiate_generic(&err, map)),
+            ),
+            Ty::Named(name, args) => Ty::Named(
+                name,
+                args.iter()
+                    .map(|arg| self.instantiate_generic(arg, map))
+                    .collect(),
+            ),
+            Ty::Fn(params, ret) => Ty::Fn(
+                params
+                    .iter()
+                    .map(|param| self.instantiate_generic(param, map))
+                    .collect(),
+                Box::new(self.instantiate_generic(&ret, map)),
+            ),
+            Ty::Closure(params, ret) => Ty::Closure(
+                params
+                    .iter()
+                    .map(|param| self.instantiate_generic(param, map))
+                    .collect(),
+                Box::new(self.instantiate_generic(&ret, map)),
+            ),
+            other => other,
+        }
+    }
+
+    fn instantiate(&mut self, ty: &Ty) -> Ty {
+        let resolved = self.resolved(ty);
+        if !has_generic(&resolved) {
+            return resolved;
+        }
+        let mut map = HashMap::new();
+        self.instantiate_generic(&resolved, &mut map)
+    }
+
+    fn generalize_with_vars(&self, tys: &[Ty]) -> (Vec<Ty>, Vec<u32>) {
+        let resolved: Vec<Ty> = tys.iter().map(|ty| self.resolved(ty)).collect();
+        let mut vars = Vec::new();
+        for ty in &resolved {
+            collect_free_infer(ty, &mut vars);
+        }
+        let out = resolved.iter().map(|ty| replace_infer(ty, &vars)).collect();
+        (out, vars)
+    }
+
+    fn env_free_infer(&self) -> Vec<u32> {
+        let mut vars = Vec::new();
+        for scope in &self.scopes {
+            for var in scope.values() {
+                let ty = self.resolved(&var.ty);
+                collect_free_infer(&ty, &mut vars);
+            }
+        }
+        vars
+    }
+
+    fn generalize_except(&self, ty: &Ty, env: &[u32]) -> (Ty, Vec<u32>) {
+        let resolved = self.resolved(ty);
+        let mut vars = Vec::new();
+        collect_free_infer(&resolved, &mut vars);
+        vars.retain(|id| !env.contains(id));
+        let generalized = replace_infer(&resolved, &vars);
+        (generalized, vars)
+    }
+
+    fn run(mut self) -> (Vec<Error>, Checked) {
+        let pending = self.collect_types();
+        self.resolve_types(pending);
+        self.collect_values();
+        self.scan_regions();
+        self.report = false;
+        for _ in 0..=self.program.items.len() {
+            let before = self.signature_snapshot();
+            self.check_top_level_lets();
+            self.check_bodies();
+            if self.signature_snapshot() == before {
+                break;
+            }
+        }
+        self.report = true;
+        self.clear_typed();
+        self.check_top_level_lets();
+        self.check_bodies();
+        self.validate_final_types();
+        let mut errors = self.errors;
+        errors.sort_by(|a, b| {
+            a.span
+                .start
+                .cmp(&b.span.start)
+                .then_with(|| a.message.cmp(&b.message))
+        });
+        errors.dedup_by(|a, b| a.span == b.span && a.message == b.message);
+        let mut checked = self.checked;
+        checked.types = self.types;
+        checked.values = self.values;
+        (errors, checked)
+    }
+
+    fn clear_typed(&mut self) {
+        self.typed_exprs.clear();
+        self.typed_bindings.clear();
+        self.typed_patterns.clear();
+        self.typed_calls.clear();
+    }
+
+    fn normalize_ty(&self, ty: &Ty, vars: &[u32]) -> Ty {
+        let ty = self.resolved(ty);
+        replace_infer(&ty, vars)
+    }
+
+    fn normalize_call(&self, info: &CallInfo, vars: &[u32]) -> CallInfo {
+        CallInfo {
+            callee: self.normalize_ty(&info.callee, vars),
+            params: info
+                .params
+                .iter()
+                .map(|ty| self.normalize_ty(ty, vars))
+                .collect(),
+            ret: self.normalize_ty(&info.ret, vars),
+            type_args: info
+                .type_args
+                .iter()
+                .map(|(name, ty)| (name.clone(), self.normalize_ty(ty, vars)))
+                .collect(),
+            generic_args: info
+                .generic_args
+                .iter()
+                .map(|(id, ty)| (*id, self.normalize_ty(ty, vars)))
+                .collect(),
+        }
+    }
+
+    fn finish_typed(&mut self, vars: &[u32]) {
+        if !self.report {
+            return;
+        }
+        for (span, ty) in std::mem::take(&mut self.typed_exprs) {
+            let ty = self.normalize_ty(&ty, vars);
+            self.checked.expr_types.insert(span, ty);
+        }
+        for (span, ty) in std::mem::take(&mut self.typed_bindings) {
+            let ty = self.normalize_ty(&ty, vars);
+            self.checked.binding_types.insert(span, ty);
+        }
+        for (span, ty) in std::mem::take(&mut self.typed_patterns) {
+            let ty = self.normalize_ty(&ty, vars);
+            self.checked.pattern_types.insert(span, ty);
+        }
+        for (span, info) in std::mem::take(&mut self.typed_calls) {
+            let info = self.normalize_call(&info, vars);
+            self.checked.calls.insert(span, info);
+        }
+    }
+
+    fn signature_snapshot(
+        &self,
+    ) -> Vec<(
+        String,
+        Ty,
+        Option<ReturnRegion>,
+        Vec<String>,
+        Vec<Ty>,
+        Option<Ty>,
+    )> {
+        let mut names: Vec<_> = self.values.keys().cloned().collect();
+        names.sort();
+        names
+            .into_iter()
+            .map(|name| {
+                let def = &self.values[&name];
+                let reqs = def.sig.as_ref().map_or_else(Vec::new, |sig| {
+                    sig.required_regions.iter().cloned().collect()
+                });
+                let params = def.sig.as_ref().map_or_else(Vec::new, |sig| {
+                    sig.params
+                        .iter()
+                        .filter_map(|param| match param {
+                            ParamTy::Value(ty) => Some(ty.clone()),
+                            ParamTy::Type(_) => None,
+                        })
+                        .collect()
+                });
+                let ret = def.sig.as_ref().map(|sig| sig.ret.clone());
+                (
+                    name,
+                    def.ty.clone(),
+                    def.sig.as_ref().map(|sig| sig.ret_region.clone()),
+                    reqs,
+                    params,
+                    ret,
+                )
+            })
+            .collect()
+    }
+
+    fn collect_types(&mut self) -> Vec<PendingType> {
+        let mut pending = Vec::new();
+        for index in 0..self.program.items.len() {
+            let item = self.program.items[index].clone();
+            match item.kind {
+                ItemKind::Import(path) => self.add_module(&path, item.span),
+                ItemKind::Type { head, body } => {
+                    self.declare_type(&head, item.span);
+                    pending.push(PendingType {
+                        head,
+                        shape: PendingShape::Body(body),
+                        span: item.span,
+                    });
+                }
+                ItemKind::Union { head, variants } => {
+                    self.declare_type(&head, item.span);
+                    pending.push(PendingType {
+                        head,
+                        shape: PendingShape::Union(variants),
+                        span: item.span,
+                    });
+                }
+                ItemKind::Enum { head, variants } => {
+                    self.declare_type(&head, item.span);
+                    pending.push(PendingType {
+                        head,
+                        shape: PendingShape::Enum(variants),
+                        span: item.span,
+                    });
+                }
+                _ => {}
+            }
+        }
+        pending
+    }
+
+    fn add_module(&mut self, path: &str, span: Span) {
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        if self.modules.contains_key(&name) {
+            self.error(span, format!("module `{name}` is already imported"));
+        }
+        self.modules.insert(name, path.to_string());
+    }
+
+    fn error(&mut self, span: Span, message: impl Into<String>) {
+        if self.report {
+            self.errors.push(Error::new(message, span));
+        }
+    }
+
+    fn declare_type(&mut self, head: &TypeHead, span: Span) {
+        if builtin_type_name(&head.name) {
+            self.error(
+                span,
+                format!(
+                    "`{}` is a built-in type and cannot be redeclared",
+                    head.name
+                ),
+            );
+            return;
+        }
+        if self.types.contains_key(&head.name) {
+            self.error(span, format!("type `{}` is already declared", head.name));
+            return;
+        }
+        self.types.insert(
+            head.name.clone(),
+            TypeDef {
+                params: head.params.clone(),
+                owning: head.owning,
+                shape: TypeShape::Enum(Vec::new()),
+            },
+        );
+    }
+
+    fn resolve_types(&mut self, pending: Vec<PendingType>) {
+        for pending in pending {
+            let PendingType {
+                head,
+                shape: pending_shape,
+                span,
+            } = pending;
+            let mut params = Vec::new();
+            for param in &head.params {
+                if params.contains(param) {
+                    self.error(span, format!("duplicate type parameter `{param}`"));
+                } else {
+                    params.push(param.clone());
+                }
+            }
+            let shape = match pending_shape {
+                PendingShape::Body(TypeBody::Fields(fields)) => {
+                    let mut out = Vec::new();
+                    for field in fields {
+                        if out.iter().any(|(name, _)| name == &field.name) {
+                            self.error(span, format!("duplicate field `{}`", field.name));
+                        }
+                        let ty = self.resolve_type(&field.ty, &params);
+                        out.push((field.name, ty));
+                    }
+                    TypeShape::Product(out)
+                }
+                PendingShape::Body(TypeBody::Fn {
+                    params: fn_params,
+                    ret,
+                }) => {
+                    let mut out = Vec::new();
+                    for ty in fn_params {
+                        out.push(self.resolve_type(&ty, &params));
+                    }
+                    TypeShape::Fn(out, self.resolve_type(&ret, &params))
+                }
+                PendingShape::Union(variants) => {
+                    let mut out = Vec::new();
+                    for variant in variants {
+                        if out.iter().any(|(name, _)| name == &variant.name) {
+                            self.error(span, format!("duplicate variant `{}`", variant.name));
+                        }
+                        let payload = variant
+                            .payload
+                            .as_ref()
+                            .map(|ty| self.resolve_type(ty, &params));
+                        out.push((variant.name, payload));
+                    }
+                    TypeShape::Union(out)
+                }
+                PendingShape::Enum(variants) => {
+                    let mut out = Vec::new();
+                    for variant in variants {
+                        if out.contains(&variant) {
+                            self.error(span, format!("duplicate variant `{variant}`"));
+                        }
+                        out.push(variant);
+                    }
+                    TypeShape::Enum(out)
+                }
+            };
+            if let Some(def) = self.types.get_mut(&head.name) {
+                def.shape = shape;
+            }
+        }
+    }
+
+    fn resolve_type(&mut self, te: &TypeExpr, params: &[String]) -> Ty {
+        match &te.kind {
+            TypeExprKind::Name(name) => self.resolve_named_type(name, te.span, params),
+            TypeExprKind::Slice(inner) => Ty::Slice(Box::new(self.resolve_type(inner, params))),
+            TypeExprKind::Apply { name, args } => {
+                let mut out = Vec::new();
+                for arg in args {
+                    out.push(self.resolve_type(arg, params));
+                }
+                self.resolve_apply(name, out, te.span, params)
+            }
+        }
+    }
+
+    fn resolve_named_type(&mut self, name: &str, span: Span, params: &[String]) -> Ty {
+        if params.iter().any(|param| param == name) {
+            return Ty::Param(name.to_string());
+        }
+        if let Some(ty) = primitive_type(name) {
+            return ty;
+        }
+        if let Some(def) = self.types.get(name).cloned() {
+            if def.params.is_empty() {
+                return Ty::Named(name.to_string(), Vec::new());
+            }
+            self.error(
+                span,
+                format!("type `{name}` needs {} arguments", def.params.len()),
+            );
+            return Ty::Unknown;
+        }
+        if let Some((module, _)) = name.split_once('.') {
+            if self.modules.contains_key(module) {
+                self.error(
+                    span,
+                    format!("cannot resolve `{name}`: module loading is not implemented"),
+                );
+                return Ty::Unknown;
+            }
+        }
+        self.error(span, format!("unknown type `{name}`"));
+        Ty::Unknown
+    }
+
+    fn resolve_apply(&mut self, name: &str, args: Vec<Ty>, span: Span, params: &[String]) -> Ty {
+        if params.iter().any(|param| param == name) {
+            self.error(span, format!("type parameter `{name}` cannot be applied"));
+            return Ty::Unknown;
+        }
+        match name {
+            "option" => {
+                if args.len() != 1 {
+                    self.error(span, "`option` takes one type argument");
+                    return Ty::Unknown;
+                }
+                return Ty::Option(Box::new(args.into_iter().next().unwrap()));
+            }
+            "result" => {
+                if args.len() != 2 {
+                    self.error(span, "`result` takes two type arguments");
+                    return Ty::Unknown;
+                }
+                let mut args = args.into_iter();
+                let ok = args.next().unwrap();
+                let err = args.next().unwrap();
+                return Ty::Result(Box::new(ok), Box::new(err));
+            }
+            _ => {}
+        }
+        if let Some(def) = self.types.get(name).cloned() {
+            if def.params.len() == args.len() {
+                return Ty::Named(name.to_string(), args);
+            }
+            self.error(
+                span,
+                format!(
+                    "type `{name}` takes {} arguments, not {}",
+                    def.params.len(),
+                    args.len()
+                ),
+            );
+            return Ty::Unknown;
+        }
+        if builtin_type_name(name) {
+            self.error(span, format!("`{name}` does not take type arguments"));
+            return Ty::Unknown;
+        }
+        if let Some((module, _)) = name.split_once('.') {
+            if self.modules.contains_key(module) {
+                self.error(
+                    span,
+                    format!("cannot resolve `{name}`: module loading is not implemented"),
+                );
+                return Ty::Unknown;
+            }
+        }
+        self.error(span, format!("unknown type `{name}`"));
+        Ty::Unknown
+    }
+
+    fn collect_values(&mut self) {
+        for index in 0..self.program.items.len() {
+            let item = self.program.items[index].clone();
+            match item.kind {
+                ItemKind::Let { name, .. } => {
+                    if self.values.contains_key(&name) {
+                        self.error(item.span, format!("`{name}` is already defined"));
+                        continue;
+                    }
+                    self.values.insert(
+                        name,
+                        ValueDef {
+                            ty: Ty::Unknown,
+                            sig: None,
+                        },
+                    );
+                }
+                ItemKind::Fn { name, params, .. } => {
+                    if self.values.contains_key(&name) {
+                        self.error(item.span, format!("`{name}` is already defined"));
+                        continue;
+                    }
+                    let sig = self.parse_sig(&item.annotations, &params, item.span);
+                    let ty = sig_value_ty(&sig);
+                    self.values.insert(name, ValueDef { ty, sig: Some(sig) });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn check_top_level_lets(&mut self) {
+        self.scopes.clear();
+        self.type_params.clear();
+        self.ret = Ty::Void;
+        self.error_ty = None;
+        self.current_fn = None;
+        self.fn_requirements.clear();
+        for index in 0..self.program.items.len() {
+            let item = self.program.items[index].clone();
+            let ItemKind::Let { name, value } = item.kind else {
+                continue;
+            };
+            self.infer = Infer::default();
+            if self.report {
+                self.clear_typed();
+            }
+            self.declared_regions = self.item_declared.get(index).cloned().unwrap_or_default();
+            let expected = if item.annotations.is_empty() {
+                Ty::Unknown
+            } else if item.annotations.len() == 1 {
+                self.resolve_type(&item.annotations[0], &[])
+            } else {
+                self.error(
+                    item.span,
+                    "a top-level value takes one type annotation at most",
+                );
+                Ty::Unknown
+            };
+            self.scopes.push(HashMap::new());
+            self.reset_regions(MAIN_REGION);
+            self.early_returns.clear();
+            let ty = self.expr(&value, &expected);
+            self.typed_handle_value(&value, &expected);
+            let ty = if matches!(self.whnf(&expected), Ty::Unknown) {
+                ty
+            } else {
+                self.resolved(&expected)
+            };
+            let (mut generalized, vars) = self.generalize_with_vars(&[ty]);
+            let ty = generalized.remove(0);
+            self.finish_typed(&vars);
+            self.scopes.pop();
+            if let Some(def) = self.values.get_mut(&name) {
+                def.ty = ty;
+            }
+        }
+    }
+
+    fn parse_sig(&mut self, annotations: &[TypeExpr], params: &[Param], span: Span) -> FnSig {
+        let mut seen_params = HashSet::new();
+        for param in params {
+            if !seen_params.insert(param.name.as_str()) {
+                self.error(param.span, format!("duplicate parameter `{}`", param.name));
+            }
+        }
+        let mut types = vec![ParamTy::Value(Ty::Unknown); params.len()];
+        let mut ret = Ty::Unknown;
+        let partial = !annotations.is_empty()
+            && annotations.iter().all(|annotation| {
+                matches!(&annotation.kind, TypeExprKind::Apply { name, args }
+                    if args.len() == 1 && params.iter().any(|param| &param.name == name))
+            });
+        if partial {
+            let mut type_params = Vec::new();
+            for annotation in annotations {
+                let TypeExprKind::Apply { name, args } = &annotation.kind else {
+                    continue;
+                };
+                if matches!(&args[0].kind, TypeExprKind::Name(word) if word == "type") {
+                    if !type_params.contains(name) {
+                        type_params.push(name.clone());
+                    }
+                }
+            }
+            let mut seen = Vec::new();
+            for annotation in annotations {
+                let TypeExprKind::Apply { name, args } = &annotation.kind else {
+                    continue;
+                };
+                let Some(index) = params.iter().position(|param| &param.name == name) else {
+                    continue;
+                };
+                if seen.contains(&index) {
+                    self.error(
+                        annotation.span,
+                        format!("parameter `{name}` is annotated twice"),
+                    );
+                    continue;
+                }
+                seen.push(index);
+                if matches!(&args[0].kind, TypeExprKind::Name(word) if word == "type") {
+                    types[index] = ParamTy::Type(name.clone());
+                } else {
+                    let ty = self.resolve_type(&args[0], &type_params);
+                    types[index] = ParamTy::Value(ty);
+                }
+            }
+        } else if annotations.len() == params.len() + 1 {
+            for (index, annotation) in annotations[..params.len()].iter().enumerate() {
+                types[index] = ParamTy::Value(self.resolve_type(annotation, &[]));
+            }
+            ret = self.resolve_type(&annotations[params.len()], &[]);
+        } else if !annotations.is_empty() {
+            self.error(
+                span,
+                format!(
+                    "expected {} parameter types and a return type",
+                    params.len()
+                ),
+            );
+        }
+        for (index, param) in params.iter().enumerate() {
+            if !param.consume {
+                continue;
+            }
+            if matches!(&types[index], ParamTy::Type(_)) {
+                self.error(
+                    param.span,
+                    format!("type parameter `{}` cannot be consumed", param.name),
+                );
+            }
+        }
+        let type_params = params
+            .iter()
+            .zip(&types)
+            .filter_map(|(_, ty)| match ty {
+                ParamTy::Type(name) => Some(name.clone()),
+                ParamTy::Value(_) => None,
+            })
+            .collect();
+        let consumes: Vec<bool> = params.iter().map(|param| param.consume).collect();
+        FnSig {
+            params: types,
+            consumes: consumes.clone(),
+            ret,
+            type_params,
+            ret_region: ReturnRegion::Caller,
+            consume_marks: consumes,
+            required_regions: BTreeSet::new(),
+        }
+    }
+
+    fn instantiate_sig_for_body(&mut self, sig: &mut FnSig) {
+        let mut map = HashMap::new();
+        for param in &mut sig.params {
+            if let ParamTy::Value(ty) = param {
+                *ty = if matches!(self.whnf(ty), Ty::Unknown) {
+                    self.fresh()
+                } else {
+                    self.instantiate_generic(ty, &mut map)
+                };
+            }
+        }
+        sig.ret = if matches!(self.whnf(&sig.ret), Ty::Unknown) {
+            self.fresh()
+        } else {
+            self.instantiate_generic(&sig.ret, &mut map)
+        };
+    }
+
+    fn generalize_sig_with_vars(&self, sig: &FnSig) -> (FnSig, Vec<u32>) {
+        let mut tys = Vec::new();
+        for param in &sig.params {
+            if let ParamTy::Value(ty) = param {
+                tys.push(ty.clone());
+            }
+        }
+        tys.push(sig.ret.clone());
+        let (generalized, vars) = self.generalize_with_vars(&tys);
+        let mut generalized = generalized.into_iter();
+        let mut next = sig.clone();
+        for param in &mut next.params {
+            if let ParamTy::Value(ty) = param {
+                *ty = generalized.next().unwrap();
+            }
+        }
+        next.ret = generalized.next().unwrap();
+        (next, vars)
+    }
+
+    fn check_bodies(&mut self) {
+        for index in 0..self.program.items.len() {
+            let item = self.program.items[index].clone();
+            let ItemKind::Fn { name, params, body } = item.kind else {
+                continue;
+            };
+            let Some(mut sig) = self.values.get(&name).and_then(|def| def.sig.clone()) else {
+                continue;
+            };
+            self.infer = Infer::default();
+            self.local_types.clear();
+            self.generalized.clear();
+            if self.report {
+                self.clear_typed();
+            }
+            self.instantiate_sig_for_body(&mut sig);
+            self.declared_regions = self.item_declared.get(index).cloned().unwrap_or_default();
+            let (ret, ret_region, required) = self.check_fn(&name, &params, &body, &sig);
+            if !self.unify_types(&sig.ret, &ret) {
+                if has_unknown(&self.resolved(&ret)) {
+                    self.error(
+                        body.span,
+                        format!(
+                            "unknown return type for `{name}` ({}); add an annotation",
+                            self.resolved(&ret)
+                        ),
+                    );
+                } else {
+                    self.error(body.span, format!("expected {}, found {ret}", sig.ret));
+                }
+            }
+            self.validate_local_types(&sig);
+            let (mut sig, mut vars) = self.generalize_sig_with_vars(&sig);
+            for id in &self.generalized {
+                if !vars.contains(id) {
+                    vars.push(*id);
+                }
+            }
+            self.finish_typed(&vars);
+            sig.ret_region = ret_region;
+            sig.required_regions = required;
+            let ty = sig_value_ty(&sig);
+            if let Some(def) = self.values.get_mut(&name) {
+                def.ty = ty;
+                def.sig = Some(sig);
+            }
+        }
+    }
+
+    fn report_unresolved_type(&mut self, span: Span, what: &str, ty: &Ty) {
+        if self.report && has_unresolved(ty) {
+            self.error(
+                span,
+                format!("unknown type for {what} ({ty}); add an annotation"),
+            );
+        }
+    }
+
+    fn validate_local_types(&mut self, sig: &FnSig) {
+        let pending = std::mem::take(&mut self.local_types);
+        if !self.report {
+            return;
+        }
+        let mut sig_vars = Vec::new();
+        for param in &sig.params {
+            if let ParamTy::Value(ty) = param {
+                let ty = self.resolved(ty);
+                collect_free_infer(&ty, &mut sig_vars);
+            }
+        }
+        let ret = self.resolved(&sig.ret);
+        collect_free_infer(&ret, &mut sig_vars);
+        for (span, what, ty) in pending {
+            let ty = self.resolved(&ty);
+            let mut vars = Vec::new();
+            collect_free_infer(&ty, &mut vars);
+            if has_unknown(&ty)
+                || vars
+                    .iter()
+                    .any(|id| !sig_vars.contains(id) && !self.generalized.contains(id))
+            {
+                self.report_unresolved_type(span, &what, &ty);
+            }
+        }
+    }
+
+    fn validate_final_types(&mut self) {
+        if !self.report {
+            return;
+        }
+        self.infer = Infer::default();
+        for index in 0..self.program.items.len() {
+            let item = self.program.items[index].clone();
+            match item.kind {
+                ItemKind::Let { name, .. } => {
+                    let Some(def) = self.values.get(&name).cloned() else {
+                        continue;
+                    };
+                    let ty = self.resolved(&def.ty);
+                    self.report_unresolved_type(item.span, &format!("value `{name}`"), &ty);
+                }
+                ItemKind::Fn { name, params, .. } => {
+                    let Some(def) = self.values.get(&name).cloned() else {
+                        continue;
+                    };
+                    let Some(sig) = def.sig else {
+                        continue;
+                    };
+                    for (param, param_ty) in params.iter().zip(&sig.params) {
+                        let ParamTy::Value(ty) = param_ty else {
+                            continue;
+                        };
+                        let ty = self.resolved(ty);
+                        self.report_unresolved_type(
+                            param.span,
+                            &format!("parameter `{}` of `{name}`", param.name),
+                            &ty,
+                        );
+                    }
+                    let ret = self.resolved(&sig.ret);
+                    self.report_unresolved_type(
+                        item.span,
+                        &format!("return type of `{name}`"),
+                        &ret,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn check_fn(
+        &mut self,
+        name: &str,
+        params: &[Param],
+        body: &Block,
+        sig: &FnSig,
+    ) -> (Ty, ReturnRegion, BTreeSet<String>) {
+        self.reset_regions(CALL_REGION);
+        let saved_early = std::mem::take(&mut self.early_returns);
+        let saved_fn = self.current_fn.replace(name.to_string());
+        let saved_reqs = std::mem::replace(&mut self.fn_requirements, sig.required_regions.clone());
+        for required in &sig.required_regions {
+            self.ensure_required_region(required);
+        }
+        let mut scope = HashMap::new();
+        for (index, param) in params.iter().enumerate() {
+            let ParamTy::Value(ty) = &sig.params[index] else {
+                continue;
+            };
+            let handle_param = self.has_handle(ty);
+            let handle_origin = handle_param.then(|| param.name.clone());
+            scope.insert(
+                param.name.clone(),
+                Var {
+                    ty: ty.clone(),
+                    mutable: true,
+                    consume: param.consume,
+                    creator: param.consume,
+                    alive: true,
+                    dead: false,
+                    unique: param.consume,
+                    region: CALL_REGION,
+                    storage: None,
+                    refs: Vec::new(),
+                    handle_param,
+                    handle_origin,
+                },
+            );
+        }
+        self.scopes.push(scope);
+        let saved_type_params = std::mem::replace(&mut self.type_params, sig.type_params.clone());
+        let saved_ret = std::mem::replace(&mut self.ret, sig.ret.clone());
+        let saved_error = self.error_ty.clone();
+        self.error_ty = match &sig.ret {
+            Ty::Result(_, err) => Some((**err).clone()),
+            _ => None,
+        };
+        let ty = self.block(body, &sig.ret);
+        let ty = self.resolved(&ty);
+        let result_region = self.last_region;
+        if matches!(&ty, Ty::Closure(..)) && self.fn_ty(&sig.ret).is_none() {
+            self.error(
+                body.span,
+                "capturing closure cannot outlive the scope that created it",
+            );
+        }
+        let ret_region = if is_void(&ty) || is_void(&self.resolved(&sig.ret)) {
+            ReturnRegion::Caller
+        } else if result_region == MAIN_REGION {
+            ReturnRegion::Main
+        } else if result_region == CALL_REGION {
+            ReturnRegion::Caller
+        } else if let Some(required) = self.required_region_name(result_region) {
+            ReturnRegion::Required(required)
+        } else {
+            let label = self.region_label(result_region);
+            self.error(
+                body.span,
+                format!("cannot return a value created in region `{label}`"),
+            );
+            ReturnRegion::Caller
+        };
+        let early_returns = std::mem::replace(&mut self.early_returns, saved_early);
+        let unconsumed: Vec<(Span, String)> = params
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| sig.consume_marks.get(*index).copied().unwrap_or(false))
+            .filter_map(|(_, param)| {
+                let dead = self
+                    .scopes
+                    .last()
+                    .and_then(|scope| scope.get(&param.name))
+                    .map_or(true, |var| var.dead);
+                let early_dead = early_returns.iter().all(|state| {
+                    state
+                        .iter()
+                        .rev()
+                        .find_map(|scope| scope.get(&param.name))
+                        .map_or(true, |var| var.dead)
+                });
+                (!dead || !early_dead).then(|| (param.span, param.name.clone()))
+            })
+            .collect();
+        for (span, name) in unconsumed {
+            self.error(
+                span,
+                format!(
+                    "consume parameter `{name}` must be invalidated, transmuted, or escaped on every path"
+                ),
+            );
+        }
+        let requirements = std::mem::replace(&mut self.fn_requirements, saved_reqs);
+        self.current_fn = saved_fn;
+        self.type_params = saved_type_params;
+        self.ret = saved_ret;
+        self.error_ty = saved_error;
+        self.scopes.pop();
+        (ty, ret_region, requirements)
+    }
+
+    fn block(&mut self, block: &Block, expected: &Ty) -> Ty {
+        self.scopes.push(HashMap::new());
+        self.last_region = self.current_region();
+        let expected = self.resolved(expected);
+        let mut ty = Ty::Void;
+        for (index, stmt) in block.stmts.iter().enumerate() {
+            let last = index + 1 == block.stmts.len();
+            ty = self.stmt(stmt, if last { &expected } else { &Ty::Unknown });
+        }
+        ty = self.resolved(&ty);
+        let expected_now = self.resolved(&expected);
+        let produces_value = block
+            .stmts
+            .last()
+            .map_or(false, |last| matches!(last.kind, StmtKind::Expr(_)));
+        if !produces_value {
+            if matches!(self.whnf(&expected_now), Ty::Infer(_)) {
+                self.unify_types(&expected_now, &Ty::Void);
+            } else if !is_void(&expected_now) {
+                if let Some(last) = block.stmts.last() {
+                    self.error(
+                        last.span,
+                        format!("block must end with a value of type {expected_now}"),
+                    );
+                } else {
+                    self.error(
+                        block.span,
+                        format!("block must produce {expected_now}, found void"),
+                    );
+                }
+            }
+        }
+        self.scopes.pop();
+        self.resolved(&ty)
+    }
+
+    fn new_storage(&mut self, header_region: RegionId) -> RegionId {
+        self.push_region_node(header_region, None, RegionKind::Storage)
+    }
+
+    fn binding_storage(
+        &mut self,
+        value: &Expr,
+        ty: &Ty,
+        region: RegionId,
+    ) -> (Option<RegionId>, Vec<RegionId>) {
+        if !self.owns(ty) {
+            return (None, Vec::new());
+        }
+        if let ExprKind::Name(source) = &value.kind {
+            if let Some(var) = self.lookup_var(source).cloned() {
+                if self.owns(&var.ty) {
+                    return (var.storage, var.refs);
+                }
+            }
+        }
+        (Some(self.new_storage(region)), Vec::new())
+    }
+
+    fn binding_annotation(&mut self, stmt: &Stmt) -> Ty {
+        if stmt.annotations.is_empty() {
+            return Ty::Unknown;
+        }
+        if stmt.annotations.len() > 1 {
+            self.error(stmt.span, "a binding takes one type annotation at most");
+            return Ty::Unknown;
+        }
+        let params = self.type_params.clone();
+        self.resolve_type(&stmt.annotations[0], &params)
+    }
+
+    fn stmt(&mut self, stmt: &Stmt, expected: &Ty) -> Ty {
+        if !stmt.annotations.is_empty() && !matches!(stmt.kind, StmtKind::Let { .. }) {
+            self.error(stmt.span, "annotations apply only to bindings");
+        }
+        match &stmt.kind {
+            StmtKind::Let {
+                name,
+                mutable,
+                value,
+            } => {
+                let expected_ty = self.binding_annotation(stmt);
+                let value_ty = self.expr(value, &expected_ty);
+                self.mark_aliased(value, &value_ty);
+                let ty = if matches!(self.whnf(&expected_ty), Ty::Unknown) {
+                    value_ty
+                } else {
+                    self.resolved(&expected_ty)
+                };
+                let region = self.last_region;
+                let creator = creates_value(value);
+                let (storage, refs) = self.binding_storage(value, &ty, region);
+                let handle_origin = if self.has_handle(&ty) {
+                    self.expr_handle_origin(value)
+                } else {
+                    None
+                };
+                let (ty, generalized) = if *mutable {
+                    (ty, Vec::new())
+                } else {
+                    let env = self.env_free_infer();
+                    self.generalize_except(&ty, &env)
+                };
+                if self.report {
+                    self.generalized.extend(generalized);
+                    self.local_types
+                        .push((value.span, format!("binding `{name}`"), ty.clone()));
+                    self.typed_bindings.insert(stmt.span, ty.clone());
+                }
+                let var = Var {
+                    ty,
+                    mutable: *mutable,
+                    consume: false,
+                    creator,
+                    alive: true,
+                    dead: false,
+                    unique: creator,
+                    region,
+                    storage,
+                    refs,
+                    handle_param: false,
+                    handle_origin,
+                };
+                self.bind(name, var, stmt.span);
+                self.last_region = self.current_region();
+                Ty::Void
+            }
+            StmtKind::Assign { target, value } => {
+                let (ty, mutable) = self.lvalue(target);
+                if !mutable {
+                    self.error(target.span, "cannot assign to an immutable binding");
+                }
+                let value_ty = self.expr(value, &ty);
+                self.mark_aliased(value, &value_ty);
+                let region = self.last_region;
+                let creator = creates_value(value);
+                self.typed_handle_value(value, &ty);
+                self.refine(target, &value_ty);
+                let (storage, refs) = self.binding_storage(value, &value_ty, region);
+                let value_handle_origin = if self.has_handle(&value_ty) {
+                    self.expr_handle_origin(value)
+                } else {
+                    None
+                };
+                let root = match &target.kind {
+                    ExprKind::Field { .. } | ExprKind::Index { .. } => lvalue_root(target),
+                    _ => None,
+                };
+                let field_root = if matches!(&target.kind, ExprKind::Field { .. }) {
+                    root.clone()
+                } else {
+                    None
+                };
+                let record_field_ref = field_root.as_deref().map_or(false, |root| {
+                    self.lookup_var(root)
+                        .map_or(false, |var| self.owns(&var.ty))
+                }) && self.has_handle(&value_ty);
+                let current_fn = self.current_fn.clone();
+                let handle_store = if self.has_handle(&value_ty) {
+                    root.as_deref()
+                        .and_then(|root| {
+                            let var = self.lookup_var(root)?;
+                            var.handle_param.then(|| root.to_string())
+                        })
+                        .and_then(|dest| value_handle_origin.clone().map(|source| (dest, source)))
+                } else {
+                    None
+                };
+                if let ExprKind::Name(name) = &target.kind {
+                    if let Some(var) = self.var_mut(name) {
+                        var.region = region;
+                        var.alive = true;
+                        var.dead = false;
+                        var.unique = creator;
+                        var.storage = storage;
+                        var.refs = refs;
+                        if !var.handle_param {
+                            var.handle_origin = value_handle_origin;
+                        }
+                    }
+                }
+                if record_field_ref {
+                    if let Some(root) = field_root.as_deref() {
+                        if let Some(var) = self.var_mut(root) {
+                            if !var.refs.contains(&region) {
+                                var.refs.push(region);
+                            }
+                        }
+                    }
+                }
+                if let (Some(function), Some((dest, source))) = (current_fn, handle_store) {
+                    let stores = self.func_handle_stores.entry(function).or_default();
+                    if !stores.iter().any(|(existing_dest, existing_source)| {
+                        existing_dest == &dest && existing_source == &source
+                    }) {
+                        stores.push((dest, source));
+                    }
+                }
+                self.last_region = self.current_region();
+                Ty::Void
+            }
+            StmtKind::Expr(expr) => {
+                let ty = self.expr(expr, expected);
+                let resolved = self.resolved(&ty);
+                if has_unknown(&resolved) {
+                    self.report_unresolved_type(expr.span, "expression", &resolved);
+                }
+                ty
+            }
+        }
+    }
+
+    fn bind(&mut self, name: &str, var: Var, span: Span) {
+        let duplicate = self
+            .scopes
+            .last()
+            .map(|scope| scope.contains_key(name))
+            .unwrap_or(false);
+        if duplicate {
+            self.error(span, format!("`{name}` is already bound in this scope"));
+        }
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), var);
+        }
+    }
+
+    fn refine(&mut self, target: &Expr, value: &Ty) {
+        let ExprKind::Name(name) = &target.kind else {
+            return;
+        };
+        let value = self.resolved(value);
+        if !matches!(value, Ty::Int(_)) {
+            return;
+        }
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(var) = scope.get_mut(name) {
+                if matches!(var.ty, Ty::IntLit) {
+                    var.ty = value.clone();
+                }
+                return;
+            }
+        }
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<&Var> {
+        self.scopes.iter().rev().find_map(|scope| scope.get(name))
+    }
+
+    fn lookup_var_at(&self, name: &str) -> Option<(usize, &Var)> {
+        self.scopes
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, scope)| scope.get(name).map(|var| (index, var)))
+    }
+
+    fn note_capture(&mut self, scope: usize) {
+        for frame in &mut self.closure_frames {
+            if scope < frame.base {
+                frame.captured = true;
+            }
+        }
+    }
+
+    fn expr_handle_origin(&self, expr: &Expr) -> Option<String> {
+        match &expr.kind {
+            ExprKind::Name(name) => self
+                .lookup_var(name)
+                .and_then(|var| var.handle_origin.clone()),
+            ExprKind::Field { target, .. } => self.expr_handle_origin(target),
+            ExprKind::Index { target, .. } => self.expr_handle_origin(target),
+            ExprKind::Slice { target, .. } => self.expr_handle_origin(target),
+            ExprKind::Variant { payload, .. } => {
+                payload.iter().find_map(|arg| self.expr_handle_origin(arg))
+            }
+            ExprKind::Call { callee, args } => self
+                .expr_handle_origin(callee)
+                .or_else(|| args.iter().find_map(|arg| self.expr_handle_origin(arg))),
+            ExprKind::Or { value, fallback } => self
+                .expr_handle_origin(value)
+                .or_else(|| self.expr_handle_origin(fallback)),
+            _ => None,
+        }
+    }
+
+    fn mark_aliased(&mut self, expr: &Expr, ty: &Ty) {
+        if !self.has_handle(ty) && !self.owns(ty) {
+            return;
+        }
+        if let Some(root) = lvalue_root(expr) {
+            if let Some(var) = self.var_mut(&root) {
+                var.unique = false;
+            }
+        }
+    }
+
+    fn var_mut(&mut self, name: &str) -> Option<&mut Var> {
+        self.scopes
+            .iter_mut()
+            .rev()
+            .find_map(|scope| scope.get_mut(name))
+    }
+
+    fn lvalue(&mut self, expr: &Expr) -> (Ty, bool) {
+        let (ty, mutable) = self.lvalue_inner(expr);
+        if self.report {
+            let ty = self.resolved(&ty);
+            self.typed_exprs.insert(expr.span, ty);
+        }
+        (ty, mutable)
+    }
+
+    fn lvalue_inner(&mut self, expr: &Expr) -> (Ty, bool) {
+        match &expr.kind {
+            ExprKind::Name(name) => {
+                if let Some((index, var)) = self
+                    .lookup_var_at(name)
+                    .map(|(index, var)| (index, var.clone()))
+                {
+                    self.note_capture(index);
+                    if !var.alive {
+                        self.error(
+                            expr.span,
+                            format!("binding `{name}` has already been moved"),
+                        );
+                    }
+                    return (self.instantiate(&var.ty), var.mutable);
+                }
+                if self.values.contains_key(name) {
+                    self.error(
+                        expr.span,
+                        format!("`{name}` is a top-level value and cannot be assigned"),
+                    );
+                } else {
+                    self.error(expr.span, format!("unknown binding `{name}`"));
+                }
+                (Ty::Unknown, false)
+            }
+            ExprKind::Field { target, name } => {
+                let (base, mutable) = self.lvalue(target);
+                let ty = self.field_type(&base, name, expr.span);
+                (ty, mutable)
+            }
+            ExprKind::Index { target, index } => {
+                let (base, mutable) = self.lvalue(target);
+                self.expr(index, &Ty::Int(Int::I32));
+                let ty = self.element_type(&base, expr.span);
+                (ty, mutable)
+            }
+            _ => {
+                self.error(expr.span, "this expression cannot be assigned");
+                (Ty::Unknown, false)
+            }
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr, expected: &Ty) -> Ty {
+        let actual = self.expr_inner(expr, expected);
+        let actual = self.resolved(&actual);
+        self.expect(expr.span, expected, &actual);
+        let mut ty = self.resolved(&actual);
+        let expected_ty = self.resolved(expected);
+        if matches!(ty, Ty::IntLit) {
+            match expected_ty {
+                Ty::Int(int) => ty = Ty::Int(int),
+                Ty::Float(float) => ty = Ty::Float(float),
+                _ => {}
+            }
+        }
+        if self.report {
+            self.typed_exprs.insert(expr.span, ty.clone());
+            if matches!(expr.kind, ExprKind::Call { .. }) {
+                if let Some(info) = self.typed_calls.get_mut(&expr.span) {
+                    info.ret = ty.clone();
+                }
+            }
+        }
+        ty
+    }
+
+    fn expr_inner(&mut self, expr: &Expr, expected: &Ty) -> Ty {
+        match &expr.kind {
+            ExprKind::Int(_) => {
+                let expected = self.whnf(expected);
+                let ty = int_literal_type(&expected);
+                self.last_region = self.current_region();
+                ty
+            }
+            ExprKind::Float(_) => {
+                let expected = self.whnf(expected);
+                let ty = float_literal_type(&expected);
+                self.last_region = self.current_region();
+                ty
+            }
+            ExprKind::Str(_) => {
+                self.last_region = self.current_region();
+                Ty::Slice(Box::new(Ty::Int(Int::U8)))
+            }
+            ExprKind::Char(_) => {
+                self.last_region = self.current_region();
+                Ty::Int(Int::U8)
+            }
+            ExprKind::Bool(_) => {
+                self.last_region = self.current_region();
+                Ty::Bool
+            }
+            ExprKind::Name(name) => self.name_expr(name, expr.span),
+            ExprKind::Field { target, name } => {
+                let ty = self.expr(target, &Ty::Unknown);
+                let region = self.last_region;
+                let result = self.field_type(&ty, name, expr.span);
+                self.last_region = region;
+                result
+            }
+            ExprKind::Variant { name, payload } => {
+                let ty = self.variant_expr(name, payload, expected, expr.span);
+                self.last_region = self.current_region();
+                ty
+            }
+            ExprKind::Call { callee, args } => self.call(callee, args, expected, expr.span),
+            ExprKind::Index { target, index } => {
+                let ty = self.expr(target, &Ty::Unknown);
+                let region = self.last_region;
+                self.expr(index, &Ty::Int(Int::I32));
+                let result = self.element_type(&ty, expr.span);
+                self.last_region = region;
+                result
+            }
+            ExprKind::Slice { target, start, end } => {
+                self.slice_expr(target, start, end, expr.span)
+            }
+            ExprKind::Or { value, fallback } => self.or_expr(value, fallback, expected),
+            ExprKind::Fail => {
+                self.error(expr.span, "`fail` is only valid as `or fail`");
+                self.last_region = self.current_region();
+                Ty::Unknown
+            }
+            ExprKind::If {
+                branches,
+                otherwise,
+            } => self.if_expr(branches, otherwise, expected),
+            ExprKind::While { cond, body } => self.while_expr(cond, body),
+            ExprKind::Match { value, arms } => self.match_expr(value, arms, expected),
+            ExprKind::Region { name, body } => self.region_expr(name, body, expr.span),
+            ExprKind::Subregion { name, body } => self.subregion_expr(name, body, expr.span),
+            ExprKind::Using { target, body } => self.using_expr(target, body),
+            ExprKind::Fn { params, body } => self.closure_expr(params, body, expected),
+        }
+    }
+
+    fn name_expr(&mut self, name: &str, span: Span) -> Ty {
+        if let Some((index, var)) = self
+            .lookup_var_at(name)
+            .map(|(index, var)| (index, var.clone()))
+        {
+            self.note_capture(index);
+            if !var.alive {
+                self.error(span, format!("binding `{name}` has already been moved"));
+            }
+            self.last_region = var.region;
+            return self.instantiate(&var.ty);
+        }
+        if let Some(def) = self.values.get(name).cloned() {
+            if let Some(sig) = &def.sig {
+                if !sig.type_params.is_empty() {
+                    self.error(
+                        span,
+                        format!("generic function `{name}` needs type arguments"),
+                    );
+                }
+            }
+            self.last_region = MAIN_REGION;
+            return self.instantiate(&def.ty);
+        }
+        if let Some(module) = self.modules.get(name) {
+            self.error(
+                span,
+                format!(
+                    "module `{name}` cannot be used as a value ({module}): module loading is not implemented"
+                ),
+            );
+            self.last_region = self.current_region();
+            return Ty::Unknown;
+        }
+        if self.types.contains_key(name) || builtin_type_name(name) {
+            self.error(span, format!("type `{name}` cannot be used as a value"));
+            self.last_region = self.current_region();
+            return Ty::Unknown;
+        }
+        self.error(span, format!("unknown name `{name}`"));
+        self.last_region = self.current_region();
+        Ty::Unknown
+    }
+
+    fn expect(&mut self, span: Span, expected: &Ty, actual: &Ty) {
+        let expected = self.resolved(expected);
+        let actual = self.resolved(actual);
+        if matches!(self.whnf(&expected), Ty::Unknown) {
+            return;
+        }
+        let closure_to_handle =
+            matches!(actual, Ty::Closure(..)) && self.fn_ty(&expected).is_some();
+        if closure_to_handle {
+            self.error(
+                span,
+                "capturing closure cannot be stored in a typed function handle",
+            );
+        } else {
+            let mark = self.infer.checkpoint();
+            if !self.unify_types(&expected, &actual) {
+                self.infer.rollback(mark);
+                if has_unknown(&actual) {
+                    self.error(
+                        span,
+                        format!(
+                            "expected {expected}, found {actual}; add an annotation to resolve the unknown type"
+                        ),
+                    );
+                } else {
+                    self.error(span, format!("expected {expected}, found {actual}"));
+                }
+            }
+        }
+    }
+
+    fn typed_handle_value(&mut self, value: &Expr, expected: &Ty) {
+        if self.fn_ty(expected).is_some() {
+            self.check_typed_handle_arg(value, value.span);
+        }
+    }
+
+    fn check_typed_handle_arg(&mut self, arg: &Expr, span: Span) {
+        let ExprKind::Name(fn_name) = &arg.kind else {
+            return;
+        };
+        let fn_name = fn_name.clone();
+        if self.lookup_var(&fn_name).is_some() || !self.values.contains_key(&fn_name) {
+            return;
+        }
+        let Some(stores) = self.func_handle_stores.get(&fn_name).cloned() else {
+            return;
+        };
+        for (dest, source) in stores {
+            self.error(
+                span,
+                format!(
+                    "`{fn_name}` stores handle parameter `{source}` into handle parameter `{dest}`; it cannot be used as a typed function handle"
+                ),
+            );
+        }
+    }
+
+    fn field_type(&mut self, ty: &Ty, name: &str, span: Span) -> Ty {
+        let ty = self.resolved(ty);
+        match &ty {
+            Ty::Unknown => Ty::Unknown,
+            Ty::Infer(_) => {
+                let mut owners = Vec::new();
+                let mut names: Vec<_> = self.types.keys().cloned().collect();
+                names.sort();
+                for type_name in names {
+                    let Some(def) = self.types.get(&type_name) else {
+                        continue;
+                    };
+                    if let TypeShape::Product(fields) = &def.shape {
+                        if fields.iter().any(|(field, _)| field == name) {
+                            owners.push(type_name);
+                        }
+                    }
+                }
+                if owners.len() != 1 {
+                    if owners.is_empty() {
+                        self.error(span, format!("type {ty} has no field `{name}`"));
+                    } else {
+                        self.error(
+                            span,
+                            format!("field `{name}` is ambiguous; annotate the value"),
+                        );
+                    }
+                    return Ty::Unknown;
+                }
+                let type_name = owners.remove(0);
+                let def = self.types[&type_name].clone();
+                let args: Vec<Ty> = (0..def.params.len()).map(|_| self.fresh()).collect();
+                let TypeShape::Product(fields) = &def.shape else {
+                    return Ty::Unknown;
+                };
+                let field_ty = fields
+                    .iter()
+                    .find(|(field, _)| field == name)
+                    .map(|(_, field_ty)| substitute(field_ty, &subst_for(&def.params, &args)))
+                    .unwrap_or(Ty::Unknown);
+                let receiver = Ty::Named(type_name, args);
+                self.unify_types(&ty, &receiver);
+                field_ty
+            }
+            Ty::Named(type_name, args) => {
+                let Some(def) = self.types.get(type_name).cloned() else {
+                    self.error(span, format!("unknown type `{type_name}`"));
+                    return Ty::Unknown;
+                };
+                let TypeShape::Product(fields) = &def.shape else {
+                    self.error(span, format!("type `{type_name}` has no fields"));
+                    return Ty::Unknown;
+                };
+                let Some((_, field_ty)) = fields.iter().find(|(field, _)| field == name) else {
+                    self.error(span, format!("type `{type_name}` has no field `{name}`"));
+                    return Ty::Unknown;
+                };
+                let subst = subst_for(&def.params, args);
+                substitute(field_ty, &subst)
+            }
+            _ => {
+                self.error(span, format!("type {ty} has no field `{name}`"));
+                Ty::Unknown
+            }
+        }
+    }
+
+    fn element_type(&mut self, ty: &Ty, span: Span) -> Ty {
+        let ty = self.resolved(ty);
+        match &ty {
+            Ty::Slice(item) => (**item).clone(),
+            Ty::Infer(_) => {
+                let item = self.fresh();
+                let slice = Ty::Slice(Box::new(item.clone()));
+                if self.unify_types(&ty, &slice) {
+                    item
+                } else {
+                    Ty::Unknown
+                }
+            }
+            Ty::Unknown => Ty::Unknown,
+            _ => {
+                self.error(span, format!("type {ty} cannot be indexed"));
+                Ty::Unknown
+            }
+        }
+    }
+
+    fn slice_expr(
+        &mut self,
+        target: &Expr,
+        start: &Option<Box<Expr>>,
+        end: &Option<Box<Expr>>,
+        span: Span,
+    ) -> Ty {
+        let ty = self.expr(target, &Ty::Unknown);
+        let region = self.last_region;
+        if let Some(start) = start {
+            self.expr(start, &Ty::Int(Int::I32));
+        }
+        if let Some(end) = end {
+            self.expr(end, &Ty::Int(Int::I32));
+        }
+        self.last_region = region;
+        let ty = self.resolved(&ty);
+        match &ty {
+            Ty::Slice(item) => Ty::Slice(item.clone()),
+            Ty::Infer(_) => {
+                let item = self.fresh();
+                let slice = Ty::Slice(Box::new(item));
+                self.unify_types(&ty, &slice);
+                slice
+            }
+            Ty::Unknown => Ty::Unknown,
+            other => {
+                self.error(span, format!("type {other} cannot be sliced"));
+                Ty::Unknown
+            }
+        }
+    }
+
+    fn or_expr(&mut self, value: &Expr, fallback: &Expr, _expected: &Ty) -> Ty {
+        let ty = self.expr(value, &Ty::Unknown);
+        let ty = self.resolved(&ty);
+        let value_region = self.last_region;
+        let value_state = self.capture_state();
+        let fail = matches!(fallback.kind, ExprKind::Fail);
+        let mut fallback_region = None;
+        let mut eval_fallback = false;
+        let result = match ty {
+            Ty::Option(item) => {
+                if fail {
+                    self.error(
+                        fallback.span,
+                        "`or fail` needs a result; options use `or <expr>`",
+                    );
+                    self.early_returns.push(value_state.clone());
+                } else {
+                    self.expr(fallback, &item);
+                    fallback_region = Some(self.last_region);
+                    eval_fallback = true;
+                }
+                *item
+            }
+            Ty::Result(item, err) => {
+                if fail {
+                    self.early_returns.push(value_state.clone());
+                    self.check_error_propagation(&err, fallback.span);
+                    self.check_error_region(&err, value_region, fallback.span);
+                } else {
+                    self.error(
+                        fallback.span,
+                        "a result has no `or <expr>` form; use `or fail` or match",
+                    );
+                    self.expr(fallback, &Ty::Unknown);
+                    fallback_region = Some(self.last_region);
+                    eval_fallback = true;
+                }
+                *item
+            }
+            Ty::Infer(id) => {
+                let receiver = Ty::Infer(id);
+                if fail {
+                    let ok = self.fresh();
+                    let err = self.fresh();
+                    let result = Ty::Result(Box::new(ok.clone()), Box::new(err.clone()));
+                    self.unify_types(&receiver, &result);
+                    self.early_returns.push(value_state.clone());
+                    self.check_error_propagation(&err, fallback.span);
+                    let resolved = self.resolved(&err);
+                    self.check_error_region(&resolved, value_region, fallback.span);
+                    ok
+                } else {
+                    let item = self.fresh();
+                    let option = Ty::Option(Box::new(item.clone()));
+                    self.unify_types(&receiver, &option);
+                    self.expr(fallback, &item);
+                    fallback_region = Some(self.last_region);
+                    eval_fallback = true;
+                    item
+                }
+            }
+            Ty::Unknown => {
+                if !fail {
+                    self.expr(fallback, &Ty::Unknown);
+                    fallback_region = Some(self.last_region);
+                    eval_fallback = true;
+                } else {
+                    self.early_returns.push(value_state.clone());
+                }
+                Ty::Unknown
+            }
+            other => {
+                if fail {
+                    self.error(
+                        fallback.span,
+                        format!("`or fail` needs a result, found {other}"),
+                    );
+                    self.early_returns.push(value_state.clone());
+                } else {
+                    self.error(
+                        fallback.span,
+                        format!("`or` needs an option, found {other}"),
+                    );
+                    self.expr(fallback, &Ty::Unknown);
+                    fallback_region = Some(self.last_region);
+                    eval_fallback = true;
+                }
+                Ty::Unknown
+            }
+        };
+        if eval_fallback {
+            let fallback_state = self.capture_state();
+            self.merge_states(&value_state, &[value_state.clone(), fallback_state]);
+        }
+        self.last_region = match fallback_region {
+            Some(fallback_region) => self.merge_regions(value_region, fallback_region),
+            None => value_region,
+        };
+        self.resolved(&result)
+    }
+
+    fn capture_state(&self) -> Vec<HashMap<String, Var>> {
+        self.scopes.clone()
+    }
+
+    fn restore_state(&mut self, state: &[HashMap<String, Var>]) {
+        self.scopes = state.to_vec();
+    }
+
+    fn merge_states(
+        &mut self,
+        base: &[HashMap<String, Var>],
+        states: &[Vec<HashMap<String, Var>>],
+    ) {
+        if states.is_empty() {
+            self.scopes = base.to_vec();
+            return;
+        }
+        let mut merged = base.to_vec();
+        for si in 0..merged.len() {
+            let names: Vec<String> = merged[si].keys().cloned().collect();
+            for name in names {
+                let mut alive = true;
+                let mut dead = true;
+                let mut unique = true;
+                let mut regions = Vec::new();
+                let mut refs = Vec::new();
+                let mut ty = merged[si][&name].ty.clone();
+                let mut storage = merged[si][&name].storage;
+                let mut first_storage = true;
+                let mut storage_matches = true;
+                for state in states {
+                    match state.get(si).and_then(|scope| scope.get(&name)) {
+                        Some(var) => {
+                            alive &= var.alive;
+                            dead &= var.dead;
+                            unique &= var.unique;
+                            regions.push(var.region);
+                            for region in &var.refs {
+                                if !refs.contains(region) {
+                                    refs.push(*region);
+                                }
+                            }
+                            if first_storage {
+                                storage = var.storage;
+                                first_storage = false;
+                            } else if storage != var.storage {
+                                storage_matches = false;
+                            }
+                            if matches!(ty, Ty::IntLit) && !matches!(var.ty, Ty::IntLit) {
+                                ty = var.ty.clone();
+                            }
+                        }
+                        None => {
+                            alive = false;
+                            dead = false;
+                            unique = false;
+                            storage_matches = false;
+                        }
+                    }
+                }
+                if !storage_matches {
+                    storage = merged[si][&name].storage;
+                }
+                let mut region = merged[si][&name].region;
+                if let Some(first) = regions.first().copied() {
+                    region = first;
+                    for other in regions.iter().skip(1) {
+                        region = self.merge_regions(region, *other);
+                    }
+                }
+                if let Some(var) = merged[si].get_mut(&name) {
+                    var.alive = alive;
+                    var.dead = dead;
+                    var.unique = unique;
+                    var.ty = ty;
+                    var.region = region;
+                    var.storage = storage;
+                    var.refs = refs;
+                }
+            }
+        }
+        self.scopes = merged;
+    }
+
+    fn if_expr(&mut self, branches: &[IfBranch], otherwise: &Option<Block>, expected: &Ty) -> Ty {
+        let base = self.capture_state();
+        let mut states = Vec::new();
+        let mut result = None;
+        let mut result_regions = Vec::new();
+        let expected = self.resolved(expected);
+        let branch_expected = if matches!(self.whnf(&expected), Ty::Infer(_)) {
+            Ty::Unknown
+        } else {
+            expected.clone()
+        };
+        let mut failed = false;
+        for branch in branches {
+            self.restore_state(&base);
+            self.expr(&branch.cond, &Ty::Bool);
+            let before = self.errors.len();
+            let ty = self.block(&branch.body, &branch_expected);
+            failed |= self.errors.len() > before;
+            result_regions.push(self.last_region);
+            states.push(self.capture_state());
+            result = Some(self.join(result, ty, branch.body.span, !failed));
+        }
+        if let Some(otherwise) = otherwise {
+            self.restore_state(&base);
+            let before = self.errors.len();
+            let ty = self.block(otherwise, &branch_expected);
+            failed |= self.errors.len() > before;
+            result_regions.push(self.last_region);
+            states.push(self.capture_state());
+            result = Some(self.join(result, ty, otherwise.span, !failed));
+        } else {
+            let expected_ty = self.resolved(&expected);
+            if matches!(self.whnf(&expected_ty), Ty::Infer(_)) {
+                self.unify_types(&expected_ty, &Ty::Void);
+            } else if !is_void(&expected_ty) {
+                self.error(
+                    branches[0].body.span,
+                    format!("an `if` without `else` cannot produce {expected_ty}"),
+                );
+            }
+            states.push(base.clone());
+        }
+        self.merge_states(&base, &states);
+        let expected_ty = self.resolved(&expected);
+        let ty = match self.whnf(&expected_ty) {
+            Ty::Unknown => result.unwrap_or(Ty::Void),
+            Ty::Infer(_) if otherwise.is_some() => result.unwrap_or(Ty::Void),
+            _ => self.resolved(&expected_ty),
+        };
+        self.last_region = if result_regions.is_empty() {
+            self.current_region()
+        } else {
+            let mut region = result_regions[0];
+            for other in result_regions.iter().skip(1) {
+                region = self.merge_regions(region, *other);
+            }
+            region
+        };
+        ty
+    }
+
+    fn join(&mut self, left: Option<Ty>, right: Ty, span: Span, report: bool) -> Ty {
+        let Some(left) = left else {
+            return self.resolved(&right);
+        };
+        let left = self.resolved(&left);
+        let right = self.resolved(&right);
+        let mark = self.infer.checkpoint();
+        if self.unify_types(&left, &right) {
+            let left = self.resolved(&left);
+            let right = self.resolved(&right);
+            return match (&left, &right) {
+                (Ty::Unknown, _) => right,
+                (Ty::IntLit, Ty::Int(_) | Ty::Float(_)) => right,
+                _ => left,
+            };
+        }
+        self.infer.rollback(mark);
+        if report {
+            if has_unknown(&left) || has_unknown(&right) {
+                self.error(
+                    span,
+                    format!("branches have unknown types: {left} and {right}; add an annotation"),
+                );
+            } else {
+                self.error(
+                    span,
+                    format!("branches have different types: {left} and {right}"),
+                );
+            }
+        }
+        left
+    }
+
+    fn while_expr(&mut self, cond: &Expr, body: &Block) -> Ty {
+        self.expr(cond, &Ty::Bool);
+        let after_cond = self.capture_state();
+        self.block(body, &Ty::Unknown);
+        let body_end = self.capture_state();
+        self.merge_states(&after_cond, &[after_cond.clone(), body_end]);
+        self.last_region = self.current_region();
+        Ty::Void
+    }
+
+    fn match_expr(&mut self, value: &Expr, arms: &[MatchArm], expected: &Ty) -> Ty {
+        let mut ty = self.expr(value, &Ty::Unknown);
+        ty = self.resolved(&ty);
+        let value_region = self.last_region;
+        if matches!(self.whnf(&ty), Ty::Unknown | Ty::Infer(_)) {
+            let mut names = Vec::new();
+            for arm in arms {
+                if let PatternKind::Variant { name, .. } = &arm.pattern.kind {
+                    if !names.contains(name) {
+                        names.push(name.clone());
+                    }
+                }
+            }
+            if !names.is_empty() {
+                let owners = self.matching_variant_owners(&names);
+                if owners.len() == 1 {
+                    let inferred = self.instantiate_variant_owner(&owners[0]);
+                    if matches!(self.whnf(&ty), Ty::Infer(_)) {
+                        self.unify_types(&ty, &inferred);
+                    }
+                    ty = self.resolved(&inferred);
+                } else if owners.is_empty() {
+                    let mut reported = false;
+                    for arm in arms {
+                        if let PatternKind::Variant { name, .. } = &arm.pattern.kind {
+                            if self
+                                .matching_variant_owners(std::slice::from_ref(name))
+                                .is_empty()
+                            {
+                                self.error(arm.pattern.span, format!("unknown variant `.{name}`"));
+                                reported = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !reported {
+                        self.error(
+                            value.span,
+                            "match patterns do not fit one union or enum; annotate the value",
+                        );
+                    }
+                    ty = Ty::Unknown;
+                } else {
+                    self.error(
+                        value.span,
+                        "match value type is ambiguous; annotate the value",
+                    );
+                    ty = Ty::Unknown;
+                }
+            }
+        }
+        let variants = self.variants_of(&ty);
+        if variants.is_none() && !matches!(self.whnf(&ty), Ty::Unknown | Ty::Infer(_)) {
+            self.error(
+                value.span,
+                format!("match needs a union or enum, found {ty}"),
+            );
+        }
+        let base = self.capture_state();
+        let mut states = Vec::new();
+        let mut result = None;
+        let mut result_regions = Vec::new();
+        let mut failed = false;
+        for arm in arms {
+            self.restore_state(&base);
+            self.scopes.push(HashMap::new());
+            let mut bindings = Vec::new();
+            self.bind_pattern(&arm.pattern, &ty, &mut bindings);
+            for (name, binding_ty, span) in bindings {
+                if self.report {
+                    self.local_types
+                        .push((span, format!("binding `{name}`"), binding_ty.clone()));
+                }
+                self.bind(
+                    &name,
+                    Var {
+                        ty: binding_ty,
+                        mutable: false,
+                        consume: false,
+                        creator: false,
+                        alive: true,
+                        dead: false,
+                        unique: false,
+                        region: value_region,
+                        storage: None,
+                        refs: Vec::new(),
+                        handle_param: false,
+                        handle_origin: None,
+                    },
+                    span,
+                );
+            }
+            let before = self.errors.len();
+            let arm_ty = self.block(&arm.body, expected);
+            failed |= self.errors.len() > before;
+            result_regions.push(self.last_region);
+            result = Some(self.join(result, arm_ty, arm.body.span, !failed));
+            self.scopes.pop();
+            states.push(self.capture_state());
+        }
+        if states.is_empty() {
+            states.push(base.clone());
+        }
+        self.merge_states(&base, &states);
+        if let Some(variants) = variants {
+            self.check_exhaustive(&variants, arms, value.span);
+        }
+        let expected_ty = self.resolved(expected);
+        let ty = if matches!(self.whnf(&expected_ty), Ty::Unknown) {
+            result.unwrap_or(Ty::Void)
+        } else {
+            self.resolved(&expected_ty)
+        };
+        self.last_region = if result_regions.is_empty() {
+            value_region
+        } else {
+            let mut region = result_regions[0];
+            for other in result_regions.iter().skip(1) {
+                region = self.merge_regions(region, *other);
+            }
+            region
+        };
+        ty
+    }
+
+    fn bind_pattern(&mut self, pattern: &Pattern, ty: &Ty, out: &mut Vec<(String, Ty, Span)>) {
+        if self.report {
+            let resolved = self.resolved(ty);
+            self.typed_patterns.insert(pattern.span, resolved);
+        }
+        match &pattern.kind {
+            PatternKind::Wildcard => {}
+            PatternKind::Bind(name) => {
+                if self.report {
+                    let resolved = self.resolved(ty);
+                    self.typed_bindings.insert(pattern.span, resolved);
+                }
+                out.push((name.clone(), ty.clone(), pattern.span))
+            }
+            PatternKind::Variant { name, fields } => {
+                let mut ty = self.resolved(ty);
+                let mut variants = self.variants_of(&ty);
+                if variants.is_none() && matches!(self.whnf(&ty), Ty::Infer(_)) {
+                    let owners = self.matching_variant_owners(std::slice::from_ref(name));
+                    if owners.len() == 1 {
+                        let inferred = self.instantiate_variant_owner(&owners[0]);
+                        self.unify_types(&ty, &inferred);
+                        ty = self.resolved(&inferred);
+                        variants = self.variants_of(&ty);
+                    } else if owners.is_empty() {
+                        self.error(pattern.span, format!("unknown variant `.{name}`"));
+                        for field in fields {
+                            self.bind_pattern(field, &Ty::Unknown, out);
+                        }
+                        return;
+                    } else {
+                        self.error(
+                            pattern.span,
+                            format!("variant `.{name}` is ambiguous; annotate the value"),
+                        );
+                        for field in fields {
+                            self.bind_pattern(field, &Ty::Unknown, out);
+                        }
+                        return;
+                    }
+                }
+                let Some(variants) = variants else {
+                    if matches!(self.whnf(&ty), Ty::Unknown) {
+                        for field in fields {
+                            self.bind_pattern(field, &Ty::Unknown, out);
+                        }
+                    } else {
+                        self.error(pattern.span, format!("cannot match `.{name}` on type {ty}"));
+                    }
+                    return;
+                };
+                let Some((_, payload)) = variants.iter().find(|(variant, _)| variant == name)
+                else {
+                    self.error(pattern.span, format!("type {ty} has no variant `.{name}`"));
+                    return;
+                };
+                if fields.len() > 1 {
+                    self.error(pattern.span, format!("variant `.{name}` takes one payload"));
+                }
+                match (payload, fields.first()) {
+                    (None, Some(_)) => {
+                        self.error(pattern.span, format!("variant `.{name}` has no payload"))
+                    }
+                    (Some(payload), Some(field)) => self.bind_pattern(field, payload, out),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn matching_variant_owners(&self, names: &[String]) -> Vec<VariantOwner> {
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let mut owners = Vec::new();
+        if names.iter().all(|name| name == "some" || name == "none") {
+            owners.push(VariantOwner::Option);
+        }
+        if names.iter().all(|name| name == "ok" || name == "err") {
+            owners.push(VariantOwner::Result);
+        }
+        let mut type_names: Vec<String> = self.types.keys().cloned().collect();
+        type_names.sort();
+        for type_name in type_names {
+            let Some(def) = self.types.get(&type_name) else {
+                continue;
+            };
+            let found = match &def.shape {
+                TypeShape::Union(variants) => names
+                    .iter()
+                    .all(|name| variants.iter().any(|(variant, _)| variant == name)),
+                TypeShape::Enum(variants) => names.iter().all(|name| variants.contains(name)),
+                _ => false,
+            };
+            if found {
+                owners.push(VariantOwner::Named(type_name));
+            }
+        }
+        owners
+    }
+
+    fn instantiate_variant_owner(&mut self, owner: &VariantOwner) -> Ty {
+        match owner {
+            VariantOwner::Option => Ty::Option(Box::new(self.fresh())),
+            VariantOwner::Result => {
+                let ok = self.fresh();
+                let err = self.fresh();
+                Ty::Result(Box::new(ok), Box::new(err))
+            }
+            VariantOwner::Named(type_name) => {
+                let arity = self.types.get(type_name).map_or(0, |def| def.params.len());
+                let mut args = Vec::with_capacity(arity);
+                for _ in 0..arity {
+                    args.push(self.fresh());
+                }
+                Ty::Named(type_name.clone(), args)
+            }
+        }
+    }
+
+    fn variants_of(&self, ty: &Ty) -> Option<Vec<(String, Option<Ty>)>> {
+        let ty = self.resolved(ty);
+        match &ty {
+            Ty::Option(item) => Some(vec![
+                ("none".to_string(), None),
+                ("some".to_string(), Some((**item).clone())),
+            ]),
+            Ty::Result(ok, err) => Some(vec![
+                ("ok".to_string(), Some((**ok).clone())),
+                ("err".to_string(), Some((**err).clone())),
+            ]),
+            Ty::Named(name, args) => {
+                let def = self.types.get(name)?;
+                match &def.shape {
+                    TypeShape::Union(variants) => {
+                        let subst = subst_for(&def.params, args);
+                        Some(
+                            variants
+                                .iter()
+                                .map(|(name, payload)| {
+                                    (
+                                        name.clone(),
+                                        payload.as_ref().map(|ty| substitute(ty, &subst)),
+                                    )
+                                })
+                                .collect(),
+                        )
+                    }
+                    TypeShape::Enum(variants) => {
+                        Some(variants.iter().map(|name| (name.clone(), None)).collect())
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn check_exhaustive(
+        &mut self,
+        variants: &[(String, Option<Ty>)],
+        arms: &[MatchArm],
+        span: Span,
+    ) {
+        if arms
+            .iter()
+            .any(|arm| matches!(arm.pattern.kind, PatternKind::Wildcard))
+        {
+            return;
+        }
+        let mut missing = Vec::new();
+        for (name, payload) in variants {
+            let fields: Vec<&[Pattern]> = arms
+                .iter()
+                .filter_map(|arm| match &arm.pattern.kind {
+                    PatternKind::Variant {
+                        name: arm_name,
+                        fields,
+                    } if arm_name == name => Some(fields.as_slice()),
+                    _ => None,
+                })
+                .collect();
+            if fields.is_empty() {
+                missing.push(name.clone());
+                continue;
+            }
+            let Some(payload) = payload else {
+                continue;
+            };
+            if fields.iter().any(|fields| fields.is_empty()) {
+                continue;
+            }
+            let nested: Vec<&Pattern> = fields.iter().filter_map(|fields| fields.first()).collect();
+            let nested_missing = self.patterns_exhaust(payload, &nested);
+            if !nested_missing.is_empty() {
+                self.error(
+                    span,
+                    format!(
+                        "match on `.{name}` is missing {}",
+                        format_variants(&nested_missing)
+                    ),
+                );
+            }
+        }
+        if !missing.is_empty() {
+            self.error(
+                span,
+                format!("match is missing {}", format_variants(&missing)),
+            );
+        }
+    }
+
+    fn patterns_exhaust(&self, ty: &Ty, patterns: &[&Pattern]) -> Vec<String> {
+        if patterns
+            .iter()
+            .any(|pattern| matches!(pattern.kind, PatternKind::Wildcard | PatternKind::Bind(_)))
+        {
+            return Vec::new();
+        }
+        let Some(variants) = self.variants_of(ty) else {
+            return Vec::new();
+        };
+        let mut missing = Vec::new();
+        for (name, payload) in variants {
+            let fields: Vec<&[Pattern]> = patterns
+                .iter()
+                .filter_map(|pattern| match &pattern.kind {
+                    PatternKind::Variant {
+                        name: pattern_name,
+                        fields,
+                    } if pattern_name == &name => Some(fields.as_slice()),
+                    _ => None,
+                })
+                .collect();
+            if fields.is_empty() {
+                missing.push(name);
+                continue;
+            }
+            let Some(payload) = payload else {
+                continue;
+            };
+            if fields.iter().any(|fields| fields.is_empty()) {
+                continue;
+            }
+            let nested: Vec<&Pattern> = fields.iter().filter_map(|fields| fields.first()).collect();
+            missing.extend(self.patterns_exhaust(&payload, &nested));
+        }
+        missing
+    }
+
+    fn reset_regions(&mut self, baseline: RegionId) {
+        self.regions = vec![
+            RegionNode {
+                parent: None,
+                depth: 0,
+                name: Some("main".to_string()),
+                kind: RegionKind::Root,
+            },
+            RegionNode {
+                parent: Some(MAIN_REGION),
+                depth: 1,
+                name: None,
+                kind: RegionKind::Caller,
+            },
+        ];
+        self.region_stack = vec![baseline];
+        self.region_names = vec![("main".to_string(), MAIN_REGION)];
+        self.required_nodes.clear();
+        self.subregions.clear();
+        self.last_region = baseline;
+    }
+
+    fn recompute_depths(&mut self) {
+        let count = self.regions.len();
+        for _ in 0..=count {
+            for id in 0..count {
+                let parent = self.regions[id].parent;
+                let depth = match parent {
+                    Some(parent) if parent < count => self.regions[parent].depth + 1,
+                    _ => 0,
+                };
+                self.regions[id].depth = depth;
+            }
+        }
+    }
+
+    fn ensure_required_region(&mut self, name: &str) -> RegionId {
+        if let Some(id) = self.required_nodes.get(name) {
+            return *id;
+        }
+        let parent = self
+            .regions
+            .get(CALL_REGION)
+            .and_then(|node| node.parent)
+            .unwrap_or(MAIN_REGION);
+        let depth = self.regions.get(parent).map_or(0, |node| node.depth + 1);
+        let id = self.regions.len();
+        self.regions.push(RegionNode {
+            parent: Some(parent),
+            depth,
+            name: Some(name.to_string()),
+            kind: RegionKind::Required,
+        });
+        if let Some(caller) = self.regions.get_mut(CALL_REGION) {
+            caller.parent = Some(id);
+        }
+        self.required_nodes.insert(name.to_string(), id);
+        self.region_names.push((name.to_string(), id));
+        self.recompute_depths();
+        id
+    }
+
+    fn required_region_name(&self, id: RegionId) -> Option<String> {
+        self.required_nodes
+            .iter()
+            .find_map(|(name, node)| (*node == id).then(|| name.clone()))
+    }
+
+    fn active_region_id(&self, name: &str) -> Option<RegionId> {
+        self.region_names
+            .iter()
+            .rev()
+            .find_map(|(existing, id)| (existing == name).then_some(*id))
+    }
+
+    fn current_region(&self) -> RegionId {
+        *self.region_stack.last().unwrap_or(&MAIN_REGION)
+    }
+
+    fn region_label(&self, id: RegionId) -> String {
+        match self.regions.get(id) {
+            Some(node) => match &node.name {
+                Some(name) => name.clone(),
+                None => match node.kind {
+                    RegionKind::Root => "main".to_string(),
+                    RegionKind::Caller => "caller".to_string(),
+                    RegionKind::Region => "region".to_string(),
+                    RegionKind::Subregion => "subregion".to_string(),
+                    RegionKind::Required => "required region".to_string(),
+                    RegionKind::Storage => "storage".to_string(),
+                },
+            },
+            None => "unknown".to_string(),
+        }
+    }
+
+    fn push_region_node(
+        &mut self,
+        parent: RegionId,
+        name: Option<String>,
+        kind: RegionKind,
+    ) -> RegionId {
+        let depth = self.regions.get(parent).map_or(0, |node| node.depth + 1);
+        let id = self.regions.len();
+        self.regions.push(RegionNode {
+            parent: Some(parent),
+            depth,
+            name,
+            kind,
+        });
+        id
+    }
+
+    fn is_ancestor(&self, ancestor: RegionId, mut node: RegionId) -> bool {
+        loop {
+            if node == ancestor {
+                return true;
+            }
+            match self.regions.get(node).and_then(|n| n.parent) {
+                Some(parent) => node = parent,
+                None => return false,
+            }
+        }
+    }
+
+    fn merge_regions(&self, a: RegionId, b: RegionId) -> RegionId {
+        let Some(mut x) = self.regions.get(a).map(|n| n.depth) else {
+            return a;
+        };
+        let Some(mut y) = self.regions.get(b).map(|n| n.depth) else {
+            return a;
+        };
+        let mut left = a;
+        let mut right = b;
+        while x > y {
+            let Some(parent) = self.regions.get(left).and_then(|n| n.parent) else {
+                break;
+            };
+            left = parent;
+            x -= 1;
+        }
+        while y > x {
+            let Some(parent) = self.regions.get(right).and_then(|n| n.parent) else {
+                break;
+            };
+            right = parent;
+            y -= 1;
+        }
+        while left != right {
+            let Some(parent) = self.regions.get(left).and_then(|n| n.parent) else {
+                break;
+            };
+            left = parent;
+            let Some(parent) = self.regions.get(right).and_then(|n| n.parent) else {
+                break;
+            };
+            right = parent;
+        }
+        left
+    }
+
+    fn scan_regions(&mut self) {
+        self.item_declared.clear();
+        let mut active = vec!["main".to_string()];
+        for index in 0..self.program.items.len() {
+            let item = self.program.items[index].clone();
+            self.declared_regions.clear();
+            match item.kind {
+                ItemKind::Fn { body, .. } => {
+                    self.scan_block_regions(&body, &mut active);
+                }
+                ItemKind::Let { value, .. } => {
+                    self.scan_expr_regions(&value, &mut active);
+                }
+                _ => {}
+            }
+            self.item_declared.push(self.declared_regions.clone());
+        }
+    }
+
+    fn scan_block_regions(&mut self, block: &Block, active: &mut Vec<String>) {
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                StmtKind::Let { value, .. } => {
+                    self.scan_expr_regions(value, active);
+                }
+                StmtKind::Assign { target, value } => {
+                    self.scan_expr_regions(target, active);
+                    self.scan_expr_regions(value, active);
+                }
+                StmtKind::Expr(expr) => self.scan_expr_regions(expr, active),
+            }
+        }
+    }
+
+    fn scan_expr_regions(&mut self, expr: &Expr, active: &mut Vec<String>) {
+        match &expr.kind {
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Str(_)
+            | ExprKind::Char(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Name(_)
+            | ExprKind::Fail => {}
+            ExprKind::Field { target, .. } => self.scan_expr_regions(target, active),
+            ExprKind::Variant { payload, .. } => {
+                for arg in payload {
+                    self.scan_expr_regions(arg, active);
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                self.scan_expr_regions(callee, active);
+                for arg in args {
+                    self.scan_expr_regions(arg, active);
+                }
+            }
+            ExprKind::Index { target, index } => {
+                self.scan_expr_regions(target, active);
+                self.scan_expr_regions(index, active);
+            }
+            ExprKind::Slice { target, start, end } => {
+                self.scan_expr_regions(target, active);
+                if let Some(start) = start {
+                    self.scan_expr_regions(start, active);
+                }
+                if let Some(end) = end {
+                    self.scan_expr_regions(end, active);
+                }
+            }
+            ExprKind::Or { value, fallback } => {
+                self.scan_expr_regions(value, active);
+                self.scan_expr_regions(fallback, active);
+            }
+            ExprKind::If {
+                branches,
+                otherwise,
+            } => {
+                for branch in branches {
+                    self.scan_expr_regions(&branch.cond, active);
+                    self.scan_block_regions(&branch.body, active);
+                }
+                if let Some(otherwise) = otherwise {
+                    self.scan_block_regions(otherwise, active);
+                }
+            }
+            ExprKind::While { cond, body } => {
+                self.scan_expr_regions(cond, active);
+                self.scan_block_regions(body, active);
+            }
+            ExprKind::Match { value, arms } => {
+                self.scan_expr_regions(value, active);
+                for arm in arms {
+                    self.scan_block_regions(&arm.body, active);
+                }
+            }
+            ExprKind::Region { name, body } | ExprKind::Subregion { name, body } => {
+                let mut pushed = false;
+                if let Some(name) = name {
+                    self.declared_regions.insert(name.clone());
+                    if active.iter().any(|existing| existing == name) {
+                        self.error(
+                            expr.span,
+                            format!("conflicting region `{name}`: nested duplicate"),
+                        );
+                    } else {
+                        active.push(name.clone());
+                        pushed = true;
+                    }
+                }
+                self.scan_block_regions(body, active);
+                if pushed {
+                    active.pop();
+                }
+            }
+            ExprKind::Using { target, body } => {
+                self.scan_expr_regions(target, active);
+                self.scan_block_regions(body, active);
+            }
+            ExprKind::Fn { body, .. } => self.scan_block_regions(body, active),
+        }
+    }
+
+    fn region_expr(&mut self, name: &Option<String>, body: &Block, span: Span) -> Ty {
+        let parent = self.current_region();
+        let id = self.push_region_node(parent, name.clone(), RegionKind::Region);
+        let mut pushed_name = false;
+        if let Some(name) = name {
+            if self.required_nodes.contains_key(name) {
+                self.error(
+                    span,
+                    format!("conflicting region `{name}`: already required by `using`"),
+                );
+            } else if self
+                .region_names
+                .iter()
+                .any(|(existing, _)| existing == name)
+            {
+                self.error(
+                    span,
+                    format!("conflicting region `{name}`: nested duplicate"),
+                );
+            } else {
+                self.region_names.push((name.clone(), id));
+                pushed_name = true;
+            }
+        }
+        self.region_stack.push(id);
+        self.block(body, &Ty::Unknown);
+        self.region_stack.pop();
+        if pushed_name {
+            self.region_names.retain(|(_, region)| *region != id);
+        }
+        self.last_region = self.current_region();
+        Ty::Void
+    }
+
+    fn subregion_expr(&mut self, name: &Option<String>, body: &Block, span: Span) -> Ty {
+        let parent = self.current_region();
+        let label = name.clone().unwrap_or_else(|| "subregion".to_string());
+        let id = self.push_region_node(parent, name.clone(), RegionKind::Subregion);
+        if let Some(name) = name {
+            if self.required_nodes.contains_key(name) {
+                self.error(
+                    span,
+                    format!("conflicting region `{name}`: already required by `using`"),
+                );
+            } else if self
+                .region_names
+                .iter()
+                .any(|(existing, _)| existing == name)
+            {
+                self.error(
+                    span,
+                    format!("conflicting region `{name}`: nested duplicate"),
+                );
+            } else {
+                self.region_names.push((name.clone(), id));
+            }
+        }
+        self.region_stack.push(id);
+        self.subregions.push(SubregionFrame {
+            id,
+            parent,
+            escaped: false,
+        });
+        let ty = self.block(body, &Ty::Unknown);
+        let escaped = self.subregions.last().map_or(false, |frame| frame.escaped);
+        self.subregions.pop();
+        if !escaped {
+            if self.region_stack.last() == Some(&id) {
+                self.region_stack.pop();
+            }
+            self.region_names.retain(|(_, region)| *region != id);
+            if !is_void(&ty) && self.last_region == id {
+                self.error(
+                    body.span,
+                    format!(
+                        "value created in subregion `{label}` does not outlive it; use `escape`"
+                    ),
+                );
+            }
+        }
+        if is_void(&ty) {
+            self.last_region = self.current_region();
+        }
+        ty
+    }
+
+    fn using_expr(&mut self, target: &Expr, body: &Block) -> Ty {
+        let ExprKind::Name(name) = &target.kind else {
+            self.error(
+                target.span,
+                "`using` takes an owning variable or region name",
+            );
+            return self.block(body, &Ty::Unknown);
+        };
+        if self.types.contains_key(name) || builtin_type_name(name) {
+            self.error(
+                target.span,
+                format!("`using` takes an owning variable or region, not type `{name}`"),
+            );
+            return self.block(body, &Ty::Unknown);
+        }
+        let region = if let Some((index, var)) = self
+            .lookup_var_at(name)
+            .map(|(index, var)| (index, var.clone()))
+        {
+            if self.report {
+                let ty = self.resolved(&var.ty);
+                self.typed_exprs.insert(target.span, ty);
+            }
+            self.note_capture(index);
+            if !matches!(var.ty, Ty::Unknown) && !self.owns(&var.ty) {
+                self.error(
+                    target.span,
+                    format!("`using` needs an owning value, found {}", var.ty),
+                );
+                var.region
+            } else if let Some(storage) = var.storage {
+                storage
+            } else {
+                let storage = self.new_storage(var.region);
+                if let Some(binding) = self.var_mut(name) {
+                    binding.storage = Some(storage);
+                }
+                storage
+            }
+        } else if let Some(id) = self.active_region_id(name) {
+            id
+        } else {
+            self.require_region(name, target.span)
+        };
+        self.region_stack.push(region);
+        let ty = self.block(body, &Ty::Unknown);
+        self.region_stack.pop();
+        if is_void(&ty) {
+            self.last_region = self.current_region();
+        }
+        ty
+    }
+
+    fn require_region(&mut self, name: &str, span: Span) -> RegionId {
+        let id = self.ensure_required_region(name);
+        match &self.current_fn {
+            Some(function) if function != "main" => {
+                self.fn_requirements.insert(name.to_string());
+            }
+            _ => self.error(span, format!("unknown region `{name}`")),
+        }
+        id
+    }
+
+    fn closure_expr(&mut self, params: &[Param], body: &Block, expected: &Ty) -> Ty {
+        let outer_region = self.current_region();
+        let expected_fn = match self.fn_ty(expected) {
+            Some(Ty::Fn(fn_params, ret)) if fn_params.len() == params.len() => {
+                Some((fn_params, *ret))
+            }
+            _ => None,
+        };
+        let expected_params = expected_fn.as_ref().map(|(params, _)| params.clone());
+        let expected_ret = expected_fn.map_or(Ty::Unknown, |(_, ret)| ret);
+        let mut scope = HashMap::new();
+        let mut tys = Vec::new();
+        for (index, param) in params.iter().enumerate() {
+            let ty = expected_params
+                .as_ref()
+                .and_then(|params| params.get(index).cloned())
+                .unwrap_or_else(|| self.fresh());
+            scope.insert(
+                param.name.clone(),
+                Var {
+                    ty: ty.clone(),
+                    mutable: true,
+                    consume: param.consume,
+                    creator: param.consume,
+                    alive: true,
+                    dead: false,
+                    unique: param.consume,
+                    region: outer_region,
+                    storage: None,
+                    refs: Vec::new(),
+                    handle_param: false,
+                    handle_origin: None,
+                },
+            );
+            tys.push(ty);
+        }
+        let base = self.scopes.len();
+        self.scopes.push(scope);
+        self.closure_frames.push(ClosureFrame {
+            base,
+            captured: false,
+        });
+        let ret = self.block(body, &expected_ret);
+        let ret = self.resolved(&ret);
+        let captured = self
+            .closure_frames
+            .pop()
+            .map_or(false, |frame| frame.captured);
+        self.scopes.pop();
+        self.last_region = outer_region;
+        let tys: Vec<Ty> = tys.iter().map(|ty| self.resolved(ty)).collect();
+        if captured {
+            Ty::Closure(tys, Box::new(ret))
+        } else {
+            Ty::Fn(tys, Box::new(ret))
+        }
+    }
+
+    fn check_error_propagation(&mut self, err: &Ty, span: Span) {
+        let err = self.resolved(err);
+        if matches!(err, Ty::Unknown) {
+            return;
+        }
+        let current = match self.error_ty.clone() {
+            Some(current) => self.resolved(&current),
+            None => {
+                let ret = self.resolved(&self.ret);
+                if matches!(ret, Ty::Infer(_)) {
+                    let ok = self.fresh();
+                    let err_union = self.fresh();
+                    let result = Ty::Result(Box::new(ok), Box::new(err_union.clone()));
+                    self.unify_types(&ret, &result);
+                    self.unify_types(&err_union, &err);
+                    let inferred = self.resolved(&err_union);
+                    self.error_ty = Some(inferred);
+                    return;
+                }
+                self.error(span, "`or fail` needs a result return type");
+                return;
+            }
+        };
+        let mark = self.infer.checkpoint();
+        if self.unify_types(&current, &err) {
+            return;
+        }
+        self.infer.rollback(mark);
+        if let Some(variants) = self.variants_of(&current) {
+            for (_, payload) in variants {
+                let Some(payload) = payload else {
+                    continue;
+                };
+                let mark = self.infer.checkpoint();
+                if self.unify_types(&payload, &err) {
+                    return;
+                }
+                self.infer.rollback(mark);
+            }
+        }
+        self.error(span, format!("error type {err} is not part of {current}"));
+    }
+
+    fn check_error_region(&mut self, err: &Ty, region: RegionId, span: Span) {
+        let err = self.resolved(err);
+        if matches!(
+            err,
+            Ty::Unknown
+                | Ty::Infer(_)
+                | Ty::Void
+                | Ty::Bool
+                | Ty::Int(_)
+                | Ty::IntLit
+                | Ty::Float(_)
+        ) {
+            return;
+        }
+        if self.region_outlives_fn(region) {
+            return;
+        }
+        let label = self.region_label(region);
+        self.error(
+            span,
+            format!(
+                "`or fail` cannot propagate {err} allocated in region `{label}`, which does not outlive the function; allocate the error payload in `main`, the caller region, or a required region"
+            ),
+        );
+    }
+
+    fn region_outlives_fn(&self, mut region: RegionId) -> bool {
+        for _ in 0..self.regions.len() {
+            let Some(node) = self.regions.get(region) else {
+                return false;
+            };
+            match node.kind {
+                RegionKind::Root | RegionKind::Caller | RegionKind::Required => return true,
+                RegionKind::Region | RegionKind::Subregion => return false,
+                RegionKind::Storage => match node.parent {
+                    Some(parent) => region = parent,
+                    None => return false,
+                },
+            }
+        }
+        false
+    }
+
+    fn owns(&self, ty: &Ty) -> bool {
+        match self.resolved(ty) {
+            Ty::Named(name, _) => self.types.get(&name).map_or(false, |def| def.owning),
+            _ => false,
+        }
+    }
+
+    fn has_owning(&self, ty: &Ty) -> bool {
+        self.has_owning_seen(ty, &mut Vec::new())
+    }
+
+    fn has_owning_seen(&self, ty: &Ty, seen: &mut Vec<String>) -> bool {
+        let ty = self.resolved(ty);
+        match &ty {
+            Ty::Slice(_) => false,
+            Ty::Option(item) => self.has_owning_seen(item, seen),
+            Ty::Result(ok, err) => {
+                self.has_owning_seen(ok, seen) || self.has_owning_seen(err, seen)
+            }
+            Ty::Named(name, args) => {
+                let Some(def) = self.types.get(name) else {
+                    return false;
+                };
+                if def.owning {
+                    return true;
+                }
+                if seen.contains(name) {
+                    return false;
+                }
+                seen.push(name.clone());
+                let subst = subst_for(&def.params, args);
+                let result = match &def.shape {
+                    TypeShape::Product(fields) => fields
+                        .iter()
+                        .any(|(_, ty)| self.has_owning_seen(&substitute(ty, &subst), seen)),
+                    TypeShape::Union(variants) => variants.iter().any(|(_, payload)| {
+                        payload.as_ref().map_or(false, |ty| {
+                            self.has_owning_seen(&substitute(ty, &subst), seen)
+                        })
+                    }),
+                    TypeShape::Enum(_) | TypeShape::Fn(_, _) => false,
+                };
+                seen.pop();
+                result
+            }
+            _ => false,
+        }
+    }
+
+    fn has_handle(&self, ty: &Ty) -> bool {
+        self.has_handle_seen(ty, &mut Vec::new())
+    }
+
+    fn has_handle_seen(&self, ty: &Ty, seen: &mut Vec<String>) -> bool {
+        let ty = self.resolved(ty);
+        match &ty {
+            Ty::Slice(_) => true,
+            Ty::Option(item) => self.has_handle_seen(item, seen),
+            Ty::Result(ok, err) => {
+                self.has_handle_seen(ok, seen) || self.has_handle_seen(err, seen)
+            }
+            Ty::Named(name, args) => {
+                let Some(def) = self.types.get(name) else {
+                    return false;
+                };
+                if def.owning {
+                    return true;
+                }
+                if seen.contains(name) {
+                    return false;
+                }
+                seen.push(name.clone());
+                let subst = subst_for(&def.params, args);
+                let result = match &def.shape {
+                    TypeShape::Product(fields) => fields
+                        .iter()
+                        .any(|(_, ty)| self.has_handle_seen(&substitute(ty, &subst), seen)),
+                    TypeShape::Union(variants) => variants.iter().any(|(_, payload)| {
+                        payload.as_ref().map_or(false, |ty| {
+                            self.has_handle_seen(&substitute(ty, &subst), seen)
+                        })
+                    }),
+                    TypeShape::Enum(_) | TypeShape::Fn(_, _) => false,
+                };
+                seen.pop();
+                result
+            }
+            _ => false,
+        }
+    }
+
+    fn special_form(&mut self, name: &str, args: &[Expr], span: Span) -> Option<Ty> {
+        match name {
+            "new" => Some(self.new_expr(name, args, span)),
+            "copy" | "clone" | "transmute" | "transmute/deep" => {
+                Some(self.movement(name, args, span))
+            }
+            "invalidate" => Some(self.invalidate_expr(args, span)),
+            "escape" => Some(self.escape_expr(args, span)),
+            "as" => Some(self.cast_expr(args, span)),
+            _ => None,
+        }
+    }
+
+    fn cast_expr(&mut self, args: &[Expr], span: Span) -> Ty {
+        if args.len() != 2 {
+            self.error(
+                span,
+                format!(
+                    "`as` takes a type and a value, not {} arguments",
+                    args.len()
+                ),
+            );
+            for arg in args.iter().skip(1) {
+                self.expr(arg, &Ty::Unknown);
+            }
+            self.last_region = self.current_region();
+            return Ty::Unknown;
+        }
+        let type_params = self.type_params.clone();
+        let target = self.expr_as_type(&args[0], &type_params);
+        let target = self.resolved(&target);
+        if !matches!(target, Ty::Unknown) && !is_cast_scalar(&target) {
+            self.error(
+                args[0].span,
+                format!("`as` target must be a primitive scalar type, found {target}"),
+            );
+        }
+        let source = self.expr(&args[1], &Ty::Unknown);
+        let source = self.resolved(&source);
+        if matches!(source, Ty::Unknown | Ty::Infer(_) | Ty::Param(_)) {
+            self.error(
+                args[1].span,
+                "cannot determine the source type of `as`; add an annotation",
+            );
+        } else if !is_cast_scalar(&source) && !matches!(source, Ty::IntLit) {
+            self.error(
+                args[1].span,
+                format!("`as` needs a primitive scalar value, found {source}"),
+            );
+        }
+        self.last_region = self.current_region();
+        if is_cast_scalar(&target) {
+            target
+        } else {
+            Ty::Unknown
+        }
+    }
+
+    fn new_expr(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
+        if args.is_empty() || args.len() > 2 {
+            self.error(span, format!("`{name}` takes a type and an optional count"));
+            for arg in args {
+                self.expr(arg, &Ty::Unknown);
+            }
+            self.last_region = self.current_region();
+            return Ty::Unknown;
+        }
+        let type_params = self.type_params.clone();
+        let ty = self.expr_as_type(&args[0], &type_params);
+        if matches!(ty, Ty::Void) {
+            self.error(
+                args[0].span,
+                format!("cannot allocate `void` with `{name}`"),
+            );
+        }
+        self.last_region = self.current_region();
+        if args.len() == 2 {
+            self.expr(&args[1], &Ty::Int(Int::I32));
+            self.last_region = self.current_region();
+            return Ty::Slice(Box::new(ty));
+        }
+        ty
+    }
+
+    fn movement(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
+        if args.len() != 2 {
+            self.error(
+                span,
+                format!("`{name}` takes a value and a destination region"),
+            );
+            for arg in args {
+                self.expr(arg, &Ty::Unknown);
+            }
+            self.last_region = self.current_region();
+            return Ty::Unknown;
+        }
+        let destination = self.check_destination(&args[1]);
+        let fallback_region = self.current_region();
+        match name {
+            "copy" => {
+                let ty = self.expr(&args[0], &Ty::Unknown);
+                let source_region = self.last_region;
+                if self.has_owning(&ty) {
+                    self.error(
+                        span,
+                        format!("`copy` cannot copy owning type {ty}; use `clone`"),
+                    );
+                } else if self.has_handle(&ty) {
+                    if let Some(dest) = destination {
+                        if !self.is_ancestor(source_region, dest) {
+                            self.error(
+                                span,
+                                format!(
+                                    "`copy` cannot prove source storage outlives destination region; use `clone`"
+                                ),
+                            );
+                        }
+                    }
+                }
+                self.last_region = destination.unwrap_or(fallback_region);
+                ty
+            }
+            "clone" => {
+                let ty = self.expr(&args[0], &Ty::Unknown);
+                self.last_region = destination.unwrap_or(fallback_region);
+                ty
+            }
+            "transmute" => {
+                let ty = self.take_source(&args[0], name);
+                let source_region = self.last_region;
+                if self.has_handle(&ty)
+                    && !self.owns(&ty)
+                    && destination.map_or(false, |dest| !self.is_ancestor(source_region, dest))
+                {
+                    self.error(
+                        span,
+                        "`transmute` would move a handle across regions; use `transmute/deep`",
+                    );
+                }
+                self.last_region = destination.unwrap_or(fallback_region);
+                ty
+            }
+            _ => {
+                let ty = self.take_source(&args[0], name);
+                self.last_region = destination.unwrap_or(fallback_region);
+                ty
+            }
+        }
+    }
+
+    fn check_destination(&mut self, dest: &Expr) -> Option<RegionId> {
+        let ExprKind::Name(region) = &dest.kind else {
+            self.error(dest.span, "destination must be a region name");
+            return None;
+        };
+        if let Some(id) = self.active_region_id(region) {
+            return Some(id);
+        }
+        if self.declared_regions.contains(region) {
+            self.error(dest.span, format!("region `{region}` is not in scope here"));
+        } else {
+            self.error(dest.span, format!("unknown region `{region}`"));
+        }
+        None
+    }
+
+    fn take_source(&mut self, expr: &Expr, form: &str) -> Ty {
+        let ExprKind::Name(name) = &expr.kind else {
+            self.error(expr.span, format!("`{form}` needs a local binding"));
+            return self.expr(expr, &Ty::Unknown);
+        };
+        let Some((scope_index, var)) = self
+            .lookup_var_at(name)
+            .map(|(index, var)| (index, var.clone()))
+        else {
+            if self.values.contains_key(name) {
+                self.error(
+                    expr.span,
+                    format!("`{form}` needs a local binding; `{name}` is not one"),
+                );
+            } else {
+                self.error(expr.span, format!("unknown binding `{name}`"));
+            }
+            self.last_region = self.current_region();
+            return Ty::Unknown;
+        };
+        if self.report {
+            let ty = self.resolved(&var.ty);
+            self.typed_exprs.insert(expr.span, ty);
+        }
+        self.note_capture(scope_index);
+        if !var.alive {
+            self.error(
+                expr.span,
+                format!("binding `{name}` has already been moved"),
+            );
+            self.last_region = var.region;
+            return var.ty;
+        }
+        if !var.consume && !var.creator {
+            self.error(
+                expr.span,
+                format!("`{form}` needs creator rights; `{name}` is not uniquely owned"),
+            );
+        } else if !var.unique {
+            self.error(
+                expr.span,
+                format!("`{form}` needs a unique handle; `{name}` is aliased"),
+            );
+        }
+        if let Some(var) = self.var_mut(name) {
+            var.alive = false;
+            var.dead = true;
+        }
+        self.last_region = var.region;
+        var.ty
+    }
+
+    fn invalidate_expr(&mut self, args: &[Expr], span: Span) -> Ty {
+        if !self.check_arity("invalidate", args, 1, span) {
+            self.last_region = self.current_region();
+            return Ty::Void;
+        }
+        let ty = self.take_source(&args[0], "invalidate");
+        if !matches!(ty, Ty::Unknown | Ty::Void) && !self.owns(&ty) && !self.has_handle(&ty) {
+            self.error(
+                span,
+                format!("`invalidate` needs a handle-bearing value, found {ty}"),
+            );
+        }
+        self.last_region = self.current_region();
+        Ty::Void
+    }
+
+    fn escape_expr(&mut self, args: &[Expr], span: Span) -> Ty {
+        if !self.check_arity("escape", args, 1, span) {
+            self.last_region = self.current_region();
+            return Ty::Unknown;
+        }
+        let Some(frame_index) = self.subregions.iter().rposition(|frame| !frame.escaped) else {
+            if self.subregions.iter().any(|frame| frame.escaped) {
+                self.error(span, "a subregion can escape only once");
+            } else {
+                self.error(span, "`escape` is only legal inside a subregion");
+            }
+            let ty = self.expr(&args[0], &Ty::Unknown);
+            self.last_region = self.current_region();
+            return ty;
+        };
+        let frame = self.subregions[frame_index].clone();
+        if self.current_region() != frame.id {
+            self.error(span, "`escape` is only legal directly inside a subregion");
+            let ty = self.expr(&args[0], &Ty::Unknown);
+            self.last_region = self.current_region();
+            return ty;
+        }
+        let source = match &args[0].kind {
+            ExprKind::Name(name) => self.lookup_var(name).cloned(),
+            _ => None,
+        };
+        let ty = self.take_source(&args[0], "escape");
+        if !matches!(ty, Ty::Unknown) && !self.owns(&ty) {
+            self.error(span, format!("`escape` needs an owning value, found {ty}"));
+        } else if let Some(var) = source {
+            if var.alive && var.region != frame.id {
+                self.error(
+                    args[0].span,
+                    "cannot escape a value that was not created in this subregion",
+                );
+            } else if var.refs.iter().any(|ref_region| {
+                self.is_ancestor(frame.id, *ref_region) && Some(*ref_region) != var.storage
+            }) {
+                let label = self.region_label(frame.id);
+                self.error(
+                    args[0].span,
+                    format!("cannot escape a value with handles into subregion `{label}`"),
+                );
+            }
+        }
+        self.subregions[frame_index].escaped = true;
+        if let Some(position) = self.region_stack.iter().rposition(|id| *id == frame.id) {
+            self.region_stack.remove(position);
+        }
+        self.region_names.retain(|(_, id)| *id != frame.id);
+        self.last_region = frame.parent;
+        ty
+    }
+
+    fn builtin_call(&mut self, name: &str, args: &[Expr], span: Span) -> Option<Ty> {
+        match name {
+            "len" => Some(self.len_call(args, span)),
+            "+" | "-" | "*" | "/" | "%" => Some(self.arith_call(name, args, span)),
+            "<" | "<=" | ">" | ">=" => Some(self.compare_call(name, args, span)),
+            "=" | "not=" => Some(self.equality_call(name, args, span)),
+            "and" | "or" => Some(self.bool_call(name, args, span)),
+            "not" => Some(self.not_call(args, span)),
+            _ => None,
+        }
+    }
+
+    fn check_arity(&mut self, name: &str, args: &[Expr], count: usize, span: Span) -> bool {
+        if args.len() == count {
+            return true;
+        }
+        let noun = if count == 1 { "argument" } else { "arguments" };
+        self.error(
+            span,
+            format!("`{name}` takes {count} {noun}, not {}", args.len()),
+        );
+        for arg in args {
+            self.expr(arg, &Ty::Unknown);
+        }
+        false
+    }
+
+    fn len_call(&mut self, args: &[Expr], span: Span) -> Ty {
+        if self.check_arity("len", args, 1, span) {
+            let ty = self.expr(&args[0], &Ty::Unknown);
+            let ty = self.resolved(&ty);
+            match &ty {
+                Ty::Slice(_) | Ty::Unknown => {}
+                Ty::Param(_) => {
+                    self.error(
+                        span,
+                        format!("`len` needs a slice, found {ty}; annotate it as a slice type"),
+                    );
+                }
+                Ty::Infer(_) => {
+                    let slice = Ty::Slice(Box::new(self.fresh()));
+                    self.unify_types(&ty, &slice);
+                }
+                _ => self.error(span, format!("`len` needs a slice, found {ty}")),
+            }
+        }
+        self.last_region = self.current_region();
+        Ty::Int(Int::I32)
+    }
+
+    fn arith_call(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
+        if args.len() < 2 {
+            self.error(
+                span,
+                format!("`{name}` takes at least 2 arguments, not {}", args.len()),
+            );
+            for arg in args {
+                self.expr(arg, &Ty::Unknown);
+            }
+            self.last_region = self.current_region();
+            return Ty::Unknown;
+        }
+        let mut result = self.expr(&args[0], &Ty::Unknown);
+        for arg in &args[1..] {
+            let right = self.expr(arg, &Ty::Unknown);
+            result = self.numeric_result(name, &result, &right, span);
+        }
+        self.last_region = self.current_region();
+        result
+    }
+
+    fn numeric_unify(&mut self, left: &Ty, right: &Ty) -> (Ty, Ty) {
+        let left = self.resolved(left);
+        let right = self.resolved(right);
+        if !matches!(left, Ty::Infer(_)) && !matches!(right, Ty::Infer(_)) {
+            return (left, right);
+        }
+        let mark = self.infer.checkpoint();
+        if !self.unify_types(&left, &right) {
+            self.infer.rollback(mark);
+            return (left, right);
+        }
+        let mut left_now = self.resolved(&left);
+        let mut right_now = self.resolved(&right);
+        let numeric = |ty: &Ty| {
+            matches!(
+                ty,
+                Ty::Int(_) | Ty::IntLit | Ty::Float(_) | Ty::Infer(_) | Ty::Unknown | Ty::Param(_)
+            )
+        };
+        if !numeric(&left_now) || !numeric(&right_now) {
+            self.infer.rollback(mark);
+            return (self.resolved(&left), self.resolved(&right));
+        }
+        if matches!(left_now, Ty::Infer(_)) {
+            self.unify_types(&left_now, &Ty::IntLit);
+            left_now = self.resolved(&left_now);
+            right_now = left_now.clone();
+        }
+        (left_now, right_now)
+    }
+
+    fn numeric_result(&mut self, name: &str, left: &Ty, right: &Ty, span: Span) -> Ty {
+        let (left, right) = self.numeric_unify(left, right);
+        use Ty::*;
+        match (&left, &right) {
+            (Unknown, _) | (_, Unknown) => Unknown,
+            (Param(_), _) | (_, Param(_)) => {
+                self.error(
+                    span,
+                    format!(
+                        "`{name}` needs concrete numeric types, found {left} and {right}; add an annotation"
+                    ),
+                );
+                Unknown
+            }
+            (IntLit, IntLit) => IntLit,
+            (IntLit, Int(int)) | (Int(int), IntLit) => Int(*int),
+            (Int(a), Int(b)) if a == b => Int(*a),
+            (Float(a), Float(b)) if a == b => Float(*a),
+            (IntLit, Float(float)) | (Float(float), IntLit) => Float(*float),
+            _ => {
+                self.error(
+                    span,
+                    format!("`{name}` needs matching numeric types, found {left} and {right}"),
+                );
+                Unknown
+            }
+        }
+    }
+
+    fn widen_int(&self, a: Int, b: Int) -> Option<Int> {
+        if a == b {
+            return Some(a);
+        }
+        if a.bits() > b.bits() {
+            Some(a)
+        } else if b.bits() > a.bits() {
+            Some(b)
+        } else {
+            None
+        }
+    }
+
+    fn comparison_numeric(&mut self, name: &str, left: &Ty, right: &Ty, span: Span) -> Ty {
+        let (left, right) = self.numeric_unify(left, right);
+        use Ty::*;
+        match (&left, &right) {
+            (Unknown, _) => right.clone(),
+            (_, Unknown) => left.clone(),
+            (Param(_), _) | (_, Param(_)) => {
+                self.error(
+                    span,
+                    format!(
+                        "`{name}` needs concrete numeric types, found {left} and {right}; add an annotation"
+                    ),
+                );
+                Unknown
+            }
+            (IntLit, IntLit) => IntLit,
+            (IntLit, Int(int)) | (Int(int), IntLit) => Int(*int),
+            (Int(a), Int(b)) => {
+                if let Some(wider) = self.widen_int(*a, *b) {
+                    Int(wider)
+                } else {
+                    self.error(
+                        span,
+                        format!(
+                            "`{name}` needs integer types of comparable width, found {left} and {right}"
+                        ),
+                    );
+                    Unknown
+                }
+            }
+            (Float(a), Float(b)) if a == b => Float(*a),
+            (IntLit, Float(float)) | (Float(float), IntLit) => Float(*float),
+            _ => {
+                self.error(
+                    span,
+                    format!("`{name}` needs matching numeric types, found {left} and {right}"),
+                );
+                Unknown
+            }
+        }
+    }
+
+    fn comparable_types(&mut self, name: &str, left: &Ty, right: &Ty, span: Span) -> Ty {
+        use Ty::*;
+        let mut left = self.resolved(left);
+        let mut right = self.resolved(right);
+        if matches!(left, Infer(_)) || matches!(right, Infer(_)) {
+            if self.unify_types(&left, &right) {
+                left = self.resolved(&left);
+                right = self.resolved(&right);
+            }
+        }
+        let numeric = |ty: &Ty| matches!(ty, Int(_) | IntLit | Float(_));
+        if numeric(&left) || numeric(&right) {
+            return self.comparison_numeric(name, &left, &right, span);
+        }
+        if matches!(left, Unknown) {
+            return right;
+        }
+        if matches!(right, Unknown) {
+            return Unknown;
+        }
+        if matches!(left, Param(_)) || matches!(right, Param(_)) {
+            self.error(
+                span,
+                format!(
+                    "`{name}` needs concrete matching types, found {left} and {right}; add an annotation"
+                ),
+            );
+            return Unknown;
+        }
+        if self.compatible(&left, &right) {
+            return left;
+        }
+        self.error(
+            span,
+            format!("`{name}` needs matching types, found {left} and {right}"),
+        );
+        Unknown
+    }
+
+    fn compare_call(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
+        if args.len() < 2 {
+            self.error(
+                span,
+                format!("`{name}` takes at least 2 arguments, not {}", args.len()),
+            );
+            for arg in args {
+                self.expr(arg, &Ty::Unknown);
+            }
+            self.last_region = self.current_region();
+            return Ty::Bool;
+        }
+        let mut result = self.expr(&args[0], &Ty::Unknown);
+        for arg in &args[1..] {
+            let right = self.expr(arg, &Ty::Unknown);
+            result = self.comparison_numeric(name, &result, &right, span);
+        }
+        self.last_region = self.current_region();
+        Ty::Bool
+    }
+
+    fn equality_call(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
+        if args.len() < 2 {
+            self.error(
+                span,
+                format!("`{name}` takes at least 2 arguments, not {}", args.len()),
+            );
+            for arg in args {
+                self.expr(arg, &Ty::Unknown);
+            }
+            self.last_region = self.current_region();
+            return Ty::Bool;
+        }
+        let mut left = self.expr(&args[0], &Ty::Unknown);
+        let mut left_resolved = self.resolved(&left);
+        for arg in &args[1..] {
+            let expected = if matches!(
+                left_resolved,
+                Ty::Int(_) | Ty::IntLit | Ty::Float(_) | Ty::Unknown
+            ) {
+                Ty::Unknown
+            } else {
+                left_resolved.clone()
+            };
+            let right = self.expr(arg, &expected);
+            left = self.comparable_types(name, &left, &right, span);
+            left_resolved = self.resolved(&left);
+        }
+        self.last_region = self.current_region();
+        Ty::Bool
+    }
+
+    fn bool_call(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
+        if args.len() < 2 {
+            self.error(
+                span,
+                format!("`{name}` takes at least 2 arguments, not {}", args.len()),
+            );
+            for arg in args {
+                self.expr(arg, &Ty::Bool);
+            }
+            self.last_region = self.current_region();
+            return Ty::Bool;
+        }
+        for arg in args {
+            self.expr(arg, &Ty::Bool);
+        }
+        self.last_region = self.current_region();
+        Ty::Bool
+    }
+
+    fn not_call(&mut self, args: &[Expr], span: Span) -> Ty {
+        if self.check_arity("not", args, 1, span) {
+            self.expr(&args[0], &Ty::Bool);
+        }
+        self.last_region = self.current_region();
+        Ty::Bool
+    }
+
+    fn expr_as_type(&mut self, expr: &Expr, params: &[String]) -> Ty {
+        match &expr.kind {
+            ExprKind::Call { callee, args } => {
+                let Some(path) = expr_path(callee) else {
+                    self.error(expr.span, "expected a type");
+                    return Ty::Unknown;
+                };
+                let name = path.join(".");
+                let mut tys = Vec::new();
+                for arg in args {
+                    tys.push(self.expr_as_type(arg, params));
+                }
+                self.resolve_apply(&name, tys, expr.span, params)
+            }
+            ExprKind::Name(_) | ExprKind::Field { .. } => {
+                let Some(path) = expr_path(expr) else {
+                    self.error(expr.span, "expected a type");
+                    return Ty::Unknown;
+                };
+                self.resolve_named_type(&path.join("."), expr.span, params)
+            }
+            _ => {
+                self.error(expr.span, "expected a type");
+                Ty::Unknown
+            }
+        }
+    }
+
+    fn call(&mut self, callee: &Expr, args: &[Expr], _expected: &Ty, span: Span) -> Ty {
+        if let ExprKind::Name(name) = &callee.kind {
+            if let Some(ty) = self.special_form(name, args, span) {
+                return ty;
+            }
+            if let Some(ty) = self.builtin_call(name, args, span) {
+                return ty;
+            }
+            if self.lookup_var(name).is_some() {
+                let ty = self.name_expr(name, callee.span);
+                if self.report {
+                    let ty = self.resolved(&ty);
+                    self.typed_exprs.insert(callee.span, ty);
+                }
+                return self.call_value(&ty, args, span);
+            }
+            if let Some(def) = self.values.get(name).cloned() {
+                if let Some(sig) = def.sig {
+                    return self.call_sig(name, &sig, args, span);
+                }
+                let ty = self.instantiate(&def.ty);
+                if self.report {
+                    let ty = self.resolved(&ty);
+                    self.typed_exprs.insert(callee.span, ty.clone());
+                }
+                return self.call_value(&ty, args, span);
+            }
+            if self.types.contains_key(name) {
+                return self.construct(name, args, span);
+            }
+            if builtin_type_name(name) {
+                self.error(span, format!("`{name}` is a type, not a function"));
+                self.last_region = self.current_region();
+                return Ty::Unknown;
+            }
+            self.error(span, format!("unknown function `{name}`"));
+            for arg in args {
+                self.expr(arg, &Ty::Unknown);
+            }
+            self.last_region = self.current_region();
+            return Ty::Unknown;
+        }
+        if let Some(path) = expr_path(callee) {
+            if path.len() > 1 && self.modules.contains_key(&path[0]) {
+                self.error(
+                    span,
+                    format!(
+                        "cannot resolve `{}`: module loading is not implemented",
+                        path.join(".")
+                    ),
+                );
+                for arg in args {
+                    self.expr(arg, &Ty::Unknown);
+                }
+                self.last_region = self.current_region();
+                return Ty::Unknown;
+            }
+        }
+        let callee_ty = self.expr(callee, &Ty::Unknown);
+        self.call_value(&callee_ty, args, span)
+    }
+
+    fn satisfy_requirements(&mut self, callee: &str, sig: &FnSig, span: Span) {
+        for required in &sig.required_regions {
+            if self.active_region_id(required).is_some() {
+                continue;
+            }
+            let propagates =
+                matches!(self.current_fn.as_deref(), Some(function) if function != "main");
+            if propagates {
+                self.fn_requirements.insert(required.clone());
+                self.ensure_required_region(required);
+            } else {
+                self.error(
+                    span,
+                    format!(
+                        "`{callee}` requires region `{required}`; open it with `region {required}` or `using {required}`"
+                    ),
+                );
+            }
+        }
+    }
+
+    fn return_region_id(&mut self, region: &ReturnRegion, caller_region: RegionId) -> RegionId {
+        match region {
+            ReturnRegion::Main => MAIN_REGION,
+            ReturnRegion::Caller => caller_region,
+            ReturnRegion::Required(name) => self
+                .active_region_id(name)
+                .unwrap_or_else(|| self.ensure_required_region(name)),
+        }
+    }
+
+    fn call_sig(&mut self, name: &str, sig: &FnSig, args: &[Expr], span: Span) -> Ty {
+        let caller_region = self.current_region();
+        if args.len() != sig.params.len() {
+            self.error(
+                span,
+                format!(
+                    "`{name}` takes {} arguments, not {}",
+                    sig.params.len(),
+                    args.len()
+                ),
+            );
+            for arg in args {
+                self.expr(arg, &Ty::Unknown);
+            }
+            let subst: HashMap<String, Ty> = sig
+                .type_params
+                .iter()
+                .map(|name| (name.clone(), Ty::Unknown))
+                .collect();
+            let mut generics = HashMap::new();
+            let ret = substitute(&sig.ret, &subst);
+            let ret = self.instantiate_generic(&ret, &mut generics);
+            self.last_region = self.return_region_id(&sig.ret_region, caller_region);
+            return self.resolved(&ret);
+        }
+        self.satisfy_requirements(name, sig, span);
+        let mut subst = HashMap::new();
+        let type_params = self.type_params.clone();
+        for (param, arg) in sig.params.iter().zip(args) {
+            if let ParamTy::Type(type_name) = param {
+                let ty = self.expr_as_type(arg, &type_params);
+                subst.insert(type_name.clone(), ty);
+            }
+        }
+        let mut generics = HashMap::new();
+        let mut value_params = Vec::new();
+        for index in 0..args.len() {
+            let param = &sig.params[index];
+            let arg = &args[index];
+            if let ParamTy::Value(ty) = param {
+                let substituted = substitute(ty, &subst);
+                let expected = self.instantiate_generic(&substituted, &mut generics);
+                self.expr(arg, &expected);
+                self.typed_handle_value(arg, &expected);
+                value_params.push(expected);
+            }
+            if sig.consumes.get(index).copied().unwrap_or(false) {
+                self.consume_arg(arg);
+            }
+        }
+        self.last_region = self.return_region_id(&sig.ret_region, caller_region);
+        let ret = substitute(&sig.ret, &subst);
+        let ret = self.instantiate_generic(&ret, &mut generics);
+        let ret = self.resolved(&ret);
+        if self.report {
+            let info = CallInfo {
+                callee: Ty::Fn(value_params.clone(), Box::new(ret.clone())),
+                params: value_params.iter().map(|ty| self.resolved(ty)).collect(),
+                ret: ret.clone(),
+                type_args: subst
+                    .iter()
+                    .map(|(name, ty)| (name.clone(), self.resolved(ty)))
+                    .collect(),
+                generic_args: generics
+                    .iter()
+                    .map(|(id, ty)| (*id, self.resolved(ty)))
+                    .collect(),
+            };
+            self.typed_calls.insert(span, info);
+        }
+        ret
+    }
+
+    fn consume_arg(&mut self, arg: &Expr) {
+        match &arg.kind {
+            ExprKind::Name(name) => {
+                let Some((index, var)) = self
+                    .lookup_var_at(name)
+                    .map(|(index, var)| (index, var.clone()))
+                else {
+                    if self.values.contains_key(name) || self.modules.contains_key(name) {
+                        self.error(
+                            arg.span,
+                            format!("`consume` needs a local binding; `{name}` is not one"),
+                        );
+                    }
+                    return;
+                };
+                if !var.alive {
+                    return;
+                }
+                self.note_capture(index);
+                if !var.unique {
+                    self.error(arg.span, format!("cannot consume aliased binding `{name}`"));
+                }
+                if let Some(var) = self.var_mut(name) {
+                    var.alive = false;
+                    var.dead = true;
+                }
+            }
+            ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Slice { .. } => {
+                let Some(root) = lvalue_root(arg) else {
+                    return;
+                };
+                match self.lookup_var(&root) {
+                    Some(var) if var.alive => self.error(
+                        arg.span,
+                        "`consume` needs a whole local binding; cannot consume a field or element",
+                    ),
+                    Some(_) => {}
+                    None if self.values.contains_key(&root) || self.modules.contains_key(&root) => {
+                        self.error(
+                            arg.span,
+                            format!("`consume` needs a local binding; `{root}` is not one"),
+                        );
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn callable(&self, ty: &Ty) -> Option<(Vec<Ty>, Ty)> {
+        let ty = self.resolved(ty);
+        match &ty {
+            Ty::Closure(params, ret) | Ty::Fn(params, ret) => {
+                Some((params.clone(), (**ret).clone()))
+            }
+            _ => match self.fn_ty(&ty) {
+                Some(Ty::Fn(params, ret)) => Some((params, *ret)),
+                _ => None,
+            },
+        }
+    }
+
+    fn call_value(&mut self, callee_ty: &Ty, args: &[Expr], span: Span) -> Ty {
+        let caller_region = self.current_region();
+        let callee_ty = self.resolved(callee_ty);
+        if let Some((params, ret)) = self.callable(&callee_ty) {
+            if args.len() != params.len() {
+                self.error(
+                    span,
+                    format!(
+                        "function takes {} arguments, not {}",
+                        params.len(),
+                        args.len()
+                    ),
+                );
+                for arg in args {
+                    self.expr(arg, &Ty::Unknown);
+                }
+                self.last_region = caller_region;
+                return ret;
+            }
+            for (param, arg) in params.iter().zip(args) {
+                self.expr(arg, param);
+            }
+            self.last_region = caller_region;
+            let ret = self.resolved(&ret);
+            if self.report {
+                self.typed_calls.insert(
+                    span,
+                    CallInfo {
+                        callee: self.resolved(&callee_ty),
+                        params: params.iter().map(|param| self.resolved(param)).collect(),
+                        ret: ret.clone(),
+                        type_args: Vec::new(),
+                        generic_args: Vec::new(),
+                    },
+                );
+            }
+            return ret;
+        }
+        match &callee_ty {
+            Ty::Infer(_) => {
+                let mut params = Vec::new();
+                for arg in args {
+                    params.push(self.expr(arg, &Ty::Unknown));
+                }
+                let ret = self.fresh();
+                let fn_ty = Ty::Fn(params.clone(), Box::new(ret.clone()));
+                self.unify_types(&callee_ty, &fn_ty);
+                self.last_region = caller_region;
+                let ret = self.resolved(&ret);
+                if self.report {
+                    self.typed_calls.insert(
+                        span,
+                        CallInfo {
+                            callee: self.resolved(&callee_ty),
+                            params: params.iter().map(|param| self.resolved(param)).collect(),
+                            ret: ret.clone(),
+                            type_args: Vec::new(),
+                            generic_args: Vec::new(),
+                        },
+                    );
+                }
+                ret
+            }
+            Ty::Unknown => {
+                for arg in args {
+                    self.expr(arg, &Ty::Unknown);
+                }
+                self.last_region = caller_region;
+                Ty::Unknown
+            }
+            Ty::Param(_) => {
+                self.error(
+                    span,
+                    format!("{callee_ty} is a type parameter, not a function; add an annotation"),
+                );
+                for arg in args {
+                    self.expr(arg, &Ty::Unknown);
+                }
+                self.last_region = caller_region;
+                Ty::Unknown
+            }
+            other => {
+                self.error(span, format!("{other} is not a function"));
+                for arg in args {
+                    self.expr(arg, &Ty::Unknown);
+                }
+                self.last_region = caller_region;
+                Ty::Unknown
+            }
+        }
+    }
+
+    fn fn_ty(&self, ty: &Ty) -> Option<Ty> {
+        let ty = self.resolved(ty);
+        match &ty {
+            Ty::Fn(_, _) => Some(ty),
+            Ty::Named(name, args) => {
+                let def = self.types.get(name)?;
+                let TypeShape::Fn(params, ret) = &def.shape else {
+                    return None;
+                };
+                let subst = subst_for(&def.params, args);
+                let params = params
+                    .iter()
+                    .map(|param| substitute(param, &subst))
+                    .collect();
+                Some(Ty::Fn(params, Box::new(substitute(ret, &subst))))
+            }
+            _ => None,
+        }
+    }
+
+    fn compatible(&mut self, expected: &Ty, actual: &Ty) -> bool {
+        let mark = self.infer.checkpoint();
+        let ok = self.unify_types(expected, actual);
+        self.infer.rollback(mark);
+        ok
+    }
+
+    fn variant_expr(&mut self, name: &str, payload: &[Expr], expected: &Ty, span: Span) -> Ty {
+        let expected = self.resolved(expected);
+        let data_ty = if matches!(self.whnf(&expected), Ty::Unknown | Ty::Infer(_)) {
+            let owners = self.matching_variant_owners(std::slice::from_ref(&name.to_string()));
+            if owners.len() == 1 {
+                let inferred = self.instantiate_variant_owner(&owners[0]);
+                if matches!(self.whnf(&expected), Ty::Infer(_)) {
+                    self.unify_types(&expected, &inferred);
+                }
+                self.resolved(&inferred)
+            } else if owners.is_empty() {
+                self.error(span, format!("unknown variant `.{name}`"));
+                return Ty::Unknown;
+            } else {
+                self.error(
+                    span,
+                    format!("variant `.{name}` is ambiguous; annotate the value"),
+                );
+                return Ty::Unknown;
+            }
+        } else if self.variants_of(&expected).is_some() {
+            expected.clone()
+        } else {
+            self.error(span, format!("variant `.{name}` does not fit {expected}"));
+            return Ty::Unknown;
+        };
+        let Some(variants) = self.variants_of(&data_ty) else {
+            self.error(span, format!("type {data_ty} has no variants"));
+            return Ty::Unknown;
+        };
+        let Some((_, payload_ty)) = variants.iter().find(|(variant, _)| variant == name) else {
+            self.error(span, format!("type {data_ty} has no variant `.{name}`"));
+            return Ty::Unknown;
+        };
+        match (payload_ty.as_ref(), payload.len()) {
+            (None, 0) => {}
+            (None, _) => self.error(span, format!("variant `.{name}` has no payload")),
+            (Some(ty), 1) => {
+                let actual = self.expr(&payload[0], ty);
+                self.mark_aliased(&payload[0], &actual);
+            }
+            (Some(_), 0) => self.error(span, format!("variant `.{name}` needs a payload")),
+            (Some(_), _) => self.error(span, format!("variant `.{name}` takes one payload")),
+        }
+        self.resolved(&data_ty)
+    }
+
+    fn construct(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
+        let Some(def) = self.types.get(name).cloned() else {
+            self.error(span, format!("unknown type `{name}`"));
+            self.last_region = self.current_region();
+            return Ty::Unknown;
+        };
+        let TypeShape::Product(fields) = &def.shape else {
+            self.error(span, format!("`{name}` is not a product type"));
+            for arg in args {
+                self.expr(arg, &Ty::Unknown);
+            }
+            self.last_region = self.current_region();
+            return Ty::Unknown;
+        };
+        if args.len() != fields.len() {
+            self.error(
+                span,
+                format!("`{name}` takes {} fields, not {}", fields.len(), args.len()),
+            );
+            for arg in args {
+                self.expr(arg, &Ty::Unknown);
+            }
+            self.last_region = self.current_region();
+            return Ty::Named(name.to_string(), vec![Ty::Unknown; def.params.len()]);
+        }
+        let mut type_args = Vec::with_capacity(def.params.len());
+        for _ in 0..def.params.len() {
+            type_args.push(self.fresh());
+        }
+        let subst = subst_for(&def.params, &type_args);
+        for ((_, field_ty), arg) in fields.iter().zip(args) {
+            let expected = substitute(field_ty, &subst);
+            let actual = self.expr(arg, &expected);
+            self.mark_aliased(arg, &actual);
+        }
+        let type_args: Vec<Ty> = type_args.iter().map(|ty| self.resolved(ty)).collect();
+        self.last_region = self.current_region();
+        Ty::Named(name.to_string(), type_args)
+    }
+}
+
+fn expr_path(expr: &Expr) -> Option<Vec<String>> {
+    match &expr.kind {
+        ExprKind::Name(name) => Some(vec![name.clone()]),
+        ExprKind::Field { target, name } => {
+            let mut path = expr_path(target)?;
+            path.push(name.clone());
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+fn lvalue_root(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Name(name) => Some(name.clone()),
+        ExprKind::Field { target, .. }
+        | ExprKind::Index { target, .. }
+        | ExprKind::Slice { target, .. } => lvalue_root(target),
+        _ => None,
+    }
+}
+
+fn int_literal_type(expected: &Ty) -> Ty {
+    match expected {
+        Ty::Int(int) => Ty::Int(*int),
+        Ty::Float(float) => Ty::Float(*float),
+        _ => Ty::IntLit,
+    }
+}
+
+fn float_literal_type(expected: &Ty) -> Ty {
+    match expected {
+        Ty::Float(float) => Ty::Float(*float),
+        _ => Ty::Float(Float::F64),
+    }
+}
+
+fn is_void(ty: &Ty) -> bool {
+    matches!(ty, Ty::Void | Ty::Unknown)
+}
+
+fn is_cast_scalar(ty: &Ty) -> bool {
+    matches!(ty, Ty::Bool | Ty::Int(_) | Ty::Float(_))
+}
+
+fn creates_value(expr: &Expr) -> bool {
+    !matches!(
+        expr.kind,
+        ExprKind::Name(_)
+            | ExprKind::Field { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::Slice { .. }
+    )
+}
+
+fn has_generic(ty: &Ty) -> bool {
+    match ty {
+        Ty::Generic(_) => true,
+        Ty::Slice(item) | Ty::Option(item) => has_generic(item),
+        Ty::Result(ok, err) => has_generic(ok) || has_generic(err),
+        Ty::Named(_, args) => args.iter().any(has_generic),
+        Ty::Fn(params, ret) | Ty::Closure(params, ret) => {
+            params.iter().any(has_generic) || has_generic(ret)
+        }
+        _ => false,
+    }
+}
+
+fn has_unknown(ty: &Ty) -> bool {
+    match ty {
+        Ty::Unknown => true,
+        Ty::Slice(item) | Ty::Option(item) => has_unknown(item),
+        Ty::Result(ok, err) => has_unknown(ok) || has_unknown(err),
+        Ty::Named(_, args) => args.iter().any(has_unknown),
+        Ty::Fn(params, ret) | Ty::Closure(params, ret) => {
+            params.iter().any(has_unknown) || has_unknown(ret)
+        }
+        _ => false,
+    }
+}
+
+fn has_unresolved(ty: &Ty) -> bool {
+    match ty {
+        Ty::Unknown | Ty::Infer(_) => true,
+        Ty::Slice(item) | Ty::Option(item) => has_unresolved(item),
+        Ty::Result(ok, err) => has_unresolved(ok) || has_unresolved(err),
+        Ty::Named(_, args) => args.iter().any(has_unresolved),
+        Ty::Fn(params, ret) | Ty::Closure(params, ret) => {
+            params.iter().any(has_unresolved) || has_unresolved(ret)
+        }
+        _ => false,
+    }
+}
+
+fn collect_free_infer(ty: &Ty, out: &mut Vec<u32>) {
+    match ty {
+        Ty::Infer(id) => {
+            if !out.contains(id) {
+                out.push(*id);
+            }
+        }
+        Ty::Slice(item) | Ty::Option(item) => collect_free_infer(item, out),
+        Ty::Result(ok, err) => {
+            collect_free_infer(ok, out);
+            collect_free_infer(err, out);
+        }
+        Ty::Named(_, args) => {
+            for arg in args {
+                collect_free_infer(arg, out);
+            }
+        }
+        Ty::Fn(params, ret) | Ty::Closure(params, ret) => {
+            for param in params {
+                collect_free_infer(param, out);
+            }
+            collect_free_infer(ret, out);
+        }
+        _ => {}
+    }
+}
+
+fn replace_infer(ty: &Ty, vars: &[u32]) -> Ty {
+    match ty {
+        Ty::Infer(id) => vars
+            .iter()
+            .position(|var| var == id)
+            .map_or_else(|| ty.clone(), |index| Ty::Generic(index as u32)),
+        Ty::Slice(item) => Ty::Slice(Box::new(replace_infer(item, vars))),
+        Ty::Option(item) => Ty::Option(Box::new(replace_infer(item, vars))),
+        Ty::Result(ok, err) => Ty::Result(
+            Box::new(replace_infer(ok, vars)),
+            Box::new(replace_infer(err, vars)),
+        ),
+        Ty::Named(name, args) => Ty::Named(
+            name.clone(),
+            args.iter().map(|arg| replace_infer(arg, vars)).collect(),
+        ),
+        Ty::Fn(params, ret) => Ty::Fn(
+            params
+                .iter()
+                .map(|param| replace_infer(param, vars))
+                .collect(),
+            Box::new(replace_infer(ret, vars)),
+        ),
+        Ty::Closure(params, ret) => Ty::Closure(
+            params
+                .iter()
+                .map(|param| replace_infer(param, vars))
+                .collect(),
+            Box::new(replace_infer(ret, vars)),
+        ),
+        _ => ty.clone(),
+    }
+}
+
+fn subst_for(params: &[String], args: &[Ty]) -> HashMap<String, Ty> {
+    params.iter().cloned().zip(args.iter().cloned()).collect()
+}
+
+fn substitute(ty: &Ty, subst: &HashMap<String, Ty>) -> Ty {
+    match ty {
+        Ty::Param(name) => subst.get(name).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::Slice(item) => Ty::Slice(Box::new(substitute(item, subst))),
+        Ty::Option(item) => Ty::Option(Box::new(substitute(item, subst))),
+        Ty::Result(ok, err) => Ty::Result(
+            Box::new(substitute(ok, subst)),
+            Box::new(substitute(err, subst)),
+        ),
+        Ty::Named(name, args) => Ty::Named(
+            name.clone(),
+            args.iter().map(|arg| substitute(arg, subst)).collect(),
+        ),
+        Ty::Fn(params, ret) => Ty::Fn(
+            params
+                .iter()
+                .map(|param| substitute(param, subst))
+                .collect(),
+            Box::new(substitute(ret, subst)),
+        ),
+        Ty::Closure(params, ret) => Ty::Closure(
+            params
+                .iter()
+                .map(|param| substitute(param, subst))
+                .collect(),
+            Box::new(substitute(ret, subst)),
+        ),
+        _ => ty.clone(),
+    }
+}
+
+fn format_variants(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| format!(".{name}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn builtin_type_name(name: &str) -> bool {
+    primitive_type(name).is_some() || matches!(name, "option" | "result" | "type")
+}
+
+fn primitive_type(name: &str) -> Option<Ty> {
+    Some(match name {
+        "void" => Ty::Void,
+        "bool" => Ty::Bool,
+        "i8" => Ty::Int(Int::I8),
+        "i16" => Ty::Int(Int::I16),
+        "i32" => Ty::Int(Int::I32),
+        "i64" => Ty::Int(Int::I64),
+        "u8" => Ty::Int(Int::U8),
+        "u16" => Ty::Int(Int::U16),
+        "u32" => Ty::Int(Int::U32),
+        "u64" => Ty::Int(Int::U64),
+        "f32" => Ty::Float(Float::F32),
+        "f64" => Ty::Float(Float::F64),
+        _ => return None,
+    })
+}
+
+fn sig_value_ty(sig: &FnSig) -> Ty {
+    if !sig.type_params.is_empty() {
+        return Ty::Unknown;
+    }
+    let params = sig
+        .params
+        .iter()
+        .filter_map(|param| match param {
+            ParamTy::Value(ty) => Some(ty.clone()),
+            ParamTy::Type(_) => None,
+        })
+        .collect();
+    Ty::Fn(params, Box::new(sig.ret.clone()))
+}

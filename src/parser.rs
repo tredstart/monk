@@ -81,6 +81,7 @@ impl Parser {
             let span = self.span_from(value.span);
             let body = Block {
                 stmts: vec![Stmt {
+                    annotations: Vec::new(),
                     kind: StmtKind::Expr(value),
                     span,
                 }],
@@ -286,6 +287,14 @@ impl Parser {
 
     fn stmt(&mut self) -> Result<Stmt, Error> {
         let start = self.peek().span;
+        let annotations = if self.check(&TokenKind::Annotation) {
+            self.annotations()?
+        } else {
+            Vec::new()
+        };
+        if !annotations.is_empty() && self.at_eof() {
+            return Err(self.error("annotation has nothing to annotate"));
+        }
         let kind = if self.at_word("mut") && self.binding_after(1) {
             self.bump();
             let name = self.expect_ident("binding name")?.0;
@@ -315,6 +324,7 @@ impl Parser {
             }
         };
         Ok(Stmt {
+            annotations,
             kind,
             span: self.span_from(start),
         })
@@ -340,7 +350,10 @@ impl Parser {
     fn postfix(&mut self, allow_variant_payload: bool) -> Result<Expr, Error> {
         let mut value = self.primary(allow_variant_payload)?;
         loop {
-            if self.check(&TokenKind::Dot) && !self.peek().starts_line {
+            if self.check(&TokenKind::Dot)
+                && !self.peek().starts_line
+                && self.peek().span.start == value.span.end
+            {
                 let start = value.span;
                 self.bump();
                 let name = self.expect_ident("field name")?.0;
@@ -419,8 +432,8 @@ impl Parser {
                     "if" => return self.if_expr(start),
                     "while" => return self.while_expr(start),
                     "match" => return self.match_expr(start),
-                    "arena" => return self.arena_expr(start),
-                    "subarena" => return self.subarena_expr(start),
+                    "region" => return self.region_expr(start),
+                    "subregion" => return self.subregion_expr(start),
                     "using" => return self.using_expr(start),
                     "fn" => return self.fn_expr(start),
                     _ => {}
@@ -497,13 +510,16 @@ impl Parser {
             }
             _ => return Err(self.error("expected a function or operator name")),
         };
+        let mut end = start.end;
         let mut value = Expr {
             kind: ExprKind::Name(name),
             span: start,
         };
-        while self.check(&TokenKind::Dot) {
+        while self.check(&TokenKind::Dot) && self.peek().span.start == end {
             self.bump();
-            let field = self.expect_ident("field name")?.0;
+            let (field, span) = self.expect_ident("field name")?;
+            end = span.end;
+            let start = value.span;
             value = Expr {
                 kind: ExprKind::Field {
                     target: Box::new(value),
@@ -617,16 +633,16 @@ impl Parser {
             if self.check(&TokenKind::Dot) {
                 fields.push(self.pattern()?);
             } else if let TokenKind::Ident(name) = self.peek().kind.clone() {
-                self.bump();
+                let field_span = self.bump().span;
                 if name == "_" {
                     fields.push(Pattern {
                         kind: PatternKind::Wildcard,
-                        span: self.span_from(start),
+                        span: field_span,
                     });
                 } else {
                     fields.push(Pattern {
                         kind: PatternKind::Bind(name),
-                        span: self.span_from(start),
+                        span: field_span,
                     });
                 }
             } else {
@@ -639,30 +655,7 @@ impl Parser {
         })
     }
 
-    fn arena_expr(&mut self, start: Span) -> Result<Expr, Error> {
-        self.bump();
-        let mut name = None;
-        let mut pinned = false;
-        if !self.peek().starts_line {
-            if self.eat(&TokenKind::LParen) {
-                self.expect_word("pinned")?;
-                name = Some(self.expect_ident("arena name")?.0);
-                self.expect(&TokenKind::RParen, "`)`")?;
-                pinned = true;
-            } else if let TokenKind::Ident(value) = self.peek().kind.clone() {
-                self.bump();
-                name = Some(value);
-            }
-        }
-        let body = self.block_until(&["end"])?;
-        self.expect_word("end")?;
-        Ok(Expr {
-            kind: ExprKind::Arena { name, pinned, body },
-            span: self.span_from(start),
-        })
-    }
-
-    fn subarena_expr(&mut self, start: Span) -> Result<Expr, Error> {
+    fn region_expr(&mut self, start: Span) -> Result<Expr, Error> {
         self.bump();
         let name = if !self.peek().starts_line {
             if let TokenKind::Ident(value) = self.peek().kind.clone() {
@@ -677,7 +670,27 @@ impl Parser {
         let body = self.block_until(&["end"])?;
         self.expect_word("end")?;
         Ok(Expr {
-            kind: ExprKind::Subarena { name, body },
+            kind: ExprKind::Region { name, body },
+            span: self.span_from(start),
+        })
+    }
+
+    fn subregion_expr(&mut self, start: Span) -> Result<Expr, Error> {
+        self.bump();
+        let name = if !self.peek().starts_line {
+            if let TokenKind::Ident(value) = self.peek().kind.clone() {
+                self.bump();
+                Some(value)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let body = self.block_until(&["end"])?;
+        self.expect_word("end")?;
+        Ok(Expr {
+            kind: ExprKind::Subregion { name, body },
             span: self.span_from(start),
         })
     }
@@ -709,7 +722,7 @@ impl Parser {
     }
 
     fn arm_start(&self) -> bool {
-        self.peek().starts_line && self.check(&TokenKind::Dot)
+        self.peek().starts_line && (self.check(&TokenKind::Dot) || self.at_word("_"))
     }
 
     fn can_start_expr(&self) -> bool {

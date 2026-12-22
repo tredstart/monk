@@ -1,0 +1,811 @@
+use std::collections::HashSet;
+
+use super::super::*;
+use super::FnBuilder;
+use crate::check::Ty;
+
+impl<'m, 'a> FnBuilder<'m, 'a> {
+    pub(super) fn lower_call(
+        &mut self,
+        expr: &Expr,
+        callee: &Expr,
+        args: &[Expr],
+    ) -> Result<Val, String> {
+        if let ExprKind::Name(name) = &callee.kind {
+            match name.as_str() {
+                "new" => return self.lower_new(expr, args),
+                "copy" => return self.lower_copy(args),
+                "clone" => return self.lower_clone(args),
+                "transmute" => return self.lower_transmute(args),
+                "transmute/deep" => return self.lower_transmute_deep(args),
+                "invalidate" => return self.lower_invalidate(args),
+                "escape" => return self.lower_escape(args),
+                "as" => return self.lower_as(expr, args),
+                "len" => return self.lower_len(args),
+                "+" | "-" | "*" | "/" | "%" => return self.lower_arith(name, args),
+                "<" | "<=" | ">" | ">=" => return self.lower_compare(name, args),
+                "=" | "not=" => return self.lower_equality(name, args),
+                "and" | "or" => return self.lower_bool_op(name, args),
+                "not" => return self.lower_not(args),
+                _ => {}
+            }
+            let shadowed = self.lookup_local(name).is_some() || self.lookup_capture(name).is_some();
+            if !shadowed {
+                if self.md.fn_items.contains_key(name) {
+                    return self.lower_direct_call(expr, name, args);
+                }
+                if let Some(def) = self.md.checked.types.get(name) {
+                    if matches!(def.shape, TypeShape::Product(_)) {
+                        let ty = self.expr_ty(expr.span)?;
+                        return self.lower_product(name, args, &ty);
+                    }
+                }
+            }
+        }
+        let info = self.call_info(expr.span)?;
+        let callee_ty = info.callee.clone();
+        let callee_val = self.lower_expr(callee)?;
+        self.lower_indirect_call(callee_val, &callee_ty, &info, args)
+    }
+
+    fn lower_direct_call(&mut self, expr: &Expr, name: &str, args: &[Expr]) -> Result<Val, String> {
+        let info = self.call_info(expr.span)?;
+        let sig = self
+            .md
+            .checked
+            .values
+            .get(name)
+            .and_then(|v| v.sig.clone())
+            .ok_or_else(|| format!("missing signature for `{name}`"))?;
+        let mut subst = TypeSubst::default();
+        for (param, ty) in &info.type_args {
+            subst.params.insert(param.clone(), ty.clone());
+        }
+        for (id, ty) in &info.generic_args {
+            subst.generics.insert(*id, ty.clone());
+        }
+        let symbol = self.md.ensure_top_fn(name, subst, &sig)?;
+        let mut value_args = Vec::new();
+        let mut value_index = 0usize;
+        for (param, arg) in sig.params.iter().zip(args.iter()) {
+            match param {
+                ParamTy::Type(_) => {}
+                ParamTy::Value(_) => {
+                    let expected = info
+                        .params
+                        .get(value_index)
+                        .cloned()
+                        .ok_or_else(|| format!("missing argument type for `{name}`"))?;
+                    let actual = self.expr_ty(arg.span)?;
+                    let val = self.lower_expr(arg)?;
+                    let val = self.coerce_to(val, &actual, &expected)?;
+                    value_args.push(self.call_arg(&expected, &val));
+                    value_index += 1;
+                }
+            }
+        }
+        let mut call_args = Vec::new();
+        let out_slot = if matches!(info.ret, Ty::Slice(_)) {
+            let slot = self.alloc_slot(24);
+            call_args.push(format!("l {slot}"));
+            Some(slot)
+        } else {
+            None
+        };
+        for region in sig.required_regions.iter() {
+            let id = self.region_id(region)?;
+            call_args.push(format!("l {id}"));
+        }
+        let target = self.target_id();
+        call_args.push(format!("l {target}"));
+        call_args.extend(value_args);
+        let ret_qty = self.call_ret_qty(&info.ret);
+        let result = self.emit_call_raw(&symbol, &call_args, ret_qty);
+        self.finish_call_result(result, &info.ret, out_slot)
+    }
+
+    fn lower_indirect_call(
+        &mut self,
+        callee_val: Val,
+        callee_ty: &Ty,
+        info: &CallInfo,
+        args: &[Expr],
+    ) -> Result<Val, String> {
+        let mut call_args = Vec::new();
+        let code = match callee_ty {
+            Ty::Closure(..) => {
+                let record = self.ptr_reg(callee_val.str());
+                let code = self.load_raw_l(&record, 0);
+                let env = self.load_raw_l(&record, 8);
+                call_args.push(format!("env {env}"));
+                self.ptr_reg(&code)
+            }
+            Ty::Fn(..) => self.ptr_reg(callee_val.str()),
+            Ty::Named(..) if self.md.fn_alias(callee_ty).is_some() => {
+                self.ptr_reg(callee_val.str())
+            }
+            other => {
+                return Err(format!("{other} is not a callable function value"));
+            }
+        };
+        let out_slot = if matches!(info.ret, Ty::Slice(_)) {
+            let slot = self.alloc_slot(24);
+            call_args.push(format!("l {slot}"));
+            Some(slot)
+        } else {
+            None
+        };
+        let target = self.target_id();
+        call_args.push(format!("l {target}"));
+        for (index, arg) in args.iter().enumerate() {
+            let expected = info
+                .params
+                .get(index)
+                .cloned()
+                .ok_or_else(|| "missing argument type for function value".to_string())?;
+            let actual = self.expr_ty(arg.span)?;
+            let val = self.lower_expr(arg)?;
+            let val = self.coerce_to(val, &actual, &expected)?;
+            call_args.push(self.call_arg(&expected, &val));
+        }
+        let ret_qty = self.call_ret_qty(&info.ret);
+        let result = self.emit_call_raw(&code, &call_args, ret_qty);
+        self.finish_call_result(result, &info.ret, out_slot)
+    }
+
+    fn call_arg(&mut self, ty: &Ty, val: &Val) -> String {
+        if let Some(q) = scalar_qty(ty) {
+            format!("{} {}", q.as_str(), val.str())
+        } else if matches!(ty, Ty::Void) {
+            String::new()
+        } else {
+            format!("l {}", val.str())
+        }
+    }
+
+    fn call_ret_qty(&self, ty: &Ty) -> Option<QTy> {
+        if matches!(ty, Ty::Void) || matches!(ty, Ty::Slice(_)) {
+            None
+        } else if let Some(q) = scalar_qty(ty) {
+            Some(q)
+        } else {
+            Some(QTy::L)
+        }
+    }
+
+    fn finish_call_result(
+        &mut self,
+        result: Option<String>,
+        ret_ty: &Ty,
+        out_slot: Option<String>,
+    ) -> Result<Val, String> {
+        if matches!(ret_ty, Ty::Void) {
+            return Ok(Val::Void);
+        }
+        if matches!(ret_ty, Ty::Slice(_)) {
+            let slot = out_slot.ok_or_else(|| "missing slice return slot".to_string())?;
+            return Ok(Val::Slice(slot));
+        }
+        let temp = result.ok_or_else(|| "missing call result".to_string())?;
+        if let Some(q) = scalar_qty(ret_ty) {
+            Ok(Val::typed_qty(&temp, q))
+        } else {
+            Ok(Val::Long(temp))
+        }
+    }
+
+    fn lower_product(&mut self, name: &str, args: &[Expr], ty: &Ty) -> Result<Val, String> {
+        let info = self
+            .md
+            .agg_info(ty)
+            .ok_or_else(|| format!("`{name}` is not a product type"))?;
+        if info.fields.len() != args.len() {
+            return Err(format!(
+                "`{name}` takes {} fields, not {}",
+                info.fields.len(),
+                args.len()
+            ));
+        }
+        let mut values = Vec::with_capacity(args.len());
+        for ((_, _, field_ty), arg) in info.fields.iter().zip(args.iter()) {
+            let actual = self.expr_ty(arg.span)?;
+            let val = self.lower_expr(arg)?;
+            let val = self.coerce_to(val, &actual, field_ty)?;
+            values.push((field_ty.clone(), val));
+        }
+        let target = self.target_id();
+        let alloc = if info.owning {
+            "$bamm_alloc_owner_in"
+        } else {
+            "$bamm_alloc_in"
+        };
+        let handle = self.call_l(
+            alloc,
+            &[
+                format!("l {target}"),
+                format!("l {}", info.layout.size),
+                format!("l {}", info.layout.align),
+            ],
+        );
+        for ((_, offset, _), (field_ty, val)) in info.fields.iter().zip(values.iter()) {
+            self.write_to_handle(&handle, *offset, field_ty, val)?;
+        }
+        Ok(Val::Long(handle))
+    }
+
+    fn lower_new(&mut self, expr: &Expr, args: &[Expr]) -> Result<Val, String> {
+        let ty = self.expr_ty(expr.span)?;
+        if args.len() == 2 {
+            let elem_ty = match &ty {
+                Ty::Slice(item) => (**item).clone(),
+                other => other.clone(),
+            };
+            let count_val = self.lower_expr(&args[1])?;
+            let count_ty = self.expr_ty(args[1].span)?;
+            let count = self.to_size_l(count_val, &count_ty)?;
+            let lay = self.md.value_layout(&elem_ty);
+            let elem_size = lay.size.max(1);
+            let align = lay.align.max(1);
+            let bytes = self.b.temp();
+            self.b.emit(format!("{bytes} =l mul {count}, {elem_size}"));
+            let target = self.target_id();
+            let storage = self.call_l(
+                "$bamm_alloc_in",
+                &[
+                    format!("l {target}"),
+                    format!("l {bytes}"),
+                    format!("l {align}"),
+                ],
+            );
+            let out = self.alloc_slot(24);
+            self.call_void(
+                "$bamm_slice_all",
+                &[
+                    format!("l {storage}"),
+                    format!("l {elem_size}"),
+                    format!("l {out}"),
+                ],
+            );
+            if self.needs_blank_init(&elem_ty) {
+                let i_slot = self.alloc_slot(8);
+                self.b.emit(format!("storel 0, {i_slot}"));
+                let loop_lbl = self.b.label("blank_loop");
+                let body_lbl = self.b.label("blank_body");
+                let done_lbl = self.b.label("blank_done");
+                self.b.start_label(&loop_lbl);
+                let i = self.load_raw_l(&i_slot, 0);
+                let more = self.b.temp();
+                self.b.emit(format!("{more} =w csltl {i}, {count}"));
+                self.b.branch(&more, &body_lbl, &done_lbl);
+                self.b.start_label(&body_lbl);
+                let mut active = HashSet::new();
+                let val = self.blank_value(&elem_ty, &target, &mut active)?;
+                let offset = self.b.temp();
+                self.b.emit(format!("{offset} =l mul {i}, {elem_size}"));
+                self.write_to_handle_at(&storage, &offset, &elem_ty, &val)?;
+                let next = self.b.temp();
+                self.b.emit(format!("{next} =l add {i}, 1"));
+                let i_ptr = self.ptr_reg(&i_slot);
+                self.b.emit(format!("storel {next}, {i_ptr}"));
+                self.b.jump(&loop_lbl);
+                self.b.start_label(&done_lbl);
+            }
+            return Ok(Val::Slice(out));
+        }
+        let target = self.target_id();
+        let mut active = HashSet::new();
+        self.blank_value(&ty, &target, &mut active)
+    }
+
+    fn needs_blank_init(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Slice(_) | Ty::Option(_) | Ty::Result(..) => true,
+            Ty::Named(..) => self.md.agg_info(ty).is_some(),
+            _ => false,
+        }
+    }
+
+    fn blank_value(
+        &mut self,
+        ty: &Ty,
+        target: &str,
+        active: &mut HashSet<String>,
+    ) -> Result<Val, String> {
+        if let Some(info) = self.md.agg_info(ty) {
+            let alloc = if info.owning {
+                "$bamm_alloc_owner_in"
+            } else {
+                "$bamm_alloc_in"
+            };
+            let handle = self.call_l(
+                alloc,
+                &[
+                    format!("l {target}"),
+                    format!("l {}", info.layout.size),
+                    format!("l {}", info.layout.align),
+                ],
+            );
+            let key = type_key(ty);
+            if !active.insert(key.clone()) {
+                return Ok(Val::Long(handle));
+            }
+            let child_target = if info.owning {
+                self.call_l("$bamm_owner_storage", &[format!("l {handle}")])
+            } else {
+                target.to_string()
+            };
+            for (_, offset, field_ty) in &info.fields {
+                let val = match self.blank_value(field_ty, &child_target, active) {
+                    Ok(val) => val,
+                    Err(error) => {
+                        active.remove(&key);
+                        return Err(error);
+                    }
+                };
+                if let Err(error) = self.write_to_handle(&handle, *offset, field_ty, &val) {
+                    active.remove(&key);
+                    return Err(error);
+                }
+            }
+            if let Some((_, Some(payload_ty))) = info.variants.first() {
+                let val = match self.blank_value(payload_ty, &child_target, active) {
+                    Ok(val) => val,
+                    Err(error) => {
+                        active.remove(&key);
+                        return Err(error);
+                    }
+                };
+                if let Err(error) =
+                    self.write_to_handle(&handle, info.payload_offset, payload_ty, &val)
+                {
+                    active.remove(&key);
+                    return Err(error);
+                }
+            }
+            active.remove(&key);
+            return Ok(Val::Long(handle));
+        }
+        match ty {
+            Ty::Slice(item) => {
+                let item_layout = self.md.value_layout(item);
+                let elem_size = item_layout.size.max(1);
+                let align = item_layout.align.max(1);
+                let storage = self.call_l(
+                    "$bamm_alloc_in",
+                    &[
+                        format!("l {target}"),
+                        "l 0".to_string(),
+                        format!("l {align}"),
+                    ],
+                );
+                let slot = self.alloc_slot(24);
+                self.call_void(
+                    "$bamm_slice_all",
+                    &[
+                        format!("l {storage}"),
+                        format!("l {elem_size}"),
+                        format!("l {slot}"),
+                    ],
+                );
+                Ok(Val::Slice(slot))
+            }
+            Ty::Bool | Ty::Int(_) | Ty::IntLit => Ok(Val::Word("0".to_string())),
+            Ty::Float(crate::check::Float::F32) => Ok(Val::Single("s_0".to_string())),
+            Ty::Float(crate::check::Float::F64) => Ok(Val::Double("d_0".to_string())),
+            Ty::Fn(..) | Ty::Closure(..) => Ok(Val::Long("0".to_string())),
+            Ty::Named(..) => Ok(Val::Long("0".to_string())),
+            other => Err(format!("cannot allocate a blank {other}")),
+        }
+    }
+
+    fn region_arg(&mut self, expr: &Expr) -> Result<String, String> {
+        match &expr.kind {
+            ExprKind::Name(name) => self.region_id(name),
+            _ => Err("destination must be a region name".to_string()),
+        }
+    }
+
+    fn lower_copy(&mut self, args: &[Expr]) -> Result<Val, String> {
+        if args.len() != 2 {
+            return Err("`copy` takes a value and a destination region".to_string());
+        }
+        let src_ty = self.expr_ty(args[0].span)?;
+        let src = self.lower_expr(&args[0])?;
+        let dest = self.region_arg(&args[1])?;
+        if matches!(src_ty, Ty::Slice(_)) {
+            let slot = self.alloc_slot(24);
+            match &src {
+                Val::Slice(ptr) => self.copy_slice_bytes(&slot, 0, ptr, 0),
+                _ => return Err("expected slice value for copy".to_string()),
+            }
+            return Ok(Val::Slice(slot));
+        }
+        if self.md.is_runtime_handle(&src_ty) {
+            let handle = self.ptr_reg(src.str());
+            let out = self.call_l("$bamm_copy", &[format!("l {handle}"), format!("l {dest}")]);
+            return Ok(Val::Long(out));
+        }
+        Ok(src)
+    }
+
+    fn lower_clone(&mut self, args: &[Expr]) -> Result<Val, String> {
+        if args.len() != 2 {
+            return Err("`clone` takes a value and a destination region".to_string());
+        }
+        let src_ty = self.expr_ty(args[0].span)?;
+        let src = self.lower_expr(&args[0])?;
+        let dest = self.region_arg(&args[1])?;
+        if matches!(src_ty, Ty::Slice(_)) {
+            let symbol = self.md.ensure_clone_slice(&src_ty);
+            let src_ptr = match &src {
+                Val::Slice(ptr) => self.ptr_reg(ptr),
+                _ => return Err("expected slice value for clone".to_string()),
+            };
+            let out = self.alloc_slot(24);
+            self.call_void(
+                &symbol,
+                &[
+                    format!("l {src_ptr}"),
+                    format!("l {dest}"),
+                    format!("l {out}"),
+                ],
+            );
+            return Ok(Val::Slice(out));
+        }
+        if self.md.is_runtime_handle(&src_ty) {
+            let symbol = self.md.ensure_clone_handle(&src_ty);
+            let handle = self.ptr_reg(src.str());
+            let out = self.call_l(&symbol, &[format!("l {handle}"), format!("l {dest}")]);
+            return Ok(Val::Long(out));
+        }
+        Ok(src)
+    }
+
+    fn lower_transmute(&mut self, args: &[Expr]) -> Result<Val, String> {
+        if args.len() != 2 {
+            return Err("`transmute` takes a value and a destination region".to_string());
+        }
+        let src_ty = self.expr_ty(args[0].span)?;
+        let src = self.lower_expr(&args[0])?;
+        let dest = self.region_arg(&args[1])?;
+        if matches!(src_ty, Ty::Slice(_)) {
+            let src_ptr = match &src {
+                Val::Slice(ptr) => self.ptr_reg(ptr),
+                _ => return Err("expected slice value for transmute".to_string()),
+            };
+            let storage = self.load_raw_l(&src_ptr, 0);
+            let moved = self.call_l(
+                "$bamm_transmute",
+                &[format!("l {storage}"), format!("l {dest}")],
+            );
+            let out = self.alloc_slot(24);
+            self.copy_slice_bytes(&out, 0, &src_ptr, 0);
+            let p = self.temp_ptr_offset(&out, 0);
+            self.b.emit(format!("storel {moved}, {p}"));
+            return Ok(Val::Slice(out));
+        }
+        if self.md.is_runtime_handle(&src_ty) {
+            let handle = self.ptr_reg(src.str());
+            let out = self.call_l(
+                "$bamm_transmute",
+                &[format!("l {handle}"), format!("l {dest}")],
+            );
+            return Ok(Val::Long(out));
+        }
+        Ok(src)
+    }
+
+    fn lower_transmute_deep(&mut self, args: &[Expr]) -> Result<Val, String> {
+        if args.len() != 2 {
+            return Err("`transmute/deep` takes a value and a destination region".to_string());
+        }
+        let src_ty = self.expr_ty(args[0].span)?;
+        let src = self.lower_expr(&args[0])?;
+        let dest = self.region_arg(&args[1])?;
+        if matches!(src_ty, Ty::Slice(_)) {
+            let symbol = self.md.ensure_clone_slice(&src_ty);
+            let src_ptr = match &src {
+                Val::Slice(ptr) => self.ptr_reg(ptr),
+                _ => {
+                    return Err("expected slice value for transmute/deep".to_string());
+                }
+            };
+            let out = self.alloc_slot(24);
+            self.call_void(
+                &symbol,
+                &[
+                    format!("l {src_ptr}"),
+                    format!("l {dest}"),
+                    format!("l {out}"),
+                ],
+            );
+            let old = self.load_raw_l(&src_ptr, 0);
+            self.call_void("$bamm_invalidate", &[format!("l {old}")]);
+            return Ok(Val::Slice(out));
+        }
+        if self.md.is_runtime_handle(&src_ty) {
+            let symbol = self.md.ensure_clone_handle(&src_ty);
+            let old = self.ptr_reg(src.str());
+            let out = self.call_l(&symbol, &[format!("l {old}"), format!("l {dest}")]);
+            self.call_void("$bamm_invalidate", &[format!("l {old}")]);
+            return Ok(Val::Long(out));
+        }
+        Ok(src)
+    }
+
+    fn lower_invalidate(&mut self, args: &[Expr]) -> Result<Val, String> {
+        if args.len() != 1 {
+            return Err("`invalidate` takes 1 argument".to_string());
+        }
+        let src_ty = self.expr_ty(args[0].span)?;
+        let src = self.lower_expr(&args[0])?;
+        if matches!(src_ty, Ty::Slice(_)) {
+            let ptr = match &src {
+                Val::Slice(ptr) => self.ptr_reg(ptr),
+                _ => return Err("expected slice value for invalidate".to_string()),
+            };
+            let storage = self.load_raw_l(&ptr, 0);
+            self.call_void("$bamm_invalidate", &[format!("l {storage}")]);
+        } else if self.md.is_runtime_handle(&src_ty) {
+            let handle = self.ptr_reg(src.str());
+            self.call_void("$bamm_invalidate", &[format!("l {handle}")]);
+        }
+        Ok(Val::Void)
+    }
+
+    fn lower_escape(&mut self, args: &[Expr]) -> Result<Val, String> {
+        if args.len() != 1 {
+            return Err("`escape` takes 1 argument".to_string());
+        }
+        let src = self.lower_expr(&args[0])?;
+        let handle = self.ptr_reg(src.str());
+        let out = self.call_l("$bamm_escape", &[format!("l {handle}")]);
+        let escaped_slot = self
+            .subregion_escapes
+            .last()
+            .cloned()
+            .ok_or_else(|| "`escape` is not inside a subregion".to_string())?;
+        let p = self.ptr_reg(&escaped_slot);
+        self.b.emit(format!("storel 1, {p}"));
+        let prev = self
+            .cleanups
+            .iter()
+            .rev()
+            .find_map(|cleanup| match cleanup {
+                Cleanup::Subarena {
+                    prev_target_slot, ..
+                } => Some(prev_target_slot.clone()),
+                _ => None,
+            });
+        if let Some(prev_slot) = prev {
+            let target = self.load_raw_l(&prev_slot, 0);
+            let target_ptr = self.ptr_reg(&self.target_slot.clone());
+            self.b.emit(format!("storel {target}, {target_ptr}"));
+        }
+        Ok(Val::Long(out))
+    }
+
+    fn lower_as(&mut self, expr: &Expr, args: &[Expr]) -> Result<Val, String> {
+        if args.len() != 2 {
+            return Err("`as` takes a type and a value".to_string());
+        }
+        let target = self.expr_ty(expr.span)?;
+        let source_ty = self.expr_ty(args[1].span)?;
+        let value = self.lower_expr(&args[1])?;
+        self.convert_scalar(value, &source_ty, &target)
+    }
+
+    pub(super) fn lower_closure_expr(
+        &mut self,
+        _expr: &Expr,
+        params: &[Param],
+        body: &Block,
+        ty: &Ty,
+    ) -> Result<Val, String> {
+        let (param_tys, ret_ty, capturing) = match ty {
+            Ty::Fn(ps, ret) => (ps.clone(), (**ret).clone(), false),
+            Ty::Closure(ps, ret) => (ps.clone(), (**ret).clone(), true),
+            other => {
+                return Err(format!("expected a function type, found {other}"));
+            }
+        };
+        if param_tys.len() != params.len() {
+            return Err("closure parameter count mismatch".to_string());
+        }
+        let mut candidates = Vec::new();
+        collect_free_names(params, body, &mut candidates);
+        let mut captures = Vec::new();
+        let mut offset = 0u64;
+        for name in candidates {
+            let ty = if let Some(local) = self.lookup_local(&name) {
+                local.ty
+            } else if let Some(capture) = self.lookup_capture(&name) {
+                capture.ty
+            } else {
+                continue;
+            };
+            let lay = self.md.value_layout(&ty);
+            offset = align_up(offset, lay.align);
+            captures.push(Capture { name, ty, offset });
+            offset += lay.size;
+        }
+        if !capturing && !captures.is_empty() {
+            return Err(
+                "closure captures outer bindings but its type is a plain function".to_string(),
+            );
+        }
+        let env_size = align_up(offset, 8);
+        let symbol = format!("$monk_cl_{}", self.md.closure_id);
+        self.md.closure_id += 1;
+        let fn_params = params
+            .iter()
+            .zip(param_tys.iter())
+            .map(|(param, ty)| FnParam {
+                name: param.name.clone(),
+                ty: ty.clone(),
+            })
+            .collect();
+        self.md.enqueue_work(Work::Closure(ClosureWork {
+            symbol: symbol.clone(),
+            params: fn_params,
+            body: body.clone(),
+            subst: self.subst.clone(),
+            ret: ret_ty,
+            captures: captures.clone(),
+            capturing,
+        }));
+        if !capturing {
+            let t = self.b.temp();
+            self.b.emit(format!("{t} =l copy {symbol}"));
+            return Ok(Val::Long(t));
+        }
+        let env_slot = self.alloc_slot(env_size);
+        for capture in &captures {
+            let val = self
+                .load_name(&capture.name)?
+                .ok_or_else(|| format!("missing capture `{}`", capture.name))?;
+            self.store_to_ptr(&env_slot, capture.offset, &capture.ty, &val)?;
+        }
+        let record = self.alloc_slot(16);
+        let code = self.b.temp();
+        self.b.emit(format!("{code} =l copy {symbol}"));
+        let code_ptr = self.temp_ptr_offset(&record, 0);
+        self.b.emit(format!("storel {code}, {code_ptr}"));
+        let env_ptr = self.temp_ptr_offset(&record, 8);
+        self.b.emit(format!("storel {env_slot}, {env_ptr}"));
+        Ok(Val::Long(record))
+    }
+}
+
+fn collect_free_names(params: &[Param], body: &Block, out: &mut Vec<String>) {
+    let mut bound: Vec<HashSet<String>> = Vec::new();
+    let mut param_scope = HashSet::new();
+    for param in params {
+        param_scope.insert(param.name.clone());
+    }
+    bound.push(param_scope);
+    walk_block(body, &mut bound, out);
+}
+
+fn note_name(name: &str, bound: &[HashSet<String>], out: &mut Vec<String>) {
+    if bound.iter().any(|scope| scope.contains(name)) {
+        return;
+    }
+    if !out.iter().any(|existing| existing == name) {
+        out.push(name.to_string());
+    }
+}
+
+fn walk_block(block: &Block, bound: &mut Vec<HashSet<String>>, out: &mut Vec<String>) {
+    bound.push(HashSet::new());
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            StmtKind::Let { name, value, .. } => {
+                walk_expr(value, bound, out);
+                if let Some(scope) = bound.last_mut() {
+                    scope.insert(name.clone());
+                }
+            }
+            StmtKind::Assign { target, value } => {
+                walk_expr(target, bound, out);
+                walk_expr(value, bound, out);
+            }
+            StmtKind::Expr(expr) => walk_expr(expr, bound, out),
+        }
+    }
+    bound.pop();
+}
+
+fn walk_pattern(pattern: &Pattern, bound: &mut [HashSet<String>]) {
+    match &pattern.kind {
+        PatternKind::Wildcard => {}
+        PatternKind::Bind(name) => {
+            if let Some(scope) = bound.last_mut() {
+                scope.insert(name.clone());
+            }
+        }
+        PatternKind::Variant { fields, .. } => {
+            for field in fields {
+                walk_pattern(field, bound);
+            }
+        }
+    }
+}
+
+fn walk_expr(expr: &Expr, bound: &mut Vec<HashSet<String>>, out: &mut Vec<String>) {
+    match &expr.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Char(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Fail => {}
+        ExprKind::Name(name) => note_name(name, bound, out),
+        ExprKind::Field { target, .. } => walk_expr(target, bound, out),
+        ExprKind::Variant { payload, .. } => {
+            for arg in payload {
+                walk_expr(arg, bound, out);
+            }
+        }
+        ExprKind::Call { callee, args } => {
+            walk_expr(callee, bound, out);
+            for arg in args {
+                walk_expr(arg, bound, out);
+            }
+        }
+        ExprKind::Index { target, index } => {
+            walk_expr(target, bound, out);
+            walk_expr(index, bound, out);
+        }
+        ExprKind::Slice { target, start, end } => {
+            walk_expr(target, bound, out);
+            if let Some(start) = start {
+                walk_expr(start, bound, out);
+            }
+            if let Some(end) = end {
+                walk_expr(end, bound, out);
+            }
+        }
+        ExprKind::Or { value, fallback } => {
+            walk_expr(value, bound, out);
+            walk_expr(fallback, bound, out);
+        }
+        ExprKind::If {
+            branches,
+            otherwise,
+        } => {
+            for branch in branches {
+                walk_expr(&branch.cond, bound, out);
+                walk_block(&branch.body, bound, out);
+            }
+            if let Some(otherwise) = otherwise {
+                walk_block(otherwise, bound, out);
+            }
+        }
+        ExprKind::While { cond, body } => {
+            walk_expr(cond, bound, out);
+            walk_block(body, bound, out);
+        }
+        ExprKind::Match { value, arms } => {
+            walk_expr(value, bound, out);
+            for arm in arms {
+                bound.push(HashSet::new());
+                walk_pattern(&arm.pattern, bound);
+                walk_block(&arm.body, bound, out);
+                bound.pop();
+            }
+        }
+        ExprKind::Region { body, .. } | ExprKind::Subregion { body, .. } => {
+            walk_block(body, bound, out);
+        }
+        ExprKind::Using { target, body } => {
+            walk_expr(target, bound, out);
+            walk_block(body, bound, out);
+        }
+        ExprKind::Fn { params, body } => {
+            bound.push(params.iter().map(|p| p.name.clone()).collect());
+            walk_block(body, bound, out);
+            bound.pop();
+        }
+    }
+}

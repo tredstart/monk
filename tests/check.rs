@@ -1,0 +1,1889 @@
+use monk::{check, parse};
+
+fn check_src(src: &str) -> Vec<String> {
+    let program = parse(src).unwrap();
+    check(&program)
+        .into_iter()
+        .map(|error| error.message)
+        .collect()
+}
+
+fn assert_ok(src: &str) {
+    let errors = check_src(src);
+    assert!(errors.is_empty(), "expected no errors, got {errors:?}");
+}
+
+fn assert_err(src: &str, needle: &str) {
+    let errors = check_src(src);
+    assert!(
+        errors.iter().any(|error| error.contains(needle)),
+        "expected an error containing {needle:?}, got {errors:?}"
+    );
+}
+
+#[test]
+fn checks_types_products_and_generics() {
+    assert_ok(
+        r#"
+type point =
+    x i32
+    y i32
+end
+
+type (pair a b) =
+    first a
+    second b
+end
+
+--@ i32 i32 (pair i32 i32)
+pair-new a b =
+    (pair a b)
+end
+
+--@ (pair i32 i32) i32
+pair-first p =
+    p.first
+end
+
+--@ i32 i32 point
+point-new x y =
+    (point x y)
+end
+"#,
+    );
+}
+
+#[test]
+fn checks_unions_enums_and_matches() {
+    assert_ok(
+        r#"
+type circle =
+    radius i32
+end
+
+type rect =
+    width i32
+    height i32
+end
+
+union shape =
+    circle circle
+    rect rect
+end
+
+enum color =
+    red
+    green
+    blue
+end
+
+--@ color i32
+color-code c =
+    match c
+    .red
+        1
+    .green
+        2
+    .blue
+        3
+    end
+end
+
+--@ shape i32
+shape-code s =
+    match s
+    .circle c
+        c.radius
+    .rect r
+        r.width
+    end
+end
+"#,
+    );
+}
+
+#[test]
+fn rejects_non_exhaustive_matches() {
+    assert_err(
+        r#"
+enum color =
+    red
+    green
+    blue
+end
+
+--@ color i32
+code c =
+    match c
+    .red
+        1
+    .green
+        2
+    end
+end
+"#,
+        ".blue",
+    );
+}
+
+#[test]
+fn rejects_missing_nested_pattern() {
+    assert_err(
+        r#"
+enum punctuation =
+    lbrace
+    rbrace
+end
+
+union token =
+    word []u8
+    punct punctuation
+end
+
+--@ token i32
+code tok =
+    match tok
+    .word
+        1
+    .punct .lbrace
+        2
+    end
+end
+"#,
+        "is missing .rbrace",
+    );
+}
+
+#[test]
+fn checks_option_and_result() {
+    assert_ok(
+        r#"
+union load-error =
+    io i32
+    parse bool
+end
+
+--@ (option i32) i32
+or-zero o =
+    o or 0
+end
+
+--@ (result i32 load-error) (result i32 load-error)
+propagate r =
+    x := r or fail
+    .ok x
+end
+"#,
+    );
+    assert_err(
+        r#"
+union load-error =
+    io i32
+end
+
+--@ (result i32 load-error) i32
+bad r =
+    r or 0
+end
+"#,
+        "no `or <expr>` form",
+    );
+}
+
+#[test]
+fn checks_builtins_and_operators() {
+    assert_ok(
+        r#"
+--@ u8 []u8 u8
+pick byte bytes =
+    mut i := 0
+    mut found := 0
+    while (and (not (= i (len bytes))) (< i (len bytes)))
+        if (= bytes[i] byte)
+            found = bytes[i]
+            i = (len bytes)
+        else
+            i = (+ i 1)
+        end
+    end
+    bytes[0:1][0]
+end
+
+--@ i32 i32 i32 i32
+sum-three a b c =
+    (+ a b c)
+end
+
+--@ i32 i32 i32 bool
+in-order a b c =
+    (< a b c)
+end
+"#,
+    );
+    assert_err(
+        r#"
+--@ i32 []u8 i32
+bad n bytes =
+    (+ n (len n))
+end
+"#,
+        "`len` needs a slice",
+    );
+}
+
+#[test]
+fn checks_new_and_owning_forms() {
+    assert_ok(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ i32 box
+make-box count =
+    mut b := (new box)
+    using b
+        b.items = (new i32 count)
+    end
+    b
+end
+
+--@ box box
+clone-box b =
+    (clone b main)
+end
+
+--@ box box
+move-box (consume b) =
+    (transmute b main)
+end
+
+--@ box void
+release-box (consume b) =
+    (invalidate b)
+end
+
+--@ i32 box
+escape-box count =
+    subregion scratch
+        b := (make-box count)
+        (escape b)
+    end
+end
+"#,
+    );
+}
+
+#[test]
+fn rejects_invented_forms() {
+    assert_err(
+        r#"
+bad x =
+    (new/mut x)
+end
+"#,
+        "unknown function `new/mut`",
+    );
+    assert_err(
+        r#"
+bad d s =
+    (copy-bytes d s)
+end
+"#,
+        "unknown function `copy-bytes`",
+    );
+    assert_err(
+        r#"
+bad s i =
+    (at s i)
+end
+"#,
+        "unknown function `at`",
+    );
+    assert_err(
+        r#"
+bad s =
+    (slice s 0 1)
+end
+"#,
+        "unknown function `slice`",
+    );
+    assert_err(
+        r#"
+--@ (option i32) i32
+bad o =
+    o or fail
+end
+"#,
+        "`or fail` needs a result",
+    );
+}
+
+#[test]
+fn rejects_buffer_as_builtin_type() {
+    assert_err(
+        r#"
+--@ i32 (buffer u8)
+bad b =
+    b
+end
+"#,
+        "unknown type `buffer`",
+    );
+    assert_err(
+        r#"
+--@ []u8 string
+bad s =
+    s
+end
+"#,
+        "unknown type `string`",
+    );
+}
+
+#[test]
+fn rejects_immutable_assignment() {
+    assert_err(
+        r#"
+--@ i32 i32
+bad x =
+    mut i := x
+    i = 2
+    y := i
+    y = i
+    x
+end
+"#,
+        "immutable",
+    );
+}
+
+#[test]
+fn rejects_copy_of_owning_value() {
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ box box
+bad b =
+    (copy b main)
+end
+"#,
+        "use `clone`",
+    );
+}
+
+#[test]
+fn rejects_copy_of_handle_bearing_value() {
+    assert_err(
+        r#"
+type view =
+    items []i32
+end
+
+--@ view view
+bad v =
+    (copy v main)
+end
+"#,
+        "use `clone`",
+    );
+}
+
+#[test]
+fn rejects_invalidate_of_borrowed_value() {
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ box void
+bad b =
+    (invalidate b)
+end
+"#,
+        "creator rights",
+    );
+}
+
+#[test]
+fn rejects_invalidate_of_aliased_value() {
+    assert_err(
+        r#"
+bad =
+    s := (new i32 4)
+    alias := s
+    (invalidate s)
+end
+"#,
+        "aliased",
+    );
+}
+
+#[test]
+fn rejects_struct_field_aliases_for_uniqueness() {
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+type holder =
+    items []i32
+end
+
+bad =
+    s := (new i32 4)
+    h := (holder s)
+    (invalidate s)
+end
+"#,
+        "aliased",
+    );
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+type diag =
+    b box
+end
+
+bad =
+    b := (new box)
+    d := (diag b)
+    (transmute b main)
+end
+"#,
+        "aliased",
+    );
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+union maybe =
+    present box
+end
+
+bad =
+    b := (new box)
+    m := (.present b)
+    (invalidate b)
+end
+"#,
+        "aliased",
+    );
+}
+
+#[test]
+fn rejects_use_after_invalidate() {
+    assert_err(
+        r#"
+--@ []u8 void
+bad (consume s) =
+    (invalidate s)
+    (len s)
+end
+"#,
+        "already been moved",
+    );
+}
+
+#[test]
+fn rejects_consume_parameter_left_alive() {
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ box void
+bad (consume b) =
+    b
+end
+"#,
+        "consume parameter",
+    );
+}
+
+#[test]
+fn rejects_escape_outside_subregion() {
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ box box
+bad b =
+    (escape b)
+end
+"#,
+        "only legal inside a subregion",
+    );
+}
+
+#[test]
+fn rejects_second_escape_in_subregion() {
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ i32 box
+bad count =
+    subregion scratch
+        mut b := (new box)
+        b.items = (new i32 count)
+        (escape b)
+        (escape b)
+    end
+end
+"#,
+        "only once",
+    );
+}
+
+#[test]
+fn checks_escape_origin() {
+    assert_ok(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ i32 box
+escape-box count =
+    subregion scratch
+        mut b := (new box)
+        using b
+            b.items = (new i32 count)
+        end
+        (escape b)
+    end
+end
+"#,
+    );
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ box box
+escape-outer (consume b) =
+    subregion scratch
+        (escape b)
+    end
+end
+"#,
+        "not created in this subregion",
+    );
+}
+
+#[test]
+fn rejects_using_a_type_name() {
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ i32 void
+bad count =
+    using box
+        x := (new i32 count)
+    end
+end
+"#,
+        "using",
+    );
+}
+
+#[test]
+fn rejects_unknown_region_destination() {
+    assert_err(
+        r#"
+type point =
+    x i32
+    y i32
+end
+
+--@ point point
+bad p =
+    (copy p nowhere)
+end
+"#,
+        "unknown region",
+    );
+}
+
+#[test]
+fn checks_closures_and_function_handles() {
+    assert_ok(
+        r#"
+type i32-handler =
+    fn i32 i32
+end
+
+--@ i32 i32
+double x =
+    (* x 2)
+end
+
+--@ i32-handler i32 i32
+apply-twice f x =
+    (f (f x))
+end
+
+--@ i32 i32
+scale-four x =
+    (apply-twice double x)
+end
+
+--@ i32 i32
+scale-twice x =
+    factor := 2
+    scale := (fn y = (* y factor) end)
+    (scale (scale x))
+end
+"#,
+    );
+}
+
+#[test]
+fn checks_function_handle_restrictions() {
+    assert_ok(
+        r#"
+type i32-handler =
+    fn i32 i32
+end
+
+--@ i32-handler
+double-handler =
+    (fn x = (* x 2) end)
+end
+
+type view =
+    items []u8
+end
+
+type write-handler =
+    fn []u8 []u8 void
+end
+
+--@ []u8 []u8 void
+write-bytes out bytes =
+    mut i := 0
+    while (< i (len bytes))
+        out[i] = bytes[i]
+        i = (+ i 1)
+    end
+end
+
+--@ write-handler []u8 void
+greet handler out =
+    (handler out "hello")
+end
+
+--@ view []u8 void
+fill v bytes =
+    v.items = bytes
+end
+
+--@ view []u8 void
+fill-alias v bytes =
+    alias := bytes
+    v.items = alias
+end
+"#,
+    );
+    assert_err(
+        r#"
+type i32-handler =
+    fn i32 i32
+end
+
+--@ i32-handler i32 i32
+apply f x =
+    (f x)
+end
+
+--@ i32 i32
+bad-handle x =
+    factor := 2
+    (apply (fn y = (* y factor) end) x)
+end
+"#,
+        "capturing closure cannot be stored in a typed function handle",
+    );
+    assert_err(
+        r#"
+--@ i32 i32
+bad-return x =
+    (fn y = (+ x y) end)
+end
+"#,
+        "capturing closure cannot outlive the scope that created it",
+    );
+    assert_err(
+        r#"
+type view =
+    items []u8
+end
+
+type writer =
+    fn view []u8 void
+end
+
+--@ view []u8 void
+bad-writer v bytes =
+    v.items = bytes
+end
+
+--@ writer view []u8 void
+call-writer w v bytes =
+    (w v bytes)
+end
+
+--@ view []u8 void
+bad v bytes =
+    (call-writer bad-writer v bytes)
+end
+"#,
+        "cannot be used as a typed function handle",
+    );
+    assert_err(
+        r#"
+type view =
+    items []u8
+end
+
+type writer =
+    fn view []u8 void
+end
+
+--@ view []u8 void
+bad-writer v bytes =
+    alias := bytes
+    v.items = alias
+end
+
+--@ writer view []u8 void
+call-writer w v bytes =
+    (w v bytes)
+end
+
+--@ view []u8 void
+bad v bytes =
+    (call-writer bad-writer v bytes)
+end
+"#,
+        "cannot be used as a typed function handle",
+    );
+}
+
+#[test]
+fn checks_generic_function_type_arguments() {
+    assert_ok(
+        r#"
+type (pair a b) =
+    first a
+    second b
+end
+
+--@ (b type) (value b)
+wrap b value =
+    (pair value value)
+end
+
+--@ i32 (pair i32 i32)
+wrapped x =
+    (wrap i32 x)
+end
+"#,
+    );
+}
+
+#[test]
+fn checks_multiline_call_with_variant_argument() {
+    assert_ok(
+        r#"
+enum kind =
+    alpha
+    beta
+end
+
+type record =
+    kind kind
+    count i32
+end
+
+--@ record
+make =
+    (record .alpha 0)
+end
+"#,
+    );
+}
+
+#[test]
+fn widens_integer_comparisons() {
+    assert_ok(
+        r#"
+--@ u8 i32 bool
+below-limit byte limit =
+    (< byte limit)
+end
+
+--@ u8 i32 bool
+matches-limit byte limit =
+    (= byte limit)
+end
+
+--@ u16 i64 bool
+same-wide word value =
+    (<= word value)
+end
+"#,
+    );
+    assert_err(
+        r#"
+--@ u8 i8 bool
+bad a b =
+    (< a b)
+end
+"#,
+        "comparable width",
+    );
+}
+
+#[test]
+fn allows_reusing_region_name_after_scope_closes() {
+    assert_ok(
+        r#"
+ok =
+    region scratch
+        x := 1
+    end
+    region outer
+        region scratch
+            y := 2
+        end
+    end
+end
+"#,
+    );
+}
+
+#[test]
+fn rejects_nested_duplicate_region() {
+    assert_err(
+        r#"
+bad =
+    region dup
+        region dup
+            1
+        end
+    end
+end
+"#,
+        "conflicting region",
+    );
+    assert_err(
+        r#"
+bad =
+    region main
+        1
+    end
+end
+"#,
+        "conflicting region",
+    );
+}
+
+#[test]
+fn rejects_out_of_scope_region_destination() {
+    assert_err(
+        r#"
+type point =
+    x i32
+    y i32
+end
+
+--@ point point
+bad p =
+    region local
+        x := 1
+    end
+    (copy p local)
+end
+"#,
+        "not in scope here",
+    );
+}
+
+#[test]
+fn checks_copy_handle_lifetime() {
+    assert_ok(
+        r#"
+type view =
+    items []i32
+end
+
+--@ i32 void
+copy-inside count =
+    region outer
+        v := (view (new i32 count))
+        subregion inner
+            mut w := (copy v inner)
+            w.items[0] = 0
+        end
+    end
+end
+"#,
+    );
+    assert_err(
+        r#"
+type view =
+    items []i32
+end
+
+--@ i32 void
+copy-out count =
+    subregion inner
+        v := (view (new i32 count))
+        w := (copy v main)
+    end
+end
+"#,
+        "outlives destination",
+    );
+}
+
+#[test]
+fn rejects_unescaped_subregion_result() {
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ i32 box
+bad count =
+    subregion scratch
+        b := (new box)
+        b
+    end
+end
+"#,
+        "does not outlive it",
+    );
+}
+
+#[test]
+fn rejects_returning_value_created_in_region() {
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ i32 box
+bad count =
+    mut b := (new box)
+    region local
+        b = (new box)
+    end
+    b
+end
+"#,
+        "cannot return a value created in region",
+    );
+}
+
+#[test]
+fn checks_consume_on_all_paths() {
+    assert_ok(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ bool box void
+release-if flag (consume b) =
+    if flag
+        (invalidate b)
+    else
+        (invalidate b)
+    end
+end
+
+type err =
+    code i32
+end
+
+--@ box (result i32 err) (result i32 err)
+propagate (consume b) r =
+    (invalidate b)
+    x := r or fail
+    (.ok x)
+end
+"#,
+    );
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ bool box void
+bad flag (consume b) =
+    if flag
+        (invalidate b)
+    else
+    end
+end
+"#,
+        "consume parameter",
+    );
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+type err =
+    code i32
+end
+
+--@ box (result i32 err) (result i32 err)
+bad (consume b) r =
+    x := r or fail
+    (invalidate b)
+    (.ok x)
+end
+"#,
+        "consume parameter",
+    );
+}
+
+#[test]
+fn checks_using_region_requirements() {
+    assert_ok(
+        r#"
+--@ i32 []u8
+alloc-in-scratch count =
+    using scratch
+        (new u8 count)
+    end
+end
+
+--@ i32 []u8
+forward count =
+    (alloc-in-scratch count)
+end
+
+main =
+    region scratch
+        mut bytes := (forward 4)
+        bytes[0] = 'b'
+    end
+end
+"#,
+    );
+    assert_err(
+        r#"
+--@ i32 []u8
+alloc-in-scratch count =
+    using scratch
+        (new u8 count)
+    end
+end
+
+main =
+    (alloc-in-scratch 4)
+end
+"#,
+        "requires region",
+    );
+    assert_err(
+        r#"
+--@ i32 void
+conflict count =
+    using scratch
+        (new u8 count)
+    end
+    region scratch
+        x := 1
+    end
+end
+"#,
+        "conflicting region",
+    );
+}
+
+#[test]
+fn checks_storage_selection_for_using() {
+    assert_ok(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ i32 box
+reset count =
+    subregion scratch
+        mut b := (new box)
+        b.items = (new i32 count)
+        b = (new box)
+        using b
+            b.items = (new i32 count)
+        end
+        (escape b)
+    end
+end
+"#,
+    );
+}
+
+#[test]
+fn checks_escape_handle_provenance() {
+    assert_ok(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ i32 []i32 box
+borrow count items =
+    subregion scratch
+        mut b := (new box)
+        b.items = items
+        (escape b)
+    end
+end
+
+--@ i32 box
+own-storage count =
+    subregion scratch
+        mut b := (new box)
+        using b
+            b.items = (new i32 count)
+        end
+        (escape b)
+    end
+end
+"#,
+    );
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ i32 box
+bad count =
+    subregion scratch
+        mut b := (new box)
+        b.items = (new i32 count)
+        (escape b)
+    end
+end
+"#,
+        "handles into subregion",
+    );
+}
+
+#[test]
+fn infers_unannotated_functions_and_returns() {
+    assert_ok(
+        r#"
+type point =
+    x i32
+    y i32
+end
+
+type (pair a b) =
+    first a
+    second b
+end
+
+id x =
+    x
+end
+
+swap p =
+    (pair p.second p.first)
+end
+
+make-point x y =
+    (point x y)
+end
+
+point-x p =
+    p.x
+end
+
+pair-sum p =
+    (+ p.first p.second)
+end
+
+use-id = (pair (id 1) (id "hi"))
+
+count-down n =
+    if (= n 0)
+        0
+    else
+        (+ 1 (count-down (- n 1)))
+    end
+end
+
+poly-local =
+    f := (fn x = x end)
+    (pair (f 1) (f "hi"))
+end
+"#,
+    );
+}
+
+#[test]
+fn infers_variant_and_match_types() {
+    assert_ok(
+        r#"
+union wrap =
+    wrap-value i32
+end
+
+make-wrap x =
+    .wrap-value x
+end
+
+match-wrap v =
+    match v
+    .wrap-value x
+        x
+    end
+end
+
+nested-match v =
+    match v
+    .some .ok x
+        x
+    .some .err e
+        0
+    .none
+        0
+    end
+end
+
+--@ wrap i32
+read-wrap v =
+    match v
+    .wrap-value x
+        x
+    end
+end
+"#,
+    );
+    assert_err(
+        r#"
+type first =
+    x i32
+end
+
+type second =
+    x i32
+end
+
+read p =
+    p.x
+end
+"#,
+        "field `x` is ambiguous; annotate the value",
+    );
+    assert_ok(
+        r#"
+type first =
+    x i32
+end
+
+type second =
+    x i32
+end
+
+read-first p =
+    --@ first
+    q := p
+    q.x
+end
+"#,
+    );
+    assert_err(
+        r#"
+union first =
+    same i32
+end
+
+union second =
+    same i32
+end
+
+make =
+    .same 1
+end
+"#,
+        "variant `.same` is ambiguous; annotate the value",
+    );
+    assert_ok(
+        r#"
+union first =
+    same i32
+end
+
+union second =
+    same i32
+end
+
+make-first =
+    --@ first
+    x := .same 1
+    x
+end
+"#,
+    );
+    assert_err(
+        r#"
+union first =
+    same i32
+end
+
+union second =
+    same i32
+end
+
+read v =
+    match v
+    .same x
+        x
+    end
+end
+"#,
+        "match value type is ambiguous; annotate the value",
+    );
+}
+
+#[test]
+fn infers_or_fail_result_returns() {
+    assert_ok(
+        r#"
+type err =
+    code i32
+end
+
+use-fail r =
+    x := r or fail
+    (.ok x)
+end
+
+add-one-result r =
+    x := (use-fail r) or fail
+    (.ok (+ x 1))
+end
+
+type err-a =
+    code i32
+end
+
+type err-b =
+    code i32
+end
+
+union all-err =
+    a err-a
+    b err-b
+end
+
+--@ (result i32 err-a) (result i32 err-b) (result i32 all-err)
+combine r1 r2 =
+    x := r1 or fail
+    y := r2 or fail
+    (.ok (+ x y))
+end
+"#,
+    );
+    assert_err(
+        r#"
+type err-a =
+    code i32
+end
+
+type err-b =
+    code i32
+end
+
+--@ (r1 (result i32 err-a)) (r2 (result i32 err-b))
+bad r1 r2 =
+    x := r1 or fail
+    y := r2 or fail
+    (.ok (+ x y))
+end
+"#,
+        "error type err-b is not part of err-a",
+    );
+}
+
+#[test]
+fn checks_or_fail_error_payload_lifetime() {
+    assert_ok(
+        r#"
+type err =
+    code i32
+end
+
+--@ (result i32 err) (result i32 err)
+propagate r =
+    x := r or fail
+    (.ok x)
+end
+
+--@ (result i32 i32) (result i32 i32)
+scalar-error-in-region r =
+    mut out := 0
+    region local
+        x := r or fail
+        out = x
+    end
+    (.ok out)
+end
+
+--@ (result i32 err)
+root-error =
+    e := (new err)
+    r := (.err e)
+    x := r or fail
+    (.ok x)
+end
+"#,
+    );
+    assert_err(
+        r#"
+type err =
+    code i32
+end
+
+--@ (result i32 err)
+bad =
+    region local
+        mut e := (new err)
+        e.code = 1
+        r := (.err e)
+        x := r or fail
+        (.ok x)
+    end
+end
+"#,
+        "does not outlive the function",
+    );
+    assert_err(
+        r#"
+type err =
+    code i32
+end
+
+--@ (result i32 err)
+bad =
+    mut out := 0
+    subregion scratch
+        mut e := (new err)
+        e.code = 1
+        r := (.err e)
+        x := r or fail
+        out = x
+    end
+    (.ok out)
+end
+"#,
+        "does not outlive the function",
+    );
+    assert_err(
+        r#"
+type err =
+    code i32
+end
+
+type (owning box) =
+    items []u8
+end
+
+--@ (result i32 err)
+bad =
+    mut out := 0
+    region local
+        mut b := (new box)
+        using b
+            mut e := (new err)
+            e.code = 1
+            r := (.err e)
+            x := r or fail
+            out = x
+        end
+    end
+    (.ok out)
+end
+"#,
+        "does not outlive the function",
+    );
+}
+
+#[test]
+fn checks_inference_annotation_errors() {
+    assert_err(
+        r#"
+f =
+    --@ i32
+    x := "hi"
+    x
+end
+"#,
+        "expected i32, found []u8",
+    );
+    assert_err(
+        r#"
+g =
+    --@ i32
+    1
+end
+"#,
+        "annotations apply only to bindings",
+    );
+    assert_err(
+        r#"
+mono =
+    mut f := (fn x = x end)
+    y := (f 1)
+    z := (f "hi")
+    y
+end
+"#,
+        "expected integer literal, found []u8",
+    );
+}
+
+#[test]
+fn rejects_duplicate_parameters() {
+    assert_err(
+        r#"
+f x x =
+    x
+end
+"#,
+        "duplicate parameter `x`",
+    );
+    assert_err(
+        r#"
+f (consume x) (consume x) =
+    (invalidate x)
+end
+"#,
+        "duplicate parameter `x`",
+    );
+}
+
+#[test]
+fn checks_consume_binding_boundaries() {
+    assert_ok(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ box void
+release (consume b) =
+    (invalidate b)
+end
+
+ok =
+    (release (new box))
+end
+"#,
+    );
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ box void
+release (consume b) =
+    (invalidate b)
+end
+
+top = (new box)
+
+bad =
+    (release top)
+end
+"#,
+        "`consume` needs a local binding; `top` is not one",
+    );
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+type holder =
+    b box
+end
+
+--@ box void
+release (consume b) =
+    (invalidate b)
+end
+
+bad =
+    h := (holder (new box))
+    (release h.b)
+end
+"#,
+        "`consume` needs a whole local binding",
+    );
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+--@ box void
+release (consume b) =
+    (invalidate b)
+end
+
+bad =
+    b := (new box)
+    alias := b
+    (release b)
+end
+"#,
+        "cannot consume aliased binding `b`",
+    );
+}
+
+#[test]
+fn rejects_aliases_through_fields() {
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+type holder =
+    b box
+end
+
+bad =
+    g := (holder (new box))
+    x := g.b
+    (invalidate g)
+end
+"#,
+        "`g` is aliased",
+    );
+    assert_err(
+        r#"
+type (owning box) =
+    items []i32
+end
+
+type holder =
+    b box
+end
+
+bad =
+    g := (holder (new box))
+    mut h := (holder (new box))
+    h.b = g.b
+    (invalidate g)
+end
+"#,
+        "`g` is aliased",
+    );
+}
+
+#[test]
+fn checks_primitive_casts() {
+    assert_ok(
+        r#"
+--@ f32 i32
+to-int x =
+    (as i32 x)
+end
+
+--@ i32 f32
+to-float x =
+    (as f32 x)
+end
+
+--@ f64 f32
+narrow x =
+    (as f32 x)
+end
+
+--@ u8 i64
+widen x =
+    (as i64 x)
+end
+
+--@ bool i32
+flag x =
+    (as i32 x)
+end
+
+--@ i32 bool
+truth x =
+    (as bool x)
+end
+
+--@ i32 i32
+same x =
+    (as i32 x)
+end
+
+--@ f32
+from-literal =
+    (as f32 1.5)
+end
+"#,
+    );
+    assert_err(
+        r#"
+type point =
+    x i32
+end
+
+--@ point i32
+bad p =
+    (as i32 p)
+end
+"#,
+        "`as` needs a primitive scalar value, found point",
+    );
+    assert_err(
+        r#"
+type point =
+    x i32
+end
+
+--@ i32 point
+bad x =
+    (as point x)
+end
+"#,
+        "`as` target must be a primitive scalar type, found point",
+    );
+    assert_err(
+        r#"
+--@ []u8 i32
+bad s =
+    (as i32 s)
+end
+"#,
+        "`as` needs a primitive scalar value, found []u8",
+    );
+    assert_err(
+        r#"
+--@ i32 (option i32)
+bad x =
+    (as (option i32) x)
+end
+"#,
+        "`as` target must be a primitive scalar type, found (option i32)",
+    );
+    assert_err(
+        r#"
+--@ i32 i32
+bad x =
+    (as i32)
+end
+"#,
+        "`as` takes a type and a value",
+    );
+    assert_err(
+        r#"
+--@ (t type) (x t)
+bad t x =
+    (as i32 x)
+end
+"#,
+        "add an annotation",
+    );
+    assert_err(
+        r#"
+bad x =
+    (as i32 x)
+end
+"#,
+        "add an annotation",
+    );
+}
+
+#[test]
+fn rejects_unresolved_types_after_inference() {
+    assert_err(
+        r#"
+import io
+x = (io.write 1 "hi")
+"#,
+        "add an annotation",
+    );
+    assert_err(
+        r#"
+import io
+--@ i32
+x = (io.write 1 "hi")
+"#,
+        "add an annotation",
+    );
+    assert_err(
+        r#"
+import io
+x = (io.write 1 "hi")
+"#,
+        "module loading is not implemented",
+    );
+    assert_err(
+        r#"
+import io
+f =
+    g := (io.write 1 "hi")
+    1
+end
+"#,
+        "unknown type for binding `g`",
+    );
+    assert_err(
+        r#"
+f =
+    mut x := (fn y = y end)
+    0
+end
+"#,
+        "unknown type for binding `x`",
+    );
+    assert_ok(
+        r#"
+alias x =
+    y := x
+    y
+end
+"#,
+    );
+}

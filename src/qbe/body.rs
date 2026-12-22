@@ -1,0 +1,879 @@
+use super::*;
+
+mod control;
+mod expr;
+mod special;
+
+pub(crate) struct FnBuilder<'m, 'a> {
+    pub(crate) md: &'m mut Lowerer<'a>,
+    pub(crate) b: Builder,
+    pub(crate) scopes: Vec<HashMap<String, Local>>,
+    pub(crate) captures: HashMap<String, Capture>,
+    pub(crate) env_reg: Option<String>,
+    pub(crate) subst: TypeSubst,
+    pub(crate) target_slot: String,
+    pub(crate) entry_target_slot: String,
+    pub(crate) regions: HashMap<String, RegionRef>,
+    pub(crate) cleanups: Vec<Cleanup>,
+    pub(crate) ret_ty: Ty,
+    pub(crate) main_arena_temp: Option<String>,
+    pub(crate) slice_out_slot: Option<String>,
+    pub(crate) subregion_escapes: Vec<String>,
+}
+
+impl<'m, 'a> FnBuilder<'m, 'a> {
+    fn new(md: &'m mut Lowerer<'a>, subst: TypeSubst, ret_ty: Ty) -> Self {
+        let mut b = Builder::new();
+        let target_slot = b.alloc_slot(8);
+        let entry_target_slot = b.alloc_slot(8);
+        FnBuilder {
+            md,
+            b,
+            scopes: vec![HashMap::new()],
+            captures: HashMap::new(),
+            env_reg: None,
+            subst,
+            target_slot,
+            entry_target_slot,
+            regions: HashMap::new(),
+            cleanups: Vec::new(),
+            ret_ty,
+            main_arena_temp: None,
+            slice_out_slot: None,
+            subregion_escapes: Vec::new(),
+        }
+    }
+
+    pub(crate) fn resolve_ty(&self, ty: &Ty) -> Result<Ty, String> {
+        let resolved = self.subst.resolve(ty);
+        reject_unresolved(&resolved)?;
+        Ok(resolved)
+    }
+
+    pub(crate) fn expr_ty(&self, span: Span) -> Result<Ty, String> {
+        let ty = self
+            .md
+            .checked
+            .expr_types
+            .get(&span)
+            .cloned()
+            .ok_or_else(|| format!("missing expression type at {}", span.start))?;
+        self.resolve_ty(&ty)
+    }
+
+    pub(crate) fn binding_ty(&self, span: Span) -> Result<Ty, String> {
+        let ty = self
+            .md
+            .checked
+            .binding_types
+            .get(&span)
+            .cloned()
+            .ok_or_else(|| format!("missing binding type at {}", span.start))?;
+        self.resolve_ty(&ty)
+    }
+
+    pub(crate) fn call_info(&self, span: Span) -> Result<CallInfo, String> {
+        let info = self
+            .md
+            .checked
+            .calls
+            .get(&span)
+            .cloned()
+            .ok_or_else(|| format!("missing call info at {}", span.start))?;
+        let resolve = |t: &Ty| self.resolve_ty(t);
+        Ok(CallInfo {
+            callee: resolve(&info.callee)?,
+            params: info
+                .params
+                .iter()
+                .map(resolve)
+                .collect::<Result<Vec<_>, _>>()?,
+            ret: resolve(&info.ret)?,
+            type_args: info
+                .type_args
+                .iter()
+                .map(|(n, t)| Ok((n.clone(), resolve(t)?)))
+                .collect::<Result<Vec<_>, String>>()?,
+            generic_args: info
+                .generic_args
+                .iter()
+                .map(|(id, t)| Ok((*id, resolve(t)?)))
+                .collect::<Result<Vec<_>, String>>()?,
+        })
+    }
+
+    pub(crate) fn alloc_slot(&mut self, size: u64) -> String {
+        self.b.alloc_slot(size)
+    }
+
+    pub(crate) fn ptr_reg(&mut self, ptr: &str) -> String {
+        if ptr.starts_with('%') {
+            ptr.to_string()
+        } else {
+            let t = self.b.temp();
+            self.b.emit(format!("{t} =l copy {ptr}"));
+            t
+        }
+    }
+
+    pub(crate) fn temp_ptr_offset(&mut self, ptr: &str, offset: u64) -> String {
+        let p = self.ptr_reg(ptr);
+        if offset == 0 {
+            p
+        } else {
+            let t = self.b.temp();
+            self.b.emit(format!("{t} =l add {p}, {offset}"));
+            t
+        }
+    }
+
+    pub(crate) fn load_raw_l(&mut self, ptr: &str, offset: u64) -> String {
+        let p = self.temp_ptr_offset(ptr, offset);
+        let t = self.b.temp();
+        self.b.emit(format!("{t} =l loadl {p}"));
+        t
+    }
+
+    pub(crate) fn copy_slice_bytes(&mut self, dst: &str, dst_off: u64, src: &str, src_off: u64) {
+        for i in 0..3u64 {
+            let off = i * 8;
+            let v = self.load_raw_l(src, src_off + off);
+            let p = self.temp_ptr_offset(dst, dst_off + off);
+            self.b.emit(format!("storel {v}, {p}"));
+        }
+    }
+
+    pub(crate) fn load_from_ptr(&mut self, ptr: &str, offset: u64, ty: &Ty) -> Result<Val, String> {
+        if let Some(lay) = scalar_layout(ty) {
+            let p = self.temp_ptr_offset(ptr, offset);
+            let t = self.b.temp();
+            match ty {
+                Ty::Bool | Ty::Int(Int::U8) => {
+                    self.b.emit(format!("{t} =w loadub {p}"));
+                    Ok(Val::Word(t))
+                }
+                Ty::Int(Int::I8) => {
+                    self.b.emit(format!("{t} =w loadsb {p}"));
+                    Ok(Val::Word(t))
+                }
+                Ty::Int(Int::U16) => {
+                    self.b.emit(format!("{t} =w loaduh {p}"));
+                    Ok(Val::Word(t))
+                }
+                Ty::Int(Int::I16) => {
+                    self.b.emit(format!("{t} =w loadsh {p}"));
+                    Ok(Val::Word(t))
+                }
+                Ty::Int(Int::I32 | Int::U32) | Ty::IntLit => {
+                    self.b.emit(format!("{t} =w loadw {p}"));
+                    Ok(Val::Word(t))
+                }
+                Ty::Int(Int::I64 | Int::U64) => {
+                    self.b.emit(format!("{t} =l loadl {p}"));
+                    Ok(Val::Long(t))
+                }
+                Ty::Float(Float::F32) => {
+                    self.b.emit(format!("{t} =s loads {p}"));
+                    Ok(Val::Single(t))
+                }
+                Ty::Float(Float::F64) => {
+                    self.b.emit(format!("{t} =d loadd {p}"));
+                    Ok(Val::Double(t))
+                }
+                _ => {
+                    let _ = lay;
+                    let _ = (t, p);
+                    Err(format!("cannot load scalar {}", ty))
+                }
+            }
+        } else if matches!(ty, Ty::Slice(_)) {
+            let slot = self.alloc_slot(24);
+            self.copy_slice_bytes(&slot, 0, ptr, offset);
+            Ok(Val::Slice(slot))
+        } else if matches!(ty, Ty::Void) {
+            Ok(Val::Void)
+        } else {
+            let v = self.load_raw_l(ptr, offset);
+            Ok(Val::Long(v))
+        }
+    }
+
+    pub(crate) fn store_to_ptr(
+        &mut self,
+        ptr: &str,
+        offset: u64,
+        ty: &Ty,
+        val: &Val,
+    ) -> Result<(), String> {
+        if matches!(ty, Ty::Void) {
+            return Ok(());
+        }
+        if let Some(_lay) = scalar_layout(ty) {
+            let p = self.temp_ptr_offset(ptr, offset);
+            match ty {
+                Ty::Bool | Ty::Int(Int::I8 | Int::U8) => {
+                    self.b.emit(format!("storeb {}, {p}", val.str()));
+                }
+                Ty::Int(Int::I16 | Int::U16) => {
+                    self.b.emit(format!("storeh {}, {p}", val.str()));
+                }
+                Ty::Int(Int::I32 | Int::U32) | Ty::IntLit => {
+                    self.b.emit(format!("storew {}, {p}", val.str()));
+                }
+                Ty::Int(Int::I64 | Int::U64) => {
+                    self.b.emit(format!("storel {}, {p}", val.str()));
+                }
+                Ty::Float(Float::F32) => {
+                    self.b.emit(format!("stores {}, {p}", val.str()));
+                }
+                Ty::Float(Float::F64) => {
+                    self.b.emit(format!("stored {}, {p}", val.str()));
+                }
+                _ => return Err(format!("cannot store scalar {ty}")),
+            }
+            return Ok(());
+        }
+        if matches!(ty, Ty::Slice(_)) {
+            match val {
+                Val::Slice(src) => {
+                    self.copy_slice_bytes(ptr, offset, src, 0);
+                    return Ok(());
+                }
+                _ => return Err(format!("expected slice value for {ty}")),
+            }
+        }
+        let p = self.temp_ptr_offset(ptr, offset);
+        self.b.emit(format!("storel {}, {p}", val.str()));
+        Ok(())
+    }
+
+    pub(crate) fn emit_call_raw(
+        &mut self,
+        func: &str,
+        args: &[String],
+        ret_qty: Option<QTy>,
+    ) -> Option<String> {
+        let arglist = args.join(", ");
+        match ret_qty {
+            Some(q) => {
+                let t = self.b.temp();
+                self.b
+                    .emit(format!("{t} ={} call {func}({arglist})", q.as_str()));
+                Some(t)
+            }
+            None => {
+                self.b.emit(format!("call {func}({arglist})"));
+                None
+            }
+        }
+    }
+
+    pub(crate) fn call_void(&mut self, func: &str, args: &[String]) {
+        self.emit_call_raw(func, args, None);
+    }
+
+    pub(crate) fn call_l(&mut self, func: &str, args: &[String]) -> String {
+        self.emit_call_raw(func, args, Some(QTy::L)).unwrap()
+    }
+
+    pub(crate) fn target_id(&mut self) -> String {
+        let slot = self.target_slot.clone();
+        self.load_raw_l(&slot, 0)
+    }
+
+    pub(crate) fn entry_target_id(&mut self) -> String {
+        let slot = self.entry_target_slot.clone();
+        self.load_raw_l(&slot, 0)
+    }
+
+    pub(crate) fn main_arena_id(&mut self) -> String {
+        if let Some(t) = &self.main_arena_temp {
+            return t.clone();
+        }
+        let t = self.call_l("$bamm_main_arena", &[]);
+        self.main_arena_temp = Some(t.clone());
+        t
+    }
+
+    pub(crate) fn region_id(&mut self, name: &str) -> Result<String, String> {
+        if name == "main" {
+            return Ok(self.main_arena_id());
+        }
+        if let Some(r) = self.regions.get(name) {
+            return match r {
+                RegionRef::Slot(slot) => Ok(self.load_raw_l(slot.clone().as_str(), 0)),
+                RegionRef::Temp(t) => Ok(t.clone()),
+            };
+        }
+        Err(format!("region `{name}` is not active at lowering"))
+    }
+
+    pub(crate) fn lookup_local(&self, name: &str) -> Option<Local> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).cloned())
+    }
+
+    pub(crate) fn lookup_capture(&self, name: &str) -> Option<Capture> {
+        self.captures.get(name).cloned()
+    }
+
+    pub(crate) fn load_name(&mut self, name: &str) -> Result<Option<Val>, String> {
+        if let Some(local) = self.lookup_local(name) {
+            let v = self.load_from_ptr(&local.slot, 0, &local.ty)?;
+            return Ok(Some(v));
+        }
+        if let Some(cap) = self.lookup_capture(name) {
+            let env = self
+                .env_reg
+                .clone()
+                .ok_or_else(|| format!("capture `{name}` used without closure environment"))?;
+            let v = self.load_from_ptr(&env, cap.offset, &cap.ty)?;
+            return Ok(Some(v));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    pub(crate) fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    pub(crate) fn bind_local(&mut self, name: &str, local: Local) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), local);
+        }
+    }
+
+    pub(crate) fn read_from_handle(
+        &mut self,
+        handle: &str,
+        offset: u64,
+        ty: &Ty,
+    ) -> Result<Val, String> {
+        let lay = self.md.value_layout(ty);
+        let slot = self.alloc_slot(lay.size);
+        let h = self.ptr_reg(handle);
+        let args = vec![
+            format!("l {h}"),
+            format!("l {offset}"),
+            format!("l {slot}"),
+            format!("l {}", lay.size.max(1)),
+        ];
+        self.call_void("$bamm_handle_read", &args);
+        self.load_from_ptr(&slot, 0, ty)
+    }
+
+    pub(crate) fn write_to_handle(
+        &mut self,
+        handle: &str,
+        offset: u64,
+        ty: &Ty,
+        val: &Val,
+    ) -> Result<(), String> {
+        self.write_to_handle_at(handle, &offset.to_string(), ty, val)
+    }
+
+    pub(crate) fn write_to_handle_at(
+        &mut self,
+        handle: &str,
+        offset: &str,
+        ty: &Ty,
+        val: &Val,
+    ) -> Result<(), String> {
+        if matches!(ty, Ty::Void) {
+            return Ok(());
+        }
+        let lay = self.md.value_layout(ty);
+        let h = self.ptr_reg(handle);
+        if matches!(ty, Ty::Slice(_)) {
+            let src = match val {
+                Val::Slice(s) => self.ptr_reg(s),
+                _ => return Err(format!("expected slice value for {ty}")),
+            };
+            let args = vec![
+                format!("l {h}"),
+                format!("l {offset}"),
+                format!("l {src}"),
+                format!("l {}", lay.size),
+            ];
+            self.call_void("$bamm_handle_write", &args);
+            return Ok(());
+        }
+        let slot = self.alloc_slot(lay.size);
+        self.store_to_ptr(&slot, 0, ty, val)?;
+        let src = self.ptr_reg(&slot);
+        let args = vec![
+            format!("l {h}"),
+            format!("l {offset}"),
+            format!("l {src}"),
+            format!("l {}", lay.size),
+        ];
+        self.call_void("$bamm_handle_write", &args);
+        Ok(())
+    }
+
+    pub(crate) fn result_slot_for(&mut self, ty: &Ty) -> String {
+        let lay = self.md.value_layout(ty);
+        self.alloc_slot(lay.size)
+    }
+
+    pub(crate) fn store_result(&mut self, slot: &str, ty: &Ty, val: &Val) -> Result<(), String> {
+        self.store_to_ptr(slot, 0, ty, val)
+    }
+
+    pub(crate) fn load_result(&mut self, slot: &str, ty: &Ty) -> Result<Val, String> {
+        self.load_from_ptr(slot, 0, ty)
+    }
+
+    pub(crate) fn lower_block(&mut self, block: &Block, result_ty: &Ty) -> Result<Val, String> {
+        self.push_scope();
+        let mut result = Val::Void;
+        let mut terminated = false;
+        for (index, stmt) in block.stmts.iter().enumerate() {
+            let last = index + 1 == block.stmts.len();
+            if last {
+                result = self.lower_stmt(stmt, Some(result_ty))?;
+                if !self.b.open {
+                    terminated = true;
+                }
+            } else {
+                self.lower_stmt(stmt, None)?;
+                if !self.b.open {
+                    terminated = true;
+                }
+            }
+        }
+        if block.stmts.is_empty() {
+            result = Val::Void;
+        }
+        self.pop_scope();
+        let _ = terminated;
+        Ok(result)
+    }
+
+    pub(crate) fn lower_stmt(&mut self, stmt: &Stmt, tail_ty: Option<&Ty>) -> Result<Val, String> {
+        match &stmt.kind {
+            StmtKind::Let {
+                name,
+                mutable: _,
+                value,
+            } => {
+                let ty = self.binding_ty(stmt.span)?;
+                let val = self.lower_expr(value)?;
+                let val = self.coerce_to(val, &self.expr_ty(value.span)?, &ty)?;
+                let lay = self.md.value_layout(&ty);
+                let slot = self.alloc_slot(lay.size);
+                self.store_to_ptr(&slot, 0, &ty, &val)?;
+                self.bind_local(name, Local { slot, ty });
+                Ok(Val::Void)
+            }
+            StmtKind::Assign { target, value } => {
+                self.lower_assign(target, value)?;
+                Ok(Val::Void)
+            }
+            StmtKind::Expr(expr) => {
+                let val = self.lower_expr(expr)?;
+                if let Some(expected) = tail_ty {
+                    let actual = self.expr_ty(expr.span)?;
+                    if matches!(expected, Ty::Void) {
+                        return Ok(Val::Void);
+                    }
+                    if !matches!(actual, Ty::Void) && !matches!(val, Val::Void) {
+                        let converted = self.coerce_to(val, &actual, expected)?;
+                        return Ok(converted);
+                    }
+                    return Ok(val);
+                }
+                Ok(val)
+            }
+        }
+    }
+
+    fn lower_assign(&mut self, target: &Expr, value: &Expr) -> Result<(), String> {
+        match &target.kind {
+            ExprKind::Name(name) => {
+                if let Some(local) = self.lookup_local(name) {
+                    let val = self.lower_expr(value)?;
+                    let vt = self.expr_ty(value.span)?;
+                    let val = self.coerce_to(val, &vt, &local.ty)?;
+                    return self.store_to_ptr(&local.slot, 0, &local.ty, &val);
+                }
+                if let Some(cap) = self.lookup_capture(name) {
+                    let env = self.env_reg.clone().ok_or_else(|| {
+                        format!("capture `{name}` used without closure environment")
+                    })?;
+                    let val = self.lower_expr(value)?;
+                    let vt = self.expr_ty(value.span)?;
+                    let val = self.coerce_to(val, &vt, &cap.ty)?;
+                    return self.store_to_ptr(&env, cap.offset, &cap.ty, &val);
+                }
+                Err(format!("cannot assign to `{name}`: not a local"))
+            }
+            ExprKind::Field { target: base, name } => {
+                let base_ty = self.expr_ty(base.span)?;
+                let (offset, field_ty) = self
+                    .md
+                    .field_type_offset(&base_ty, name)
+                    .ok_or_else(|| format!("no field `{name}` on {base_ty}"))?;
+                let handle = self.lower_expr(base)?;
+                let val = self.lower_expr(value)?;
+                let vt = self.expr_ty(value.span)?;
+                let val = self.coerce_to(val, &vt, &field_ty)?;
+                self.write_to_handle(handle.str(), offset, &field_ty, &val)
+            }
+            ExprKind::Index {
+                target: slice_expr,
+                index,
+            } => {
+                let slice_ty = self.expr_ty(slice_expr.span)?;
+                let elem_ty = match slice_ty {
+                    Ty::Slice(item) => *item,
+                    other => return Err(format!("cannot index {other}")),
+                };
+                let slice_val = self.lower_expr(slice_expr)?;
+                let index_val = self.lower_expr(index)?;
+                let index_ty = self.expr_ty(index.span)?;
+                let index_l = self.to_size_l(index_val, &index_ty)?;
+                let val = self.lower_expr(value)?;
+                let vt = self.expr_ty(value.span)?;
+                let val = self.coerce_to(val, &vt, &elem_ty)?;
+                let ptr = self.slice_at_pointer(&slice_val, &elem_ty, &index_l)?;
+                self.store_to_ptr(&ptr, 0, &elem_ty, &val)
+            }
+            _ => Err("unsupported assignment target".to_string()),
+        }
+    }
+
+    pub(crate) fn slice_at_pointer(
+        &mut self,
+        slice: &Val,
+        elem_ty: &Ty,
+        index_l: &str,
+    ) -> Result<String, String> {
+        let slice_ptr = match slice {
+            Val::Slice(p) => self.ptr_reg(p),
+            _ => return Err("expected slice value".to_string()),
+        };
+        let elem_layout = self.md.value_layout(elem_ty);
+        let args = vec![
+            format!("l {slice_ptr}"),
+            format!("l {}", elem_layout.size.max(1)),
+            format!("l {index_l}"),
+        ];
+        Ok(self.call_l("$bamm_slice_at", &args))
+    }
+
+    fn return_header_qty(&self, ret_ty: &Ty) -> Option<QTy> {
+        if matches!(ret_ty, Ty::Void) || matches!(ret_ty, Ty::Slice(_)) {
+            None
+        } else if let Some(q) = scalar_qty(ret_ty) {
+            Some(q)
+        } else {
+            Some(QTy::L)
+        }
+    }
+
+    fn finish_fn(self, symbol: &str, params: &[String], ret_qty: Option<QTy>) -> String {
+        let ret_part = match ret_qty {
+            Some(q) => format!("{} ", q.as_str()),
+            None => String::new(),
+        };
+        let mut out = String::new();
+        out.push_str(&format!(
+            "function {}{}({}) {{\n",
+            ret_part,
+            symbol,
+            params.join(", ")
+        ));
+        out.push_str(&self.b.finish());
+        out.push_str("}\n");
+        out
+    }
+}
+
+fn reject_unresolved(ty: &Ty) -> Result<(), String> {
+    match ty {
+        Ty::Unknown | Ty::Param(_) | Ty::Generic(_) | Ty::Infer(_) => Err(format!(
+            "unresolved type {ty} at lowering; add an annotation"
+        )),
+        Ty::Slice(t) | Ty::Option(t) => reject_unresolved(t),
+        Ty::Result(a, b) => {
+            reject_unresolved(a)?;
+            reject_unresolved(b)
+        }
+        Ty::Named(_, args) => {
+            for a in args {
+                reject_unresolved(a)?;
+            }
+            Ok(())
+        }
+        Ty::Fn(ps, r) | Ty::Closure(ps, r) => {
+            for p in ps {
+                reject_unresolved(p)?;
+            }
+            reject_unresolved(r)
+        }
+        _ => Ok(()),
+    }
+}
+
+impl<'a> Lowerer<'a> {
+    pub(crate) fn emit_top_fn(&mut self, work: TopFnWork) -> Result<String, String> {
+        let index = *self
+            .fn_items
+            .get(&work.name)
+            .ok_or_else(|| format!("missing function item `{}`", work.name))?;
+        let item = self.program.items[index].clone();
+        let ItemKind::Fn { params, body, .. } = item.kind else {
+            return Err(format!("`{}` is not a function", work.name));
+        };
+        let sig = self
+            .checked
+            .values
+            .get(&work.name)
+            .and_then(|v| v.sig.clone())
+            .ok_or_else(|| format!("missing signature for `{}`", work.name))?;
+        let mut fb = FnBuilder::new(self, work.subst.clone(), Ty::Void);
+        let ret_ty = fb.resolve_ty(&sig.ret)?;
+        fb.ret_ty = ret_ty.clone();
+        let mut param_defs = Vec::new();
+        let mut value_params = Vec::new();
+        for (idx, param) in params.iter().enumerate() {
+            if let Some(ParamTy::Value(ty)) = sig.params.get(idx) {
+                let resolved = fb.resolve_ty(ty)?;
+                value_params.push(FnParam {
+                    name: param.name.clone(),
+                    ty: resolved,
+                });
+            }
+        }
+        let required: Vec<String> = sig.required_regions.iter().cloned().collect();
+        fb.setup_signature(
+            &work.symbol,
+            None,
+            &value_params,
+            &ret_ty,
+            &required,
+            &mut param_defs,
+        )?;
+        let result = fb.lower_block(&body, &ret_ty)?;
+        fb.emit_return(&result, &ret_ty, &mut param_defs)?;
+        let header = fb.return_header_qty(&ret_ty);
+        Ok(fb.finish_fn(&work.symbol, &param_defs, header))
+    }
+
+    pub(crate) fn emit_closure(&mut self, work: ClosureWork) -> Result<String, String> {
+        let mut fb = FnBuilder::new(self, work.subst.clone(), work.ret.clone());
+        fb.captures = work
+            .captures
+            .iter()
+            .map(|c| (c.name.clone(), c.clone()))
+            .collect();
+        let mut param_defs = Vec::new();
+        let env = if work.capturing {
+            fb.env_reg = Some("%e".to_string());
+            Some("env %e".to_string())
+        } else {
+            None
+        };
+        fb.setup_signature_with_env(
+            &work.symbol,
+            env,
+            &work.params,
+            &work.ret,
+            &[],
+            &mut param_defs,
+        )?;
+        let result = fb.lower_block(&work.body, &work.ret)?;
+        fb.emit_return(&result, &work.ret, &mut param_defs)?;
+        let header = fb.return_header_qty(&work.ret);
+        Ok(fb.finish_fn(&work.symbol, &param_defs, header))
+    }
+
+    pub(crate) fn emit_init_globals(&mut self) -> Result<String, String> {
+        let items: Vec<Item> = self
+            .program
+            .items
+            .iter()
+            .filter(|i| matches!(i.kind, ItemKind::Let { .. }))
+            .cloned()
+            .collect();
+        let mut fb = FnBuilder::new(self, TypeSubst::default(), Ty::Void);
+        let target = "%target".to_string();
+        let param_defs = vec![format!("l {target}")];
+        fb.b.emit(format!("storel {target}, {}", fb.target_slot));
+        fb.b.emit(format!("storel {target}, {}", fb.entry_target_slot));
+        for item in items {
+            let ItemKind::Let { name, value } = item.kind else {
+                continue;
+            };
+            let ty = fb.resolve_ty(&fb.md.global_types[&name].clone())?;
+            let val = fb.lower_expr(&value)?;
+            let vt = fb.expr_ty(value.span)?;
+            let val = fb.coerce_to(val, &vt, &ty)?;
+            let sym = fb.md.global_syms[&name].clone();
+            let p = fb.ptr_reg(&sym);
+            fb.store_to_ptr(&p, 0, &ty, &val)?;
+        }
+        fb.b.ret(None);
+        Ok(fb.finish_fn("$monk_init_globals", &param_defs, None))
+    }
+
+    pub(crate) fn emit_wrapper(&mut self, main_symbol: &str) -> Result<String, String> {
+        let mut b = Builder::new();
+        b.emit("call $bamm_init(w %argc, l %argv)");
+        let main_arena = b.temp();
+        b.emit(format!("{main_arena} =l call $bamm_main_arena()"));
+        b.emit(format!("call $monk_init_globals(l {main_arena})"));
+        b.emit(format!("call {main_symbol}(l {main_arena})"));
+        let shutdown = b.temp();
+        b.emit(format!("{shutdown} =w call $bamm_shutdown()"));
+        let bad = b.temp();
+        b.emit(format!("{bad} =w ceqw {shutdown}, 0"));
+        b.emit(format!("ret {bad}"));
+        let body = b.finish();
+        let mut out = String::new();
+        out.push_str("export function w $main(w %argc, l %argv) {\n");
+        out.push_str(&body);
+        out.push_str("}\n");
+        Ok(out)
+    }
+}
+
+impl<'m, 'a> FnBuilder<'m, 'a> {
+    fn setup_signature(
+        &mut self,
+        _symbol: &str,
+        env: Option<String>,
+        params: &[FnParam],
+        ret_ty: &Ty,
+        required: &[String],
+        param_defs: &mut Vec<String>,
+    ) -> Result<(), String> {
+        self.setup_signature_with_env(_symbol, env, params, ret_ty, required, param_defs)
+    }
+
+    fn setup_signature_with_env(
+        &mut self,
+        _symbol: &str,
+        env: Option<String>,
+        params: &[FnParam],
+        ret_ty: &Ty,
+        required: &[String],
+        param_defs: &mut Vec<String>,
+    ) -> Result<(), String> {
+        if let Some(e) = env {
+            param_defs.push(e);
+        }
+        if matches!(ret_ty, Ty::Slice(_)) {
+            let out = "%out".to_string();
+            param_defs.push(format!("l {out}"));
+            let out_slot = self.alloc_slot(8);
+            self.b.emit(format!("storel {out}, {out_slot}"));
+            self.slice_out_slot = Some(out_slot);
+        } else {
+            self.slice_out_slot = None;
+        }
+        for (i, name) in required.iter().enumerate() {
+            let p = format!("%req{i}");
+            param_defs.push(format!("l {p}"));
+            self.regions.insert(name.clone(), RegionRef::Temp(p));
+        }
+        let target = "%target".to_string();
+        param_defs.push(format!("l {target}"));
+        self.b
+            .emit(format!("storel {target}, {}", self.target_slot));
+        self.b
+            .emit(format!("storel {target}, {}", self.entry_target_slot));
+        for p in params {
+            let (def, val) = self.add_param(&p.name, &p.ty)?;
+            param_defs.push(def);
+            let slot = self
+                .lookup_local(&p.name)
+                .ok_or_else(|| format!("param `{}` not bound", p.name))?
+                .slot;
+            self.store_to_ptr(&slot, 0, &p.ty, &val)?;
+        }
+        Ok(())
+    }
+
+    fn add_param(&mut self, name: &str, ty: &Ty) -> Result<(String, Val), String> {
+        let lay = self.md.value_layout(ty);
+        let slot = self.alloc_slot(lay.size);
+        let pname = self.b.temp();
+        let (def, val) = if let Some(q) = scalar_qty(ty) {
+            (
+                format!("{} {}", q.as_str(), pname),
+                Val::typed_qty(&pname, q),
+            )
+        } else if matches!(ty, Ty::Slice(_)) {
+            (format!("l {pname}"), Val::Slice(pname.clone()))
+        } else {
+            (format!("l {pname}"), Val::Long(pname.clone()))
+        };
+        if matches!(ty, Ty::Slice(_)) {
+            self.copy_slice_bytes(&slot, 0, &pname, 0);
+        } else {
+            self.store_to_ptr(&slot, 0, ty, &val)?;
+        }
+        self.bind_local(
+            name,
+            Local {
+                slot,
+                ty: ty.clone(),
+            },
+        );
+        Ok((def, val))
+    }
+
+    pub(crate) fn emit_early_return(&mut self, result: &Val) -> Result<(), String> {
+        let ret_ty = self.ret_ty.clone();
+        let mut dummy = Vec::new();
+        self.emit_return(result, &ret_ty, &mut dummy)
+    }
+
+    fn emit_return(
+        &mut self,
+        result: &Val,
+        ret_ty: &Ty,
+        _param_defs: &mut Vec<String>,
+    ) -> Result<(), String> {
+        if !self.b.open {
+            return Ok(());
+        }
+        if matches!(ret_ty, Ty::Void) {
+            self.b.ret(None);
+            return Ok(());
+        }
+        if matches!(ret_ty, Ty::Slice(_)) {
+            let out_slot = self
+                .slice_out_slot
+                .clone()
+                .ok_or_else(|| "missing slice return out pointer".to_string())?;
+            let out_ptr = self.load_raw_l(&out_slot, 0);
+            match result {
+                Val::Slice(p) => self.copy_slice_bytes(&out_ptr, 0, p, 0),
+                _ => return Err("expected slice return value".to_string()),
+            }
+            self.b.ret(None);
+            return Ok(());
+        }
+        if let Some(q) = scalar_qty(ret_ty) {
+            let actual = result.qty().unwrap_or(q);
+            let val = if actual == q {
+                result.clone()
+            } else {
+                return Err(format!("return value type mismatch for {ret_ty}"));
+            };
+            self.b.ret(Some(val.str()));
+            return Ok(());
+        }
+        self.b.ret(Some(result.str()));
+        Ok(())
+    }
+}

@@ -94,6 +94,7 @@ pub struct Block {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stmt {
+    pub annotations: Vec<TypeExpr>,
     pub kind: StmtKind,
     pub span: Span,
 }
@@ -164,12 +165,11 @@ pub enum ExprKind {
         value: Box<Expr>,
         arms: Vec<MatchArm>,
     },
-    Arena {
+    Region {
         name: Option<String>,
-        pinned: bool,
         body: Block,
     },
-    Subarena {
+    Subregion {
         name: Option<String>,
         body: Block,
     },

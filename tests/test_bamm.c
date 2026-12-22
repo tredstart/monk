@@ -46,8 +46,18 @@ static void trap_bounds(void) {
 }
 
 static void trap_copy_owning(void) {
-    bamm_handle s = bamm_string_new("x", 1);
+    bamm_handle s = bamm_alloc_owner(8, 8);
     (void)bamm_copy(s, bamm_main_arena());
+}
+
+static void trap_clone_owning(void) {
+    bamm_handle s = bamm_alloc_owner(8, 8);
+    (void)bamm_clone(s, bamm_main_arena());
+}
+
+static void trap_deep_owning(void) {
+    bamm_handle s = bamm_alloc_owner(8, 8);
+    (void)bamm_transmute_deep(s, bamm_main_arena());
 }
 
 static void trap_escape_outside(void) {
@@ -326,24 +336,26 @@ static void test_subarena_and_escape(void) {
     bamm_arena_id sub = bamm_subarena_open("scratch");
     CHECK(bamm_current_arena() == sub);
     bamm_handle killed = bamm_alloc(16, 8);
-    bamm_handle s = bamm_string_new("escaped", 7);
-    bamm_slice original;
-    bamm_string_bytes(s, &original);
+    bamm_handle s = bamm_alloc_owner(8, 8);
+    bamm_arena_id tied = bamm_owner_storage(s);
+    bamm_using_open(s);
+    bamm_handle payload = bamm_alloc(7, 1);
+    bamm_handle_write(payload, 0, "escaped", 7);
+    bamm_using_close();
     bamm_handle escaped = bamm_escape(s);
     CHECK(!bamm_handle_is_alive(s));
     CHECK(bamm_handle_is_alive(escaped));
     CHECK(!bamm_handle_is_alive(killed));
-    CHECK(bamm_handle_is_alive(original.storage));
+    CHECK(bamm_handle_is_alive(payload));
+    CHECK(bamm_owner_storage(escaped) == tied);
     CHECK(bamm_current_arena() == bamm_main_arena());
-    CHECK(bamm_string_len(escaped) == 7);
-    bamm_slice bytes;
-    bamm_string_bytes(escaped, &bytes);
-    CHECK(bytes.len == 7);
-    CHECK(memcmp(bamm_slice_at(&bytes, 1, 0), "escaped", 7) == 0);
+    uint8_t escaped_bytes[7];
+    bamm_handle_read(payload, 0, escaped_bytes, sizeof escaped_bytes);
+    CHECK(memcmp(escaped_bytes, "escaped", 7) == 0);
 
     bamm_invalidate(escaped);
     CHECK(!bamm_handle_is_alive(escaped));
-    CHECK(!bamm_handle_is_alive(original.storage));
+    CHECK(!bamm_handle_is_alive(payload));
 
     bamm_handle raw = bamm_alloc(8, 8);
     bamm_handle raw_outer = bamm_alloc(8, 8);
@@ -362,12 +374,13 @@ static void test_subarena_and_escape(void) {
     (void)sub2;
 
     bamm_arena_id sub3 = bamm_subarena_open("scratch2");
-    bamm_handle t = bamm_string_new("gone", 4);
-    bamm_slice tb;
-    bamm_string_bytes(t, &tb);
+    bamm_handle t = bamm_alloc_owner(8, 8);
+    bamm_using_open(t);
+    bamm_handle tb = bamm_alloc(4, 1);
+    bamm_using_close();
     bamm_subarena_close(sub3);
     CHECK(!bamm_handle_is_alive(t));
-    CHECK(!bamm_handle_is_alive(tb.storage));
+    CHECK(!bamm_handle_is_alive(tb));
 
     bamm_handle escaped_owner = bamm_alloc_owner(8, 8);
     bamm_arena_id storage = bamm_owner_storage(escaped_owner);
@@ -504,43 +517,40 @@ static void test_movement(void) {
     bamm_invalidate(m);
     bamm_arena_close(dest);
 
-    bamm_handle s = bamm_string_new("hello", 5);
+    bamm_handle s = bamm_alloc(8, 8);
+    uint64_t sv = UINT64_C(0x68656c6c6f);
+    bamm_handle_write(s, 0, &sv, sizeof sv);
     bamm_arena_id cdest = bamm_arena_open("clone-dest");
     bamm_handle sc = bamm_clone(s, cdest);
     CHECK(sc != s);
     CHECK(bamm_handle_is_alive(s));
     CHECK(bamm_handle_is_alive(sc));
-    bamm_slice ss, cs;
-    bamm_string_bytes(s, &ss);
-    bamm_string_bytes(sc, &cs);
-    CHECK(ss.storage != cs.storage);
-    CHECK(memcmp(bamm_slice_at(&ss, 1, 0), "hello", 5) == 0);
-    CHECK(memcmp(bamm_slice_at(&cs, 1, 0), "hello", 5) == 0);
-    memcpy(bamm_slice_at(&ss, 1, 0), "j", 1);
-    CHECK(memcmp(bamm_slice_at(&cs, 1, 0), "hello", 5) == 0);
+    uint64_t cv = 0;
+    bamm_handle_read(sc, 0, &cv, sizeof cv);
+    CHECK(cv == sv);
+    uint64_t changed = 99;
+    bamm_handle_write(sc, 0, &changed, sizeof changed);
+    bamm_handle_read(s, 0, &cv, sizeof cv);
+    CHECK(cv == sv);
     bamm_invalidate(sc);
     CHECK(!bamm_handle_is_alive(sc));
-    CHECK(!bamm_handle_is_alive(cs.storage));
     CHECK(bamm_handle_is_alive(s));
-    CHECK(memcmp(bamm_slice_at(&ss, 1, 0), "jello", 5) == 0);
     bamm_arena_close(cdest);
     bamm_invalidate(s);
 
     bamm_arena_id src = bamm_arena_open("src-deep");
-    bamm_handle s2 = bamm_string_new("deep", 4);
-    bamm_slice ss2;
-    bamm_string_bytes(s2, &ss2);
-    bamm_arena_id old_storage = bamm_owner_storage(s2);
+    bamm_handle s2 = bamm_alloc(8, 8);
+    uint64_t deep_v = 0x64656570;
+    bamm_handle_write(s2, 0, &deep_v, sizeof deep_v);
     bamm_handle moved = bamm_transmute_deep(s2, bamm_main_arena());
     CHECK(!bamm_handle_is_alive(s2));
-    CHECK(!bamm_handle_is_alive(ss2.storage));
     CHECK(bamm_handle_is_alive(moved));
-    CHECK(bamm_owner_storage(moved) != old_storage);
-    bamm_slice mb;
-    bamm_string_bytes(moved, &mb);
-    CHECK(memcmp(bamm_slice_at(&mb, 1, 0), "deep", 4) == 0);
+    uint64_t moved_v = 0;
+    bamm_handle_read(moved, 0, &moved_v, sizeof moved_v);
+    CHECK(moved_v == deep_v);
     bamm_arena_close(src);
-    CHECK(memcmp(bamm_slice_at(&mb, 1, 0), "deep", 4) == 0);
+    bamm_handle_read(moved, 0, &moved_v, sizeof moved_v);
+    CHECK(moved_v == deep_v);
     bamm_invalidate(moved);
 
     bamm_arena_id src2 = bamm_arena_open("src-shallow");
@@ -577,7 +587,7 @@ static void test_movement(void) {
     check_clean("movement");
 }
 
-static void test_slices_and_strings(void) {
+static void test_slices_and_bytes(void) {
     bamm_handle arr = bamm_alloc(3 * sizeof(int32_t), 4);
     int32_t values[3] = {10, 20, 30};
     bamm_handle_write(arr, 0, values, sizeof values);
@@ -614,24 +624,19 @@ static void test_slices_and_strings(void) {
     bamm_slice zs;
     bamm_slice_all(zarr, sizeof(int32_t), &zs);
     CHECK(bamm_slice_len(&zs) == 0);
+    bamm_slice zb;
+    bamm_slice_sub(&zs, 0, 0, &zb);
+    CHECK(bamm_slice_len(&zb) == 0);
     bamm_invalidate(zarr);
 
-    bamm_handle empty = bamm_string_new(NULL, 0);
-    CHECK(bamm_string_len(empty) == 0);
-    bamm_slice eb;
-    bamm_string_bytes(empty, &eb);
-    CHECK(bamm_slice_len(&eb) == 0);
-    bamm_invalidate(empty);
-    CHECK(!bamm_handle_is_alive(eb.storage));
-
-    bamm_arena_id a = bamm_arena_open("string-scope");
-    bamm_handle scoped = bamm_string_new("scope", 5);
+    bamm_arena_id a = bamm_arena_open("slice-scope");
+    bamm_handle scoped = bamm_alloc(8, 4);
     bamm_slice sb;
-    bamm_string_bytes(scoped, &sb);
+    bamm_slice_all(scoped, sizeof(int32_t), &sb);
     bamm_arena_close(a);
     CHECK(!bamm_handle_is_alive(scoped));
     CHECK(!bamm_handle_is_alive(sb.storage));
-    check_clean("slices_and_strings");
+    check_clean("slices_and_bytes");
 }
 
 static void test_leak_tools(void) {
@@ -680,12 +685,14 @@ int main(int argc, char **argv) {
     test_subarena_and_escape();
     test_owning_storage();
     test_movement();
-    test_slices_and_strings();
+    test_slices_and_bytes();
     test_leak_tools();
 
     expect_trap(trap_dead_handle, "dead handle");
     expect_trap(trap_bounds, "bounds");
     expect_trap(trap_copy_owning, "copy owning");
+    expect_trap(trap_clone_owning, "clone owning");
+    expect_trap(trap_deep_owning, "deep owning");
     expect_trap(trap_escape_outside, "escape outside subarena");
     expect_trap(trap_slice_bounds, "slice bounds");
 

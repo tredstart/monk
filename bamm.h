@@ -109,9 +109,9 @@ void bamm_handle_write(bamm_handle h, size_t offset, const void *in, size_t len)
 // suggests clone in the diagnostic.
 bamm_handle bamm_copy(bamm_handle src, bamm_arena_id dest);
 
-// clone: deep copy. Runtime handles plain values and string. User owning
-// types are lowered by the compiler with alloc_owner_in and field-wise
-// copy/move calls, because only the compiler knows their layout.
+// clone: deep copy. Runtime handles plain values; user owning types are
+// lowered by the compiler with alloc_owner_in and field-wise calls, because
+// only the compiler knows their layout.
 bamm_handle bamm_clone(bamm_handle src, bamm_arena_id dest);
 
 // transmute: shallow header move into dest; source handle dies. An owning
@@ -120,7 +120,7 @@ bamm_handle bamm_clone(bamm_handle src, bamm_arena_id dest);
 bamm_handle bamm_transmute(bamm_handle src, bamm_arena_id dest);
 
 // transmute/deep: move the full owning graph into dest; source dies.
-// Runtime handles plain values and string; user owning types are lowered.
+// Runtime handles plain values; user owning types are lowered.
 bamm_handle bamm_transmute_deep(bamm_handle src, bamm_arena_id dest);
 
 // invalidate: ends a value's life and marks its memory free to compact.
@@ -130,12 +130,6 @@ bamm_handle bamm_transmute_deep(bamm_handle src, bamm_arena_id dest);
 // In this runtime compaction is not implemented; holes are reclaimed when
 // the containing arena closes.
 void bamm_invalidate(bamm_handle h);
-
-// --- built-in string --------------------------------------------------------
-
-bamm_handle bamm_string_new(const void *bytes, size_t len);
-size_t bamm_string_len(bamm_handle s);
-void bamm_string_bytes(bamm_handle s, bamm_slice *out);
 
 // --- non-owning slices ------------------------------------------------------
 

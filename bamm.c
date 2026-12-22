@@ -13,8 +13,7 @@ char **bamm_argv = NULL;
 
 enum {
     BAMM_KIND_RAW = 0,
-    BAMM_KIND_OWNER = 1,
-    BAMM_KIND_STRING = 2
+    BAMM_KIND_OWNER = 1
 };
 
 enum {
@@ -29,7 +28,6 @@ enum {
     BAMM_CTX_USING = 2
 };
 
-#define BAMM_MAGIC_STRING UINT64_C(0x42414d4d53545221)
 #define BAMM_ARENA_RESERVE (UINT64_C(16) << 20)
 #define BAMM_COMMIT_BATCH (UINT64_C(64) << 10)
 
@@ -77,12 +75,6 @@ typedef struct bamm_context {
     size_t ckpt_used;
     uint64_t ckpt_order;
 } bamm_context;
-
-typedef struct bamm_string {
-    uint64_t magic;
-    size_t len;
-    bamm_handle data;
-} bamm_string;
 
 typedef struct bamm_state {
     int initialized;
@@ -919,9 +911,6 @@ bamm_handle bamm_transmute(bamm_handle src, bamm_arena_id dest) {
     return out;
 }
 
-static bamm_handle string_clone(bamm_handle src, bamm_arena *dest);
-static bamm_handle string_move_deep(bamm_handle src, bamm_arena *dest);
-
 bamm_handle bamm_clone(bamm_handle src, bamm_arena_id dest) {
     require_init();
     bamm_arena *a = movement_dest(src, dest, "clone");
@@ -937,18 +926,15 @@ bamm_handle bamm_clone(bamm_handle src, bamm_arena_id dest) {
         }
         return out;
     }
-    if (se->kind == BAMM_KIND_STRING) return string_clone(src, a);
     bamm_panic("clone: user owning type must be lowered by the compiler");
 }
 
 bamm_handle bamm_transmute_deep(bamm_handle src, bamm_arena_id dest) {
     require_init();
-    bamm_arena *a = movement_dest(src, dest, "transmute/deep");
+    (void)movement_dest(src, dest, "transmute/deep");
     bamm_handle_entry *se = entry_required(src, "transmute/deep");
     if (se->kind == BAMM_KIND_RAW) return bamm_transmute(src, dest);
-    if (se->kind != BAMM_KIND_STRING)
-        bamm_panic("transmute/deep: user owning type must be lowered by the compiler");
-    return string_move_deep(src, a);
+    bamm_panic("transmute/deep: user owning type must be lowered by the compiler");
 }
 
 void bamm_invalidate(bamm_handle h) {
@@ -1068,84 +1054,4 @@ void bamm_slice_copy(const bamm_slice *dst, const bamm_slice *src,
     memmove(dp, sp, checked_mul(dst->len, elem_size));
 }
 
-// --- built-in string --------------------------------------------------------
-
-static bamm_string *string_of(bamm_handle h) {
-    bamm_handle_entry *e = entry_required(h, "string");
-    if (e->kind != BAMM_KIND_STRING || !e->storage ||
-        e->size < sizeof(bamm_string))
-        bamm_panic("string: handle is not a string");
-    bamm_string *s = (bamm_string *)e->base;
-    if (s->magic != BAMM_MAGIC_STRING) bamm_panic("string: corrupted header");
-    return s;
-}
-
-static bamm_handle string_alloc_in(bamm_arena *a, size_t len) {
-    bamm_handle h = alloc_owner_in(a, sizeof(bamm_string), 8, BAMM_KIND_STRING);
-    bamm_arena *storage = entry_required(h, "string_alloc")->storage;
-    bamm_handle data = alloc_entry_in(storage, len, 1, BAMM_KIND_RAW);
-    bamm_string *s = (bamm_string *)entry_required(h, "string_alloc")->base;
-    memset(s, 0, sizeof *s);
-    s->magic = BAMM_MAGIC_STRING;
-    s->len = len;
-    s->data = data;
-    return h;
-}
-
-static bamm_handle string_new_in(bamm_arena *a, const void *bytes,
-                                 size_t len) {
-    if (len != 0 && !bytes) bamm_panic("string_new: null bytes");
-    bamm_handle h = string_alloc_in(a, len);
-    if (len != 0) {
-        bamm_string *s = (bamm_string *)entry_required(h, "string_new")->base;
-        bamm_handle_entry *de = entry_required(s->data, "string_new");
-        memcpy(de->base, bytes, len);
-    }
-    return h;
-}
-
-bamm_handle bamm_string_new(const void *bytes, size_t len) {
-    require_init();
-    return string_new_in(current_target(), bytes, len);
-}
-
-size_t bamm_string_len(bamm_handle s) {
-    require_init();
-    return string_of(s)->len;
-}
-
-void bamm_string_bytes(bamm_handle h, bamm_slice *out) {
-    require_init();
-    if (!out) bamm_panic("string_bytes: null output");
-    bamm_string *s = string_of(h);
-    entry_required(s->data, "string_bytes: dead backing");
-    out->storage = s->data;
-    out->offset = 0;
-    out->len = s->len;
-}
-
-static bamm_handle string_clone(bamm_handle src, bamm_arena *dest) {
-    bamm_string *s = string_of(src);
-    size_t len = s->len;
-    bamm_handle_entry *de = entry_required(s->data, "string_clone: dead backing");
-    if (de->size < len) bamm_panic("string_clone: backing bounds");
-    const void *bytes = de->base;
-    return string_new_in(dest, bytes, len);
-}
-
-static bamm_handle string_move_deep(bamm_handle src, bamm_arena *dest) {
-    bamm_string *s = string_of(src);
-    size_t len = s->len;
-    bamm_handle data_handle = s->data;
-    bamm_handle_entry *de = entry_required(data_handle, "transmute/deep: dead backing");
-    if (de->size < len) bamm_panic("transmute/deep: backing bounds");
-    bamm_handle out = string_alloc_in(dest, len);
-    if (len != 0) {
-        de = entry_required(data_handle, "transmute/deep: dead backing");
-        bamm_string *ns = (bamm_string *)entry_required(out, "transmute/deep")->base;
-        bamm_handle_entry *ne = entry_required(ns->data, "transmute/deep");
-        move_bytes(ne->base, de->base, len);
-    }
-    bamm_invalidate(src);
-    return out;
-}
+// --- non-owning slices ------------------------------------------------------
