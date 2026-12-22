@@ -235,20 +235,26 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
 
     fn lower_new(&mut self, expr: &Expr, args: &[Expr]) -> Result<Val, String> {
         let ty = self.expr_ty(expr.span)?;
-        if args.len() == 2 {
-            let elem_ty = match &ty {
-                Ty::Slice(item) => (**item).clone(),
-                other => other.clone(),
-            };
-            let count_val = self.lower_expr(&args[1])?;
-            let count_ty = self.expr_ty(args[1].span)?;
-            let count = self.to_size_l(count_val, &count_ty)?;
-            let lay = self.md.value_layout(&elem_ty);
-            let elem_size = lay.size.max(1);
-            let align = lay.align.max(1);
-            let bytes = self.b.temp();
-            self.b.emit(format!("{bytes} =l mul {count}, {elem_size}"));
+        if args.len() == 1 {
             let target = self.target_id();
+            let mut active = HashSet::new();
+            return self.blank_value(&ty, &target, &mut active);
+        }
+        if args.len() != 2 {
+            return Err("`new` takes a type and an optional slice size or initializer".to_string());
+        }
+        let Ty::Slice(item) = &ty else {
+            return Err(format!(
+                "`new` needs a slice type for a size or initializer, found {ty}"
+            ));
+        };
+        let elem_ty = (**item).clone();
+        let lay = self.md.value_layout(&elem_ty);
+        let elem_size = lay.size.max(1);
+        let align = lay.align.max(1);
+        let target = self.target_id();
+        if let ExprKind::List(values) = &args[1].kind {
+            let bytes = (values.len() as u64).saturating_mul(elem_size);
             let storage = self.call_l(
                 "$bamm_alloc_in",
                 &[
@@ -257,6 +263,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     format!("l {align}"),
                 ],
             );
+            for (index, value) in values.iter().enumerate() {
+                let actual = self.expr_ty(value.span)?;
+                let val = self.lower_expr(value)?;
+                let val = self.coerce_to(val, &actual, &elem_ty)?;
+                let offset = ((index as u64) * elem_size).to_string();
+                self.write_to_handle_at(&storage, &offset, &elem_ty, &val)?;
+            }
             let out = self.alloc_slot(24);
             self.call_void(
                 "$bamm_slice_all",
@@ -266,35 +279,55 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     format!("l {out}"),
                 ],
             );
-            if self.needs_blank_init(&elem_ty) {
-                let i_slot = self.alloc_slot(8);
-                self.b.emit(format!("storel 0, {i_slot}"));
-                let loop_lbl = self.b.label("blank_loop");
-                let body_lbl = self.b.label("blank_body");
-                let done_lbl = self.b.label("blank_done");
-                self.b.start_label(&loop_lbl);
-                let i = self.load_raw_l(&i_slot, 0);
-                let more = self.b.temp();
-                self.b.emit(format!("{more} =w csltl {i}, {count}"));
-                self.b.branch(&more, &body_lbl, &done_lbl);
-                self.b.start_label(&body_lbl);
-                let mut active = HashSet::new();
-                let val = self.blank_value(&elem_ty, &target, &mut active)?;
-                let offset = self.b.temp();
-                self.b.emit(format!("{offset} =l mul {i}, {elem_size}"));
-                self.write_to_handle_at(&storage, &offset, &elem_ty, &val)?;
-                let next = self.b.temp();
-                self.b.emit(format!("{next} =l add {i}, 1"));
-                let i_ptr = self.ptr_reg(&i_slot);
-                self.b.emit(format!("storel {next}, {i_ptr}"));
-                self.b.jump(&loop_lbl);
-                self.b.start_label(&done_lbl);
-            }
             return Ok(Val::Slice(out));
         }
-        let target = self.target_id();
-        let mut active = HashSet::new();
-        self.blank_value(&ty, &target, &mut active)
+        let count_val = self.lower_expr(&args[1])?;
+        let count_ty = self.expr_ty(args[1].span)?;
+        let count = self.to_size_l(count_val, &count_ty)?;
+        let bytes = self.b.temp();
+        self.b.emit(format!("{bytes} =l mul {count}, {elem_size}"));
+        let storage = self.call_l(
+            "$bamm_alloc_in",
+            &[
+                format!("l {target}"),
+                format!("l {bytes}"),
+                format!("l {align}"),
+            ],
+        );
+        let out = self.alloc_slot(24);
+        self.call_void(
+            "$bamm_slice_all",
+            &[
+                format!("l {storage}"),
+                format!("l {elem_size}"),
+                format!("l {out}"),
+            ],
+        );
+        if self.needs_blank_init(&elem_ty) {
+            let i_slot = self.alloc_slot(8);
+            self.b.emit(format!("storel 0, {i_slot}"));
+            let loop_lbl = self.b.label("blank_loop");
+            let body_lbl = self.b.label("blank_body");
+            let done_lbl = self.b.label("blank_done");
+            self.b.start_label(&loop_lbl);
+            let i = self.load_raw_l(&i_slot, 0);
+            let more = self.b.temp();
+            self.b.emit(format!("{more} =w csltl {i}, {count}"));
+            self.b.branch(&more, &body_lbl, &done_lbl);
+            self.b.start_label(&body_lbl);
+            let mut active = HashSet::new();
+            let val = self.blank_value(&elem_ty, &target, &mut active)?;
+            let offset = self.b.temp();
+            self.b.emit(format!("{offset} =l mul {i}, {elem_size}"));
+            self.write_to_handle_at(&storage, &offset, &elem_ty, &val)?;
+            let next = self.b.temp();
+            self.b.emit(format!("{next} =l add {i}, 1"));
+            let i_ptr = self.ptr_reg(&i_slot);
+            self.b.emit(format!("storel {next}, {i_ptr}"));
+            self.b.jump(&loop_lbl);
+            self.b.start_label(&done_lbl);
+        }
+        Ok(Val::Slice(out))
     }
 
     fn needs_blank_init(&self, ty: &Ty) -> bool {
@@ -739,7 +772,13 @@ fn walk_expr(expr: &Expr, bound: &mut Vec<HashSet<String>>, out: &mut Vec<String
         | ExprKind::Str(_)
         | ExprKind::Char(_)
         | ExprKind::Bool(_)
+        | ExprKind::Type(_)
         | ExprKind::Fail => {}
+        ExprKind::List(values) => {
+            for value in values {
+                walk_expr(value, bound, out);
+            }
+        }
         ExprKind::Name(name) => note_name(name, bound, out),
         ExprKind::Field { target, .. } => walk_expr(target, bound, out),
         ExprKind::Variant { payload, .. } => {

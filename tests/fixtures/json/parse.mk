@@ -26,7 +26,7 @@ end
 --@ value-list
 value-list-new =
     (new value-list
-         (new value.json-value initial-capacity)
+         (new []value.json-value initial-capacity)
          0
          initial-capacity)
 end
@@ -34,7 +34,7 @@ end
 --@ member-list
 member-list-new =
     (new member-list
-         (new value.member initial-capacity)
+         (new []value.member initial-capacity)
          0
          initial-capacity)
 end
@@ -43,7 +43,7 @@ end
 value-list-push list item =
     if (= list.len list.capacity)
         capacity := (* list.capacity 2)
-        items := (new value.json-value capacity)
+        items := (new []value.json-value capacity)
         (copy-array items list.items list.len)
         list.items = items
         list.capacity = capacity
@@ -56,7 +56,7 @@ end
 member-list-push list item =
     if (= list.len list.capacity)
         capacity := (* list.capacity 2)
-        items := (new value.member capacity)
+        items := (new []value.member capacity)
         (copy-array items list.items list.len)
         list.items = items
         list.capacity = capacity
@@ -73,7 +73,7 @@ member-list-finish list = (slice list.items 0 list.len) end
 
 --@ []u8 []u8
 copy-token-text text =
-    dst := (new u8 (len text))
+    dst := (new []u8 (len text))
     (copy-bytes dst text (len text))
     dst
 end

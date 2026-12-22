@@ -148,6 +148,8 @@ pub enum ExprKind {
         start: Option<Box<Expr>>,
         end: Option<Box<Expr>>,
     },
+    Type(TypeExpr),
+    List(Vec<Expr>),
     Or {
         value: Box<Expr>,
         fallback: Box<Expr>,

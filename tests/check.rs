@@ -243,7 +243,7 @@ end
 make-box count =
     mut b := (new box)
     using b
-        b.items = (new i32 count)
+        b.items = (new []i32 count)
     end
     b
 end
@@ -271,6 +271,130 @@ escape-box count =
     end
 end
 "#,
+    );
+}
+
+#[test]
+fn checks_slice_allocations() {
+    assert_ok(
+        r#"
+type point =
+    x i32
+    y i32
+end
+
+type (owning box) =
+    items []i32
+end
+
+type (pair a b) =
+    first a
+    second b
+end
+
+--@ []u8
+empty-bytes =
+    (new []u8)
+end
+
+--@ i32 []u8
+counted-bytes count =
+    (new []u8 count)
+end
+
+--@ []u8
+literal-bytes =
+    (new []u8 ['m', 'o', 'n', 'k',])
+end
+
+--@ []i32
+literal-ints =
+    (new []i32 [1, 2, 3])
+end
+
+--@ point []point
+literal-points p =
+    (new []point [p])
+end
+
+--@ i32 []point
+counted-points count =
+    (new []point count)
+end
+
+--@ i32 [][]u8
+nested-slices count =
+    (new [][]u8 count)
+end
+
+--@ (b type) (value b)
+pair-of b value =
+    (pair value value)
+end
+
+--@ []u8 (pair []u8 []u8)
+pair-bytes bytes =
+    (pair-of []u8 bytes)
+end
+
+--@ box []box
+literal-boxes box =
+    (new []box [box])
+end
+"#,
+    );
+    assert_err(
+        r#"
+bad =
+    (new u8 4)
+end
+"#,
+        "needs a slice type",
+    );
+    assert_err(
+        r#"
+type point =
+    x i32
+    y i32
+end
+
+bad =
+    (new point 4)
+end
+"#,
+        "needs a slice type",
+    );
+    assert_err(
+        r#"
+bad =
+    (new []i32 ["no"])
+end
+"#,
+        "expected i32",
+    );
+    assert_err(
+        r#"
+bad =
+    [1, 2]
+end
+"#,
+        "only valid as a `new` slice initializer",
+    );
+    assert_err(
+        r#"
+bad =
+    []u8
+end
+"#,
+        "a type is not a value",
+    );
+    assert_err(
+        r#"
+bad =
+    (new []u8 1 2)
+end
+"#,
+        "takes a type and an optional slice size or initializer",
     );
 }
 
@@ -414,7 +538,7 @@ fn rejects_invalidate_of_aliased_value() {
     assert_err(
         r#"
 bad =
-    s := (new i32 4)
+    s := (new []i32 4)
     alias := s
     (invalidate s)
 end
@@ -436,7 +560,7 @@ type holder =
 end
 
 bad =
-    s := (new i32 4)
+    s := (new []i32 4)
     h := (holder s)
     (invalidate s)
 end
@@ -541,7 +665,7 @@ end
 bad count =
     subregion scratch
         mut b := (new box)
-        b.items = (new i32 count)
+        b.items = (new []i32 count)
         (escape b)
         (escape b)
     end
@@ -564,7 +688,7 @@ escape-box count =
     subregion scratch
         mut b := (new box)
         using b
-            b.items = (new i32 count)
+            b.items = (new []i32 count)
         end
         (escape b)
     end
@@ -599,7 +723,7 @@ end
 --@ i32 void
 bad count =
     using box
-        x := (new i32 count)
+        x := (new []i32 count)
     end
 end
 "#,
@@ -941,7 +1065,7 @@ end
 --@ i32 void
 copy-inside count =
     region outer
-        v := (view (new i32 count))
+        v := (view (new []i32 count))
         subregion inner
             mut w := (copy v inner)
             w.items[0] = 0
@@ -959,7 +1083,7 @@ end
 --@ i32 void
 copy-out count =
     subregion inner
-        v := (view (new i32 count))
+        v := (view (new []i32 count))
         w := (copy v main)
     end
 end
@@ -1082,7 +1206,7 @@ fn checks_using_region_requirements() {
 --@ i32 []u8
 alloc-in-scratch count =
     using scratch
-        (new u8 count)
+        (new []u8 count)
     end
 end
 
@@ -1104,7 +1228,7 @@ end
 --@ i32 []u8
 alloc-in-scratch count =
     using scratch
-        (new u8 count)
+        (new []u8 count)
     end
 end
 
@@ -1119,7 +1243,7 @@ end
 --@ i32 void
 conflict count =
     using scratch
-        (new u8 count)
+        (new []u8 count)
     end
     region scratch
         x := 1
@@ -1142,10 +1266,10 @@ end
 reset count =
     subregion scratch
         mut b := (new box)
-        b.items = (new i32 count)
+        b.items = (new []i32 count)
         b = (new box)
         using b
-            b.items = (new i32 count)
+            b.items = (new []i32 count)
         end
         (escape b)
     end
@@ -1176,7 +1300,7 @@ own-storage count =
     subregion scratch
         mut b := (new box)
         using b
-            b.items = (new i32 count)
+            b.items = (new []i32 count)
         end
         (escape b)
     end
@@ -1193,7 +1317,7 @@ end
 bad count =
     subregion scratch
         mut b := (new box)
-        b.items = (new i32 count)
+        b.items = (new []i32 count)
         (escape b)
     end
 end

@@ -29,6 +29,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             ExprKind::Subregion { name, body } => self.lower_subregion(name.as_deref(), body, &ty),
             ExprKind::Using { target, body } => self.lower_using(target, body, &ty),
             ExprKind::Fn { params, body } => self.lower_closure_expr(expr, params, body, &ty),
+            ExprKind::Type(_) => Err("a type is not a value".to_string()),
+            ExprKind::List(_) => {
+                Err("a list literal is only valid as a `new` initializer".to_string())
+            }
         }
     }
 

@@ -1663,6 +1663,9 @@ impl<'a> Checker<'a> {
             ExprKind::Call { callee, args } => self
                 .expr_handle_origin(callee)
                 .or_else(|| args.iter().find_map(|arg| self.expr_handle_origin(arg))),
+            ExprKind::List(values) => values
+                .iter()
+                .find_map(|value| self.expr_handle_origin(value)),
             ExprKind::Or { value, fallback } => self
                 .expr_handle_origin(value)
                 .or_else(|| self.expr_handle_origin(fallback)),
@@ -1832,6 +1835,22 @@ impl<'a> Checker<'a> {
             ExprKind::Subregion { name, body } => self.subregion_expr(name, body, expr.span),
             ExprKind::Using { target, body } => self.using_expr(target, body),
             ExprKind::Fn { params, body } => self.closure_expr(params, body, expected),
+            ExprKind::Type(_) => {
+                self.error(expr.span, "a type is not a value");
+                self.last_region = self.current_region();
+                Ty::Unknown
+            }
+            ExprKind::List(values) => {
+                self.error(
+                    expr.span,
+                    "a list literal is only valid as a `new` slice initializer",
+                );
+                for value in values {
+                    self.expr(value, &Ty::Unknown);
+                }
+                self.last_region = self.current_region();
+                Ty::Unknown
+            }
         }
     }
 
@@ -2925,7 +2944,13 @@ impl<'a> Checker<'a> {
             | ExprKind::Char(_)
             | ExprKind::Bool(_)
             | ExprKind::Name(_)
+            | ExprKind::Type(_)
             | ExprKind::Fail => {}
+            ExprKind::List(values) => {
+                for value in values {
+                    self.scan_expr_regions(value, active);
+                }
+            }
             ExprKind::Field { target, .. } => self.scan_expr_regions(target, active),
             ExprKind::Variant { payload, .. } => {
                 for arg in payload {
@@ -3449,7 +3474,10 @@ impl<'a> Checker<'a> {
 
     fn new_expr(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
         if args.is_empty() || args.len() > 2 {
-            self.error(span, format!("`{name}` takes a type and an optional count"));
+            self.error(
+                span,
+                format!("`{name}` takes a type and an optional slice size or initializer"),
+            );
             for arg in args {
                 self.expr(arg, &Ty::Unknown);
             }
@@ -3458,6 +3486,7 @@ impl<'a> Checker<'a> {
         }
         let type_params = self.type_params.clone();
         let ty = self.expr_as_type(&args[0], &type_params);
+        let ty = self.resolved(&ty);
         if matches!(ty, Ty::Void) {
             self.error(
                 args[0].span,
@@ -3465,11 +3494,43 @@ impl<'a> Checker<'a> {
             );
         }
         self.last_region = self.current_region();
-        if args.len() == 2 {
-            self.expr(&args[1], &Ty::Int(Int::I32));
-            self.last_region = self.current_region();
-            return Ty::Slice(Box::new(ty));
+        if args.len() == 1 {
+            return ty;
         }
+        let Ty::Slice(item) = &ty else {
+            self.error(
+                args[1].span,
+                format!(
+                    "`{name}` needs a slice type for a size or initializer, found {ty}; write `(new []{ty} ...)`"
+                ),
+            );
+            match &args[1].kind {
+                ExprKind::List(values) => {
+                    for value in values {
+                        self.expr(value, &Ty::Unknown);
+                    }
+                }
+                _ => {
+                    self.expr(&args[1], &Ty::Unknown);
+                }
+            }
+            self.last_region = self.current_region();
+            return ty;
+        };
+        let item = (**item).clone();
+        match &args[1].kind {
+            ExprKind::List(values) => {
+                for value in values {
+                    let actual = self.expr(value, &item);
+                    self.mark_aliased(value, &actual);
+                    self.typed_handle_value(value, &actual);
+                }
+            }
+            _ => {
+                self.expr(&args[1], &Ty::Int(Int::I32));
+            }
+        }
+        self.last_region = self.current_region();
         ty
     }
 
@@ -3983,6 +4044,7 @@ impl<'a> Checker<'a> {
 
     fn expr_as_type(&mut self, expr: &Expr, params: &[String]) -> Ty {
         match &expr.kind {
+            ExprKind::Type(te) => self.resolve_type(te, params),
             ExprKind::Call { callee, args } => {
                 let Some(path) = expr_path(callee) else {
                     self.error(expr.span, "expected a type");

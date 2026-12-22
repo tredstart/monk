@@ -42,11 +42,12 @@ end
 
 // []T is a built-in non-owning slice: a handle plus a length.
 // source uses `(len s)`, `s[i]`, and `s[a:b]`; the fields are not exposed.
-// `(new T n)` allocates an array of n values; the binder is a []T.
+// `[]T` is the slice type. `(new []T)` is an empty slice; `(new []T n)`
+// allocates n elements; `(new []T [v ...])` initializes from a value list.
 // text is []u8.
 --@ []u8
 sample-bytes =
-    mut bytes := (new u8 4)
+    mut bytes := (new []u8 4)
     bytes[0] = 'm'
     bytes[1] = 'o'
     bytes[2] = 'n'
@@ -506,7 +507,7 @@ end
 // target. other regions are named; you cannot switch to a region with no name.
 region-demo =
     region local
-        mut bytes := (new u8 4)
+        mut bytes := (new []u8 4)
         bytes[0] = 's'
     end
 end
@@ -517,7 +518,7 @@ end
 points-new count =
     mut p := (new points)
     using p
-        p.values = (new point count)
+        p.values = (new []point count)
     end
     p
 end

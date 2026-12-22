@@ -267,6 +267,74 @@ fn binding_statements_take_annotations() {
 }
 
 #[test]
+fn slice_types_and_lists_in_expressions() {
+    let program = parse(
+        "f =\n    a := (new []u8)\n    b := (new [][]u8 2)\n    c := (new []i32 [1, 2, 3,])\n    d := [1, 2,]\nend\n",
+    )
+    .unwrap();
+    let ItemKind::Fn { body, .. } = &program.items[0].kind else {
+        panic!("f should be a function");
+    };
+    let StmtKind::Let { value: a, .. } = &body.stmts[0].kind else {
+        panic!("a should be a binding");
+    };
+    let ExprKind::Call { args, .. } = &a.kind else {
+        panic!("a should be a call");
+    };
+    assert!(matches!(
+        &args[0].kind,
+        ExprKind::Type(TypeExpr {
+            kind: TypeExprKind::Slice(inner),
+            ..
+        }) if matches!(&inner.kind, TypeExprKind::Name(name) if name == "u8")
+    ));
+
+    let StmtKind::Let { value: b, .. } = &body.stmts[1].kind else {
+        panic!("b should be a binding");
+    };
+    let ExprKind::Call { args, .. } = &b.kind else {
+        panic!("b should be a call");
+    };
+    assert_eq!(args.len(), 2);
+    assert!(matches!(
+        &args[0].kind,
+        ExprKind::Type(TypeExpr {
+            kind: TypeExprKind::Slice(outer),
+            ..
+        }) if matches!(
+            &outer.kind,
+            TypeExprKind::Slice(inner)
+                if matches!(&inner.kind, TypeExprKind::Name(name) if name == "u8")
+        )
+    ));
+
+    let StmtKind::Let { value: c, .. } = &body.stmts[2].kind else {
+        panic!("c should be a binding");
+    };
+    let ExprKind::Call { args, .. } = &c.kind else {
+        panic!("c should be a call");
+    };
+    assert!(matches!(
+        &args[1].kind,
+        ExprKind::List(values) if values.len() == 3
+    ));
+
+    let StmtKind::Let { value: d, .. } = &body.stmts[3].kind else {
+        panic!("d should be a binding");
+    };
+    assert!(matches!(
+        &d.kind,
+        ExprKind::List(values) if values.len() == 2
+    ));
+}
+
+#[test]
+fn rejects_malformed_slice_and_list_syntax() {
+    assert!(parse("f =\n    x := (new []u8 [])\nend\n").is_err());
+    assert!(parse("f =\n    x := [1 2]\nend\n").is_err());
+}
+
+#[test]
 fn missing_end_reports_a_parse_error() {
     let error = parse("f =\n    1\n").unwrap_err();
     assert_eq!(error.span.line, 3);

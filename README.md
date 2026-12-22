@@ -35,7 +35,9 @@ Current language and runtime model:
 - root `main` region, named `region` scopes, retractable `subregion`
   checkpoints, and `using` owner storage or required regions
 - owning headers with separate tied storage
-- bounds-checked handles and non-owning slices `[]T`; text is `[]u8`
+- bounds-checked handles and first-class non-owning slices `[]T`; text is
+  `[]u8`; slices allocate with `(new []T)`, `(new []T n)`, or
+  `(new []T [value, ...])`
 - downward-only closures, typed function handles without captures, and
   dynamic handle isolation
 - movement forms `copy`, `clone`, `transmute`, `transmute/deep`, and `escape`
