@@ -6,10 +6,12 @@ Action Memory Model (BAMM) and exposes a C ABI for QBE generated code. See
 
 ## Compiler front end
 
-The Rust crate in `src/` lexes, parses, and checks Monk. `monk <file.mk>`
-parses and checks one source file and reports the top-level item count or the
-first parse/check error. The parser keeps spans on every item, statement,
-expression, type, and pattern.
+The Rust crate in `src/` lexes, parses, checks, and lowers Monk to QBE.
+`monk <file.mk>` parses and checks one source file, writes the generated QBE
+to `build/<name>.qbe` for review, runs `qbe` to produce `build/<name>.s`, and
+links with the runtime to produce `build/<name>`. `monk --emit-qbe <file.mk>`
+prints the QBE to stdout instead. The parser keeps spans on every item,
+statement, expression, type, and pattern.
 
 The checker uses HM-style inference with a signature-first two-pass
 region/ownership analysis. Annotations are optional escape hatches for cases
@@ -104,7 +106,8 @@ through `mmap` and tracked internally. No external leak checker is required.
 
 ```sh
 cargo test
-cargo run -- tests/fixtures/tour.mk
+cargo run -- tests/fixtures/tour.mk   # writes build/tour.qbe and build/tour
+./build/tour
 
 make test
 make test-sanitize
