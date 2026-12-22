@@ -155,6 +155,68 @@ end
 }
 
 #[test]
+fn checks_patterns_with_wildcards_and_nesting() {
+    assert_ok(
+        r#"
+enum color =
+    red
+    green
+    blue
+end
+
+union inner =
+    ok i32
+    none
+end
+
+union outer =
+    wrapped inner
+    plain i32
+end
+
+--@ color i32
+color-rank c =
+    match c
+    .red
+        1
+    _
+        0
+    end
+end
+
+--@ outer i32
+nested-pattern o =
+    match o
+    .wrapped .ok value
+        value
+    .wrapped .none
+        0
+    .plain _
+        0
+    end
+end
+
+--@ outer i32
+wildcard-pattern o =
+    match o
+    .wrapped .ok _
+        1
+    _
+        0
+    end
+end
+
+--@ (option outer) i32
+wildcard-only o =
+    match o
+    _ 0
+    end
+end
+"#,
+    );
+}
+
+#[test]
 fn checks_option_and_result() {
     assert_ok(
         r#"
@@ -269,6 +331,176 @@ escape-box count =
         b := (make-box count)
         (escape b)
     end
+end
+"#,
+    );
+}
+
+#[test]
+fn checks_blank_allocations() {
+    assert_ok(
+        r#"
+type point =
+    x i32
+    y i32
+end
+
+type box =
+    count i32
+    items []u8
+    maybe (option point)
+end
+
+type (owning own-box) =
+    items []point
+end
+
+enum color =
+    red
+    green
+end
+
+union shape =
+    circle point
+    raw []u8
+end
+
+type node =
+    value i32
+    next (option node)
+end
+
+union chain =
+    link chain
+    stop
+end
+
+--@ box
+blank-box =
+    (new box)
+end
+
+--@ box i32
+box-items-len b =
+    (len b.items)
+end
+
+--@ (option point)
+blank-option =
+    (new (option point))
+end
+
+--@ (result point i32)
+blank-result =
+    (new (result point i32))
+end
+
+--@ i32
+blank-result-sum =
+    r := (new (result point i32))
+    match r
+    .ok p
+        (+ p.x p.y)
+    .err e
+        e
+    end
+end
+
+--@ shape
+blank-shape =
+    (new shape)
+end
+
+--@ shape i32
+blank-shape-sum s =
+    match s
+    .circle p
+        (+ p.x p.y)
+    .raw bytes
+        (len bytes)
+    end
+end
+
+--@ color
+blank-color =
+    (new color)
+end
+
+--@ color i32
+blank-color-code c =
+    match c
+    .red
+        1
+    .green
+        2
+    end
+end
+
+--@ own-box
+blank-own-box =
+    (new own-box)
+end
+
+--@ i32
+blank-own-box-len =
+    b := (new own-box)
+    (len b.items)
+end
+
+--@ node
+blank-node =
+    (new node)
+end
+
+--@ node i32
+blank-node-next-none n =
+    match n.next
+    .none
+        1
+    .some x
+        0
+    end
+end
+
+--@ chain
+blank-chain =
+    (new chain)
+end
+
+--@ []u8
+blank-slice =
+    (new []u8)
+end
+
+--@ [][]u8
+blank-nested-slice =
+    (new [][]u8)
+end
+
+--@ i32 []point
+blank-points n =
+    (new []point n)
+end
+
+--@ i32 []box
+blank-boxes n =
+    (new []box n)
+end
+
+--@ (t type)
+blank-generic t =
+    (new t)
+end
+
+--@ point
+generic-point =
+    (blank-generic point)
+end
+
+--@ i32
+generic-point-sum =
+    p := (blank-generic point)
+    (+ p.x p.y)
 end
 "#,
     );
