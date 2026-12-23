@@ -608,38 +608,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 Err(format!("cannot assign to `{name}`: not a local"))
             }
             ExprKind::Field { target: base, name } => {
-                let mut base_ty = self.expr_ty(base.span)?;
+                let base_ty = self.expr_ty(base.span)?;
                 let base_val = self.lower_expr(base)?;
-                let mut handle = self.ptr_reg(base_val.str());
-                let mut end_label: Option<String> = None;
-                loop {
-                    let Ty::Option(inner) = base_ty.clone() else {
-                        break;
-                    };
-                    let info = self
-                        .md
-                        .agg_info(&base_ty)
-                        .ok_or_else(|| format!("missing option layout for {base_ty}"))?;
-                    let tag_val =
-                        self.read_from_handle(&handle, info.tag_offset, &Ty::Int(Int::U32))?;
-                    let tag_w = self.ensure_word(&tag_val);
-                    let is_some = self.b.temp();
-                    self.b.emit(format!("{is_some} =w ceqw {tag_w}, 1"));
-                    let proceed = self.b.label("assign_some");
-                    let end = match &end_label {
-                        Some(label) => label.clone(),
-                        None => {
-                            let label = self.b.label("assign_end");
-                            end_label = Some(label.clone());
-                            label
-                        }
-                    };
-                    self.b.branch(&is_some, &proceed, &end);
-                    self.b.start_label(&proceed);
-                    let payload = self.read_from_handle(&handle, info.payload_offset, &inner)?;
-                    handle = self.ptr_reg(payload.str());
-                    base_ty = *inner;
-                }
+                let handle = self.ptr_reg(base_val.str());
                 let (offset, field_ty) = self
                     .md
                     .field_type_offset(&base_ty, name)
@@ -648,9 +619,6 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 let vt = self.expr_ty(value.span)?;
                 let val = self.coerce_to(val, &vt, &field_ty)?;
                 self.write_to_handle(&handle, offset, &field_ty, &val)?;
-                if let Some(end) = end_label {
-                    self.b.start_label(&end);
-                }
                 Ok(())
             }
             ExprKind::Index {

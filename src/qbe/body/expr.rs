@@ -120,34 +120,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     fn lower_field(&mut self, target: &Expr, name: &str) -> Result<Val, String> {
         let target_ty = self.expr_ty(target.span)?;
         let val = self.lower_expr(target)?;
-        let (handle, target_ty) = self.unwrap_option_value(val, &target_ty)?;
+        let handle = self.ptr_reg(val.str());
         let (offset, field_ty) = self
             .md
             .field_type_offset(&target_ty, name)
             .ok_or_else(|| format!("no field `{name}` on {target_ty}"))?;
         self.read_from_handle(&handle, offset, &field_ty)
-    }
-
-    pub(super) fn unwrap_option_value(
-        &mut self,
-        val: Val,
-        ty: &Ty,
-    ) -> Result<(String, Ty), String> {
-        let mut handle = self.ptr_reg(val.str());
-        let mut ty = ty.clone();
-        loop {
-            let Ty::Option(inner) = ty.clone() else {
-                break;
-            };
-            let info = self
-                .md
-                .agg_info(&ty)
-                .ok_or_else(|| format!("missing option layout for {ty}"))?;
-            let payload = self.read_from_handle(&handle, info.payload_offset, &inner)?;
-            handle = self.ptr_reg(payload.str());
-            ty = *inner;
-        }
-        Ok((handle, ty))
     }
 
     fn lower_index(&mut self, target: &Expr, index: &Expr) -> Result<Val, String> {

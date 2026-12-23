@@ -180,9 +180,14 @@ delete-students (consume l) =
 	(invalidate l)
   .some n
     (puts n.s.name)
-	tmp := l.head.next
-	l.head = tmp
-	l.head.prev = .none
+    match n.next
+    .some next
+      l.head = next
+      next.prev = .none
+    .none
+      l.head = .none
+      l.tail = .none
+    end
 	(delete-students l)
   end
 end
@@ -192,11 +197,20 @@ end
 // or you can transmute (or transmute/deep, again if nested)
 --@ list student
 pop-student l =
-  last-node := l.tail
-  l.tail = last-node.prev
-  l.tail.next = .none
-  (clone last-node.s main) // here, i'm using main, but since all regions are named
-  // you can use any name here.
+  match l.tail
+  .none
+    (new student (.name "" .age 0))
+  .some last-node
+    l.tail = last-node.prev
+    match last-node.prev
+    .some prev
+      prev.next = .none
+    .none
+      l.head = .none
+    end
+    (clone last-node.s main) // here, i'm using main, but since all regions are named
+    // you can use any name here.
+  end
 end
 
 // ---------------------------------------------------------------------------

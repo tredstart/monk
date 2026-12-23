@@ -2317,8 +2317,12 @@ impl<'a> Checker<'a> {
 
     fn field_type(&mut self, ty: &Ty, name: &str, span: Span) -> Ty {
         let ty = self.resolved(ty);
-        if let Ty::Option(inner) = &ty {
-            return self.field_type(inner, name, span);
+        if matches!(ty, Ty::Option(_)) {
+            self.error(
+                span,
+                format!("cannot access field `{name}` on union {ty}; unpack it first"),
+            );
+            return Ty::Unknown;
         }
         match &ty {
             Ty::Unknown => Ty::Unknown,

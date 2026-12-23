@@ -742,7 +742,12 @@ end
 
 --@ (option point) i32
 option-x p =
-    p.x
+    match p
+    .some x
+        x.x
+    .none
+        0
+    end
 end
 
 --@ i32 maybe-point
@@ -754,7 +759,12 @@ end
 
 --@ maybe-point i32
 read-option m =
-    m.value.x
+    match m.value
+    .some p
+        p.x
+    .none
+        0
+    end
 end
 
 --@ (option i32) i32
@@ -811,7 +821,37 @@ bad p =
     p.missing
 end
 "#,
-        "has no field `missing`",
+        "cannot access field `missing` on union (option point)",
+    );
+    assert_err(
+        r#"
+type point =
+    x i32
+end
+
+--@ (option point) i32
+bad p =
+    p.x
+end
+"#,
+        "cannot access field `x` on union (option point)",
+    );
+    assert_err(
+        r#"
+type point =
+    x i32
+end
+
+type maybe-point =
+    value (option point)
+end
+
+--@ maybe-point void
+bad m =
+    m.value.x = 1
+end
+"#,
+        "cannot access field `x` on union (option point)",
     );
     assert_err(
         r#"
