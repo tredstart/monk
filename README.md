@@ -27,12 +27,64 @@ end
 
 All of the (available) language features are located in the [tour](/examples/tour.mk).
 
+# Installation
+
+Requirements: Rust/Cargo, [QBE](https://c9x.me/compile/) (`qbe` on `PATH`), and a C compiler (`cc`).
+
+Build and run from the checkout:
+
+```sh
+cargo run -- examples/extern.mk
+./build/extern
+```
+
+Install system-wide:
+
+```sh
+make install
+```
+
+Or install for your user without `sudo`:
+
+```sh
+make install PREFIX=$HOME/.local
+export PATH="$HOME/.local/bin:$PATH"
+hash -r
+```
+
+If you add that `export` to your shell config, new terminals will find the user-local `monk` first. Use `make install` rather than `cargo install --path .`: `cargo install` only installs the executable, not the BAMM runtime or `core/` library. If an older `monk` exists in `~/.cargo/bin`, remove it or make sure `~/.local/bin` comes first in `PATH`.
+
+`make install` installs the `monk` compiler, the BAMM runtime, and the `core/` library under `$(PREFIX)/lib/monk`. Check the active binary with:
+
+```sh
+command -v monk
+```
+
+Programs can then be compiled from any directory:
+
+```sh
+monk path/to/program.mk
+```
+
+Set `MONK_HOME` to override the runtime and `core/` library location.
+
+# Development
+
+Useful `make` targets:
+- `make test` — run the BAMM runtime tests.
+- `make test-sanitize` — run BAMM tests under ASan/UBSan.
+- `make test-compiler` — run the Rust compiler tests.
+- `make test-all` — run all of the above.
+- `make clean` — remove `build/` and `target/`.
+
+`scripts/mmap-leaks.sh <executable>` is helpful when checking BAMM mappings for leaks: it reports `mmap`s that are never `munmap`ped (requires `strace`). Use `--all` to include loader/libc mappings, or `--keep-trace PATH` to keep the raw `strace` output.
+
 # Future works
 - [ ] Compaction mechanism and compiler setting
-- [X] FFI and arena pinning
+- [ ] FFI and arena pinning
 - [ ] Concurrency
 - [ ] More types
-- [ ] Standard lib
+- [ ] Core lib
 - [ ] Macros
 
 * Only first two should come in this particular order since they're related

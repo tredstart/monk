@@ -35,7 +35,7 @@ fn build(
     fs::write(&qbe_path, qbe)
         .map_err(|error| format!("failed to write {}: {error}", qbe_path.display()))?;
     run(Command::new("qbe").arg("-o").arg(&asm_path).arg(&qbe_path))?;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = monk::runtime_root();
     let mut cc = Command::new("cc");
     cc.arg("-std=c11")
         .arg("-Wall")

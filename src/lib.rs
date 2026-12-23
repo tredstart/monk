@@ -13,3 +13,25 @@ pub use loader::load_file;
 pub use parser::parse;
 pub use qbe::lower;
 pub use span::{Error, Span};
+
+/// Directory containing the BAMM runtime and `core/` library.
+///
+/// `MONK_HOME` overrides everything. Otherwise an installed executable finds
+/// `<prefix>/lib/monk`, and development builds fall back to the source tree.
+pub fn runtime_root() -> std::path::PathBuf {
+    if let Ok(home) = std::env::var("MONK_HOME") {
+        if !home.is_empty() {
+            return std::path::PathBuf::from(home);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+        if let Some(prefix) = exe.parent().and_then(std::path::Path::parent) {
+            let candidate = prefix.join("lib").join("monk");
+            if candidate.join("bamm.c").is_file() || candidate.join("core").is_dir() {
+                return candidate;
+            }
+        }
+    }
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}

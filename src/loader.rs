@@ -198,6 +198,7 @@ impl Loader {
         if let Ok(cwd) = env::current_dir() {
             candidates.push(cwd.join(&relative));
         }
+        candidates.push(crate::runtime_root().join(&relative));
         for candidate in candidates {
             if candidate.is_file() {
                 return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
