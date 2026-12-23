@@ -134,13 +134,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             PatternKind::Wildcard => Ok(()),
             PatternKind::Bind(name) => {
                 let val = self.load_from_ptr(base, offset, ty)?;
-                let lay = self.md.value_layout(ty);
-                let slot = self.alloc_slot(lay.size);
-                self.store_to_ptr(&slot, 0, ty, &val)?;
                 self.bind_local(
                     name,
                     Local {
-                        slot,
+                        slot: String::new(),
+                        value: Some(val),
                         ty: ty.clone(),
                     },
                 );
@@ -157,11 +155,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     .position(|(n, _)| n == name)
                     .ok_or_else(|| format!("type {ty} has no variant `.{name}`"))?;
                 let payload_ty = info.variants[idx].1.clone();
-                let tag_val = self.load_from_ptr(
-                    base,
-                    offset + info.tag_offset,
-                    &Ty::Int(Int::U32),
-                )?;
+                let tag_val =
+                    self.load_from_ptr(base, offset + info.tag_offset, &Ty::Int(Int::U32))?;
                 let tag_w = self.ensure_word(&tag_val);
                 let hit = self.b.label("match_hit");
                 let cmp = self.b.temp();
@@ -320,14 +315,15 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             } else {
                 self.call_l("$bamm_alloc_in", &args)
             };
-            self.write_to_handle(
-                &handle,
+            let buf = self.alloc_slot(info.layout.size);
+            self.store_to_ptr(
+                &buf,
                 info.tag_offset,
                 &Ty::Int(Int::U32),
                 &Val::Word(format!("{idx}")),
             )?;
-            let payload_offset = info.payload_offset;
-            self.write_to_handle(&handle, payload_offset, err_ty, &err_val)?;
+            self.store_to_ptr(&buf, info.payload_offset, err_ty, &err_val)?;
+            self.write_bytes_to_handle(&handle, 0, &buf, info.layout.size);
             Val::Long(handle)
         };
         let ret_info = self
@@ -343,13 +339,15 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 format!("l {}", ret_info.layout.align),
             ],
         );
-        self.write_to_handle(
-            &handle,
+        let buf = self.alloc_slot(ret_info.layout.size);
+        self.store_to_ptr(
+            &buf,
             ret_info.tag_offset,
             &Ty::Int(Int::U32),
             &Val::Word("1".to_string()),
         )?;
-        self.write_to_handle(&handle, ret_info.payload_offset, &current_err, &wrapped)?;
+        self.store_to_ptr(&buf, ret_info.payload_offset, &current_err, &wrapped)?;
+        self.write_bytes_to_handle(&handle, 0, &buf, ret_info.layout.size);
         self.emit_early_return(&Val::Long(handle))?;
         Ok(())
     }
@@ -365,7 +363,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     let id = self.load_raw_l(id_slot, 0);
                     self.call_void("$bamm_arena_close", &[format!("l {id}")]);
                     let prev = self.load_raw_l(prev_target_slot, 0);
-                    let target_slot = self.target_slot.clone();
+                    let target_slot = self.ensure_target_slot();
                     let p = self.ptr_reg(&target_slot);
                     self.b.emit(format!("storel {prev}, {p}"));
                 }
@@ -386,14 +384,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     self.b.jump(&done_lbl);
                     self.b.start_label(&done_lbl);
                     let prev = self.load_raw_l(prev_target_slot, 0);
-                    let target_slot = self.target_slot.clone();
+                    let target_slot = self.ensure_target_slot();
                     let p = self.ptr_reg(&target_slot);
                     self.b.emit(format!("storel {prev}, {p}"));
                 }
                 Cleanup::UsingOwner { prev_target_slot } => {
                     self.call_void("$bamm_using_close", &[]);
                     let prev = self.load_raw_l(prev_target_slot, 0);
-                    let target_slot = self.target_slot.clone();
+                    let target_slot = self.ensure_target_slot();
                     let p = self.ptr_reg(&target_slot);
                     self.b.emit(format!("storel {prev}, {p}"));
                 }
@@ -416,7 +414,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let id = self.call_l("$bamm_arena_open", &[name_arg]);
         let id_slot = self.alloc_slot(8);
         self.b.emit(format!("storel {id}, {id_slot}"));
-        let target_ptr = self.ptr_reg(&self.target_slot.clone());
+        let target_slot = self.ensure_target_slot();
+            let target_ptr = self.ptr_reg(&target_slot);
         self.b.emit(format!("storel {id}, {target_ptr}"));
         if let Some(name) = name {
             self.regions
@@ -431,7 +430,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let id = self.load_raw_l(&id_slot, 0);
             self.call_void("$bamm_arena_close", &[format!("l {id}")]);
             let prev = self.load_raw_l(&prev_target_slot, 0);
-            let target_ptr = self.ptr_reg(&self.target_slot.clone());
+            let target_slot = self.ensure_target_slot();
+            let target_ptr = self.ptr_reg(&target_slot);
             self.b.emit(format!("storel {prev}, {target_ptr}"));
         }
         self.cleanups.pop();
@@ -462,7 +462,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let id = self.call_l("$bamm_subarena_open", &[name_arg]);
         let id_slot = self.alloc_slot(8);
         self.b.emit(format!("storel {id}, {id_slot}"));
-        let target_ptr = self.ptr_reg(&self.target_slot.clone());
+        let target_slot = self.ensure_target_slot();
+            let target_ptr = self.ptr_reg(&target_slot);
         self.b.emit(format!("storel {id}, {target_ptr}"));
         if let Some(name) = name {
             self.regions
@@ -489,7 +490,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.b.jump(&done_lbl);
             self.b.start_label(&done_lbl);
             let prev = self.load_raw_l(&prev_target_slot, 0);
-            let target_ptr = self.ptr_reg(&self.target_slot.clone());
+            let target_slot = self.ensure_target_slot();
+            let target_ptr = self.ptr_reg(&target_slot);
             self.b.emit(format!("storel {prev}, {target_ptr}"));
         }
         self.cleanups.pop();
@@ -524,16 +526,18 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.b
                 .emit(format!("storel {old_target}, {prev_target_slot}"));
             let storage = self.call_l("$bamm_owner_storage", &[format!("l {owner}")]);
-            let target_ptr = self.ptr_reg(&self.target_slot.clone());
+            let target_slot = self.ensure_target_slot();
+            let target_ptr = self.ptr_reg(&target_slot);
             self.b.emit(format!("storel {storage}, {target_ptr}"));
             self.cleanups.push(Cleanup::UsingOwner {
                 prev_target_slot: prev_target_slot.clone(),
             });
-            let result = self.lower_block(body, ty)?;
+            let result = self.lower_block_in_place(body, ty)?;
             if self.b.open {
                 self.call_void("$bamm_using_close", &[]);
                 let prev = self.load_raw_l(&prev_target_slot, 0);
-                let target_ptr = self.ptr_reg(&self.target_slot.clone());
+                let target_slot = self.ensure_target_slot();
+            let target_ptr = self.ptr_reg(&target_slot);
                 self.b.emit(format!("storel {prev}, {target_ptr}"));
             }
             self.cleanups.pop();
@@ -544,12 +548,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let old_target = self.target_id();
         self.b
             .emit(format!("storel {old_target}, {prev_target_slot}"));
-        let target_ptr = self.ptr_reg(&self.target_slot.clone());
+        let target_slot = self.ensure_target_slot();
+            let target_ptr = self.ptr_reg(&target_slot);
         self.b.emit(format!("storel {region}, {target_ptr}"));
-        let result = self.lower_block(body, ty)?;
+        let result = self.lower_block_in_place(body, ty)?;
         if self.b.open {
             let prev = self.load_raw_l(&prev_target_slot, 0);
-            let target_ptr = self.ptr_reg(&self.target_slot.clone());
+            let target_slot = self.ensure_target_slot();
+            let target_ptr = self.ptr_reg(&target_slot);
             self.b.emit(format!("storel {prev}, {target_ptr}"));
         }
         Ok(result)

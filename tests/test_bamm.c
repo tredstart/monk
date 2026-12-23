@@ -639,6 +639,62 @@ static void test_slices_and_bytes(void) {
     check_clean("slices_and_bytes");
 }
 
+static void test_escape_slice_storage(void) {
+    bamm_handle before = bamm_alloc(8, 8);
+    bamm_arena_id sub = bamm_subarena_open("slice-storage");
+    CHECK(sub == bamm_current_arena());
+    bamm_handle storage = bamm_alloc(5, 1);
+    bamm_handle_write(storage, 0, "Alpha", 5);
+    bamm_slice slice;
+    bamm_slice_all(storage, 1, &slice);
+    bamm_handle throwaway = bamm_alloc(4, 1);
+    bamm_handle moved = bamm_escape(storage);
+    CHECK(!bamm_handle_is_alive(storage));
+    CHECK(!bamm_handle_is_alive(throwaway));
+    CHECK(bamm_handle_is_alive(moved));
+    CHECK(bamm_current_arena() == bamm_main_arena());
+    slice.storage = moved;
+    CHECK(bamm_slice_len(&slice) == 5);
+    const char *p = bamm_slice_at(&slice, 1, 0);
+    CHECK(p != NULL && memcmp(p, "Alpha", 5) == 0);
+    bamm_invalidate(moved);
+    bamm_invalidate(before);
+    check_clean("escape_slice_storage");
+}
+
+static void test_puts(void) {
+    int fds[2];
+    CHECK(pipe(fds) == 0);
+    int saved = dup(STDOUT_FILENO);
+    CHECK(saved >= 0);
+    fflush(stdout);
+    CHECK(dup2(fds[1], STDOUT_FILENO) >= 0);
+    close(fds[1]);
+
+    bamm_handle hello = bamm_alloc(5, 1);
+    bamm_handle_write(hello, 0, "hello", 5);
+    bamm_slice hs;
+    bamm_slice_all(hello, 1, &hs);
+    bamm_puts(&hs);
+
+    bamm_handle empty = bamm_alloc(0, 1);
+    bamm_slice es;
+    bamm_slice_all(empty, 1, &es);
+    bamm_puts(&es);
+
+    fflush(stdout);
+    CHECK(dup2(saved, STDOUT_FILENO) >= 0);
+    close(saved);
+    char buf[16];
+    ssize_t n = read(fds[0], buf, sizeof buf);
+    close(fds[0]);
+    CHECK(n == 7);
+    CHECK(n == 7 && memcmp(buf, "hello\n\n", 7) == 0);
+    bamm_invalidate(hello);
+    bamm_invalidate(empty);
+    check_clean("puts");
+}
+
 static void test_leak_tools(void) {
     bamm_stats st;
     CHECK(bamm_leak_check(&st) == 1);
@@ -686,6 +742,8 @@ int main(int argc, char **argv) {
     test_owning_storage();
     test_movement();
     test_slices_and_bytes();
+    test_escape_slice_storage();
+    test_puts();
     test_leak_tools();
 
     expect_trap(trap_dead_handle, "dead handle");

@@ -68,7 +68,7 @@ first-byte =
     bytes[0]
 end
 
---@ i32
+--@ u64
 sample-length =
     (len (sample-bytes))
 end

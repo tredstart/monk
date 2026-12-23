@@ -281,17 +281,25 @@ const CALL_REGION: RegionId = 1;
 #[derive(Clone)]
 struct Var {
     ty: Ty,
+    decl_span: Option<Span>,
     mutable: bool,
     consume: bool,
     creator: bool,
     alive: bool,
     dead: bool,
     unique: bool,
+    home: RegionId,
     region: RegionId,
     storage: Option<RegionId>,
     refs: Vec<RegionId>,
     handle_param: bool,
     handle_origin: Option<String>,
+}
+
+#[derive(Clone)]
+struct RegionDeps {
+    own: RegionId,
+    refs: Vec<RegionId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -367,6 +375,7 @@ struct Checker<'a> {
     typed_bindings: HashMap<Span, Ty>,
     typed_patterns: HashMap<Span, Ty>,
     typed_calls: HashMap<Span, CallInfo>,
+    value_regions: HashMap<Span, RegionDeps>,
     checked: Checked,
 }
 
@@ -416,6 +425,7 @@ impl<'a> Checker<'a> {
             typed_bindings: HashMap::new(),
             typed_patterns: HashMap::new(),
             typed_calls: HashMap::new(),
+            value_regions: HashMap::new(),
             checked: Checked::default(),
         }
     }
@@ -598,6 +608,7 @@ impl<'a> Checker<'a> {
         self.typed_bindings.clear();
         self.typed_patterns.clear();
         self.typed_calls.clear();
+        self.value_regions.clear();
     }
 
     fn normalize_ty(&self, ty: &Ty, vars: &[u32]) -> Ty {
@@ -977,6 +988,7 @@ impl<'a> Checker<'a> {
                 continue;
             };
             self.infer = Infer::default();
+            self.value_regions.clear();
             if self.report {
                 self.clear_typed();
             }
@@ -1156,23 +1168,35 @@ impl<'a> Checker<'a> {
             self.infer = Infer::default();
             self.local_types.clear();
             self.generalized.clear();
+            self.value_regions.clear();
             if self.report {
                 self.clear_typed();
             }
             self.instantiate_sig_for_body(&mut sig);
             self.declared_regions = self.item_declared.get(index).cloned().unwrap_or_default();
             let (ret, ret_region, required) = self.check_fn(&name, &params, &body, &sig);
+            let mark = self.infer.checkpoint();
             if !self.unify_types(&sig.ret, &ret) {
-                if has_unknown(&self.resolved(&ret)) {
-                    self.error(
-                        body.span,
-                        format!(
-                            "unknown return type for `{name}` ({}); add an annotation",
-                            self.resolved(&ret)
-                        ),
-                    );
-                } else {
-                    self.error(body.span, format!("expected {}, found {ret}", sig.ret));
+                self.infer.rollback(mark);
+                let option_inner = match self.whnf(&sig.ret) {
+                    Ty::Option(inner) => Some(self.resolved(&inner)),
+                    _ => None,
+                };
+                let wrapped = option_inner.map_or(false, |inner| {
+                    !matches!(self.whnf(&ret), Ty::Option(_)) && self.unify_types(&inner, &ret)
+                });
+                if !wrapped {
+                    if has_unknown(&self.resolved(&ret)) {
+                        self.error(
+                            body.span,
+                            format!(
+                                "unknown return type for `{name}` ({}); add an annotation",
+                                self.resolved(&ret)
+                            ),
+                        );
+                    } else {
+                        self.error(body.span, format!("expected {}, found {ret}", sig.ret));
+                    }
                 }
             }
             self.validate_local_types(&sig);
@@ -1300,12 +1324,14 @@ impl<'a> Checker<'a> {
                 param.name.clone(),
                 Var {
                     ty: ty.clone(),
+                    decl_span: None,
                     mutable: true,
                     consume: param.consume,
                     creator: param.consume,
                     alive: true,
                     dead: false,
                     unique: param.consume,
+                    home: CALL_REGION,
                     region: CALL_REGION,
                     storage: None,
                     refs: Vec::new(),
@@ -1387,6 +1413,16 @@ impl<'a> Checker<'a> {
 
     fn block(&mut self, block: &Block, expected: &Ty) -> Ty {
         self.scopes.push(HashMap::new());
+        let ty = self.block_contents(block, expected);
+        self.scopes.pop();
+        ty
+    }
+
+    fn block_in_place(&mut self, block: &Block, expected: &Ty) -> Ty {
+        self.block_contents(block, expected)
+    }
+
+    fn block_contents(&mut self, block: &Block, expected: &Ty) -> Ty {
         self.last_region = self.current_region();
         let expected = self.resolved(expected);
         let mut ty = Ty::Void;
@@ -1417,7 +1453,6 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        self.scopes.pop();
         self.resolved(&ty)
     }
 
@@ -1431,17 +1466,22 @@ impl<'a> Checker<'a> {
         ty: &Ty,
         region: RegionId,
     ) -> (Option<RegionId>, Vec<RegionId>) {
+        let refs = self
+            .value_regions
+            .get(&value.span)
+            .map(|info| info.refs.clone())
+            .unwrap_or_default();
         if !self.owns(ty) {
-            return (None, Vec::new());
+            return (None, refs);
         }
         if let ExprKind::Name(source) = &value.kind {
             if let Some(var) = self.lookup_var(source).cloned() {
                 if self.owns(&var.ty) {
-                    return (var.storage, var.refs);
+                    return (var.storage, refs);
                 }
             }
         }
-        (Some(self.new_storage(region)), Vec::new())
+        (Some(self.new_storage(region)), refs)
     }
 
     fn binding_annotation(&mut self, stmt: &Stmt) -> Ty {
@@ -1456,8 +1496,77 @@ impl<'a> Checker<'a> {
         self.resolve_type(&stmt.annotations[0], &params)
     }
 
+    fn check_binding(
+        &mut self,
+        stmt_span: Span,
+        name: &str,
+        mutable: bool,
+        value: &Expr,
+        expected_ty: Ty,
+    ) {
+        let value_ty = self.expr(value, &expected_ty);
+        self.mark_aliased(value, &value_ty);
+        let ty = if matches!(self.whnf(&expected_ty), Ty::Unknown) {
+            value_ty
+        } else {
+            self.resolved(&expected_ty)
+        };
+        let region = self.last_region;
+        let home = self.current_region();
+        self.ensure_store_outlives(value, &ty, home, None, "binding");
+        let creator = creates_value(value);
+        let (storage, refs) = self.binding_storage(value, &ty, region);
+        let handle_origin = if self.has_handle(&ty) {
+            self.expr_handle_origin(value)
+        } else {
+            None
+        };
+        let (ty, generalized) = if mutable {
+            (ty, Vec::new())
+        } else {
+            let env = self.env_free_infer();
+            self.generalize_except(&ty, &env)
+        };
+        if self.report {
+            self.generalized.extend(generalized);
+            self.local_types
+                .push((value.span, format!("binding `{name}`"), ty.clone()));
+            self.typed_bindings.insert(stmt_span, ty.clone());
+        }
+        let var = Var {
+            ty,
+            decl_span: Some(stmt_span),
+            mutable,
+            consume: false,
+            creator,
+            alive: true,
+            dead: false,
+            unique: creator,
+            home,
+            region,
+            storage,
+            refs,
+            handle_param: false,
+            handle_origin,
+        };
+        self.bind(name, var, stmt_span);
+        self.last_region = self.current_region();
+    }
+
     fn stmt(&mut self, stmt: &Stmt, expected: &Ty) -> Ty {
-        if !stmt.annotations.is_empty() && !matches!(stmt.kind, StmtKind::Let { .. }) {
+        if !stmt.annotations.is_empty()
+            && !matches!(
+                stmt.kind,
+                StmtKind::Let { .. }
+                    | StmtKind::Assign {
+                        target: Expr {
+                            kind: ExprKind::Name(_),
+                            ..
+                        },
+                        ..
+                    }
+            )
+        {
             self.error(stmt.span, "annotations apply only to bindings");
         }
         match &stmt.kind {
@@ -1467,52 +1576,21 @@ impl<'a> Checker<'a> {
                 value,
             } => {
                 let expected_ty = self.binding_annotation(stmt);
-                let value_ty = self.expr(value, &expected_ty);
-                self.mark_aliased(value, &value_ty);
-                let ty = if matches!(self.whnf(&expected_ty), Ty::Unknown) {
-                    value_ty
-                } else {
-                    self.resolved(&expected_ty)
-                };
-                let region = self.last_region;
-                let creator = creates_value(value);
-                let (storage, refs) = self.binding_storage(value, &ty, region);
-                let handle_origin = if self.has_handle(&ty) {
-                    self.expr_handle_origin(value)
-                } else {
-                    None
-                };
-                let (ty, generalized) = if *mutable {
-                    (ty, Vec::new())
-                } else {
-                    let env = self.env_free_infer();
-                    self.generalize_except(&ty, &env)
-                };
-                if self.report {
-                    self.generalized.extend(generalized);
-                    self.local_types
-                        .push((value.span, format!("binding `{name}`"), ty.clone()));
-                    self.typed_bindings.insert(stmt.span, ty.clone());
-                }
-                let var = Var {
-                    ty,
-                    mutable: *mutable,
-                    consume: false,
-                    creator,
-                    alive: true,
-                    dead: false,
-                    unique: creator,
-                    region,
-                    storage,
-                    refs,
-                    handle_param: false,
-                    handle_origin,
-                };
-                self.bind(name, var, stmt.span);
-                self.last_region = self.current_region();
+                self.check_binding(stmt.span, name, *mutable, value, expected_ty);
                 Ty::Void
             }
             StmtKind::Assign { target, value } => {
+                if let ExprKind::Name(name) = &target.kind {
+                    if self.lookup_var(name).is_none()
+                        && !self.values.contains_key(name)
+                        && !self.types.contains_key(name)
+                        && !builtin_type_name(name)
+                    {
+                        let expected_ty = self.binding_annotation(stmt);
+                        self.check_binding(stmt.span, name, false, value, expected_ty);
+                        return Ty::Void;
+                    }
+                }
                 let (ty, mutable) = self.lvalue(target);
                 if !mutable {
                     self.error(target.span, "cannot assign to an immutable binding");
@@ -1524,6 +1602,34 @@ impl<'a> Checker<'a> {
                 self.typed_handle_value(value, &ty);
                 self.refine(target, &value_ty);
                 let (storage, refs) = self.binding_storage(value, &value_ty, region);
+                let (dest_region, owner_storage) = match &target.kind {
+                    ExprKind::Name(name) => (
+                        self.lookup_var(name).map(|var| var.home),
+                        None,
+                    ),
+                    ExprKind::Field { .. } | ExprKind::Index { .. } => {
+                        let root = lvalue_root(target);
+                        let var = root.as_deref().and_then(|root| self.lookup_var(root));
+                        (
+                            var.map(|var| var.region),
+                            if matches!(target.kind, ExprKind::Field { .. }) {
+                                var.and_then(|var| var.storage)
+                            } else {
+                                None
+                            },
+                        )
+                    }
+                    _ => (None, None),
+                };
+                if let Some(dest_region) = dest_region {
+                    self.ensure_store_outlives(
+                        value,
+                        &value_ty,
+                        dest_region,
+                        owner_storage,
+                        "assignment",
+                    );
+                }
                 let value_handle_origin = if self.has_handle(&value_ty) {
                     self.expr_handle_origin(value)
                 } else {
@@ -1540,8 +1646,17 @@ impl<'a> Checker<'a> {
                 };
                 let record_field_ref = field_root.as_deref().map_or(false, |root| {
                     self.lookup_var(root)
-                        .map_or(false, |var| self.owns(&var.ty))
-                }) && self.has_handle(&value_ty);
+                        .map_or(false, |var| self.region_value_ty(&var.ty))
+                }) && self.region_value_ty(&value_ty);
+                let stored_refs = if let Some(info) = self.value_regions.get(&value.span) {
+                    let mut regions = vec![info.own];
+                    for region in &info.refs {
+                        Self::push_region(&mut regions, *region);
+                    }
+                    regions
+                } else {
+                    Vec::new()
+                };
                 let current_fn = self.current_fn.clone();
                 let handle_store = if self.has_handle(&value_ty) {
                     root.as_deref()
@@ -1569,8 +1684,8 @@ impl<'a> Checker<'a> {
                 if record_field_ref {
                     if let Some(root) = field_root.as_deref() {
                         if let Some(var) = self.var_mut(root) {
-                            if !var.refs.contains(&region) {
-                                var.refs.push(region);
+                            for stored in stored_refs {
+                                Self::push_region(&mut var.refs, stored);
                             }
                         }
                     }
@@ -1623,6 +1738,11 @@ impl<'a> Checker<'a> {
             if let Some(var) = scope.get_mut(name) {
                 if matches!(var.ty, Ty::IntLit) {
                     var.ty = value.clone();
+                    if self.report {
+                        if let Some(span) = var.decl_span {
+                            self.typed_bindings.insert(span, value.clone());
+                        }
+                    }
                 }
                 return;
             }
@@ -1641,10 +1761,17 @@ impl<'a> Checker<'a> {
             .find_map(|(index, scope)| scope.get(name).map(|var| (index, var)))
     }
 
-    fn note_capture(&mut self, scope: usize) {
+    fn note_capture(&mut self, scope: usize, name: &str) {
+        let mut captured = false;
         for frame in &mut self.closure_frames {
             if scope < frame.base {
                 frame.captured = true;
+                captured = true;
+            }
+        }
+        if captured {
+            if let Some(var) = self.scopes.get_mut(scope).and_then(|scope| scope.get_mut(name)) {
+                var.unique = false;
             }
         }
     }
@@ -1677,6 +1804,9 @@ impl<'a> Checker<'a> {
         if !self.has_handle(ty) && !self.owns(ty) {
             return;
         }
+        if matches!(expr.kind, ExprKind::Field { .. }) && !self.has_owning(ty) {
+            return;
+        }
         if let Some(root) = lvalue_root(expr) {
             if let Some(var) = self.var_mut(&root) {
                 var.unique = false;
@@ -1707,7 +1837,7 @@ impl<'a> Checker<'a> {
                     .lookup_var_at(name)
                     .map(|(index, var)| (index, var.clone()))
                 {
-                    self.note_capture(index);
+                    self.note_capture(index, name);
                     if !var.alive {
                         self.error(
                             expr.span,
@@ -1733,7 +1863,7 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Index { target, index } => {
                 let (base, mutable) = self.lvalue(target);
-                self.expr(index, &Ty::Int(Int::I32));
+                self.size_expr(index);
                 let ty = self.element_type(&base, expr.span);
                 (ty, mutable)
             }
@@ -1746,6 +1876,7 @@ impl<'a> Checker<'a> {
 
     fn expr(&mut self, expr: &Expr, expected: &Ty) -> Ty {
         let actual = self.expr_inner(expr, expected);
+        let own_region = self.last_region;
         let actual = self.resolved(&actual);
         self.expect(expr.span, expected, &actual);
         let mut ty = self.resolved(&actual);
@@ -1756,6 +1887,210 @@ impl<'a> Checker<'a> {
                 Ty::Float(float) => ty = Ty::Float(float),
                 _ => {}
             }
+        }
+        if self.report {
+            self.typed_exprs.insert(expr.span, ty.clone());
+            if matches!(expr.kind, ExprKind::Call { .. }) {
+                if let Some(info) = self.typed_calls.get_mut(&expr.span) {
+                    info.ret = ty.clone();
+                }
+            }
+        }
+        self.record_value_regions(expr, &ty, own_region);
+        ty
+    }
+
+    fn region_value_ty(&self, ty: &Ty) -> bool {
+        match self.resolved(ty) {
+            Ty::Slice(_) | Ty::Option(_) | Ty::Result(..) => true,
+            Ty::Named(name, _) => matches!(
+                self.types.get(&name).map(|def| &def.shape),
+                Some(TypeShape::Product(_) | TypeShape::Union(_))
+            ),
+            _ => false,
+        }
+    }
+
+    fn push_region(out: &mut Vec<RegionId>, region: RegionId) {
+        if !out.contains(&region) {
+            out.push(region);
+        }
+    }
+
+    fn append_expr_full(&self, expr: &Expr, out: &mut Vec<RegionId>) {
+        if let Some(info) = self.value_regions.get(&expr.span) {
+            Self::push_region(out, info.own);
+            for region in &info.refs {
+                Self::push_region(out, *region);
+            }
+        }
+    }
+
+    fn record_value_regions(&mut self, expr: &Expr, ty: &Ty, own_region: RegionId) {
+        if !self.region_value_ty(ty) {
+            return;
+        }
+        let mut refs = Vec::new();
+        match &expr.kind {
+            ExprKind::Name(name) => {
+                if let Some(var) = self.lookup_var(name) {
+                    for region in &var.refs {
+                        Self::push_region(&mut refs, *region);
+                    }
+                }
+            }
+            ExprKind::Field { target, .. } => {
+                self.append_expr_full(target, &mut refs);
+            }
+            ExprKind::Index { target, .. } => {
+                self.append_expr_full(target, &mut refs);
+            }
+            ExprKind::Slice { target, .. } => {
+                if let Some(info) = self.value_regions.get(&target.span) {
+                    for region in &info.refs {
+                        Self::push_region(&mut refs, *region);
+                    }
+                }
+            }
+            ExprKind::Variant { payload, .. } => {
+                for arg in payload {
+                    self.append_expr_full(arg, &mut refs);
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                let ExprKind::Name(name) = &callee.kind else {
+                    return;
+                };
+                match name.as_str() {
+                    "new" => {
+                        if args.len() > 1 {
+                            match &args[1].kind {
+                                ExprKind::NamedFields(fields) => {
+                                    for (_, value) in fields {
+                                        self.append_expr_full(value, &mut refs);
+                                    }
+                                }
+                                ExprKind::List(values) => {
+                                    for value in values {
+                                        self.append_expr_full(value, &mut refs);
+                                    }
+                                }
+                                _ if !matches!(self.resolved(ty), Ty::Slice(_)) => {
+                                    for arg in &args[1..] {
+                                        self.append_expr_full(arg, &mut refs);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    "copy" | "clone" => {
+                        if name == "copy" {
+                            if let Some(arg) = args.first() {
+                                self.append_expr_full(arg, &mut refs);
+                            }
+                        }
+                    }
+                    "transmute" | "transmute/deep" | "escape" => {
+                        if let Some(arg) = args.first() {
+                            if let Some(info) = self.value_regions.get(&arg.span) {
+                                for region in &info.refs {
+                                    Self::push_region(&mut refs, *region);
+                                }
+                            }
+                        }
+                    }
+                    _ if self.types.contains_key(name) => {
+                        for arg in args {
+                            self.append_expr_full(arg, &mut refs);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ExprKind::Or { value, fallback } => {
+                self.append_expr_full(value, &mut refs);
+                self.append_expr_full(fallback, &mut refs);
+            }
+            _ => {}
+        }
+        self.value_regions.insert(
+            expr.span,
+            RegionDeps {
+                own: own_region,
+                refs,
+            },
+        );
+    }
+
+    fn ensure_store_outlives(
+        &mut self,
+        value: &Expr,
+        ty: &Ty,
+        dest: RegionId,
+        owner_storage: Option<RegionId>,
+        what: &str,
+    ) {
+        if !self.region_value_ty(ty) {
+            return;
+        }
+        let Some(info) = self.value_regions.get(&value.span).cloned() else {
+            return;
+        };
+        let source_storage = match &value.kind {
+            ExprKind::Name(name) => self.lookup_var(name).and_then(|var| var.storage),
+            _ => None,
+        };
+        let mut deps = vec![info.own];
+        for region in info.refs {
+            Self::push_region(&mut deps, region);
+        }
+        for dep in deps {
+            if let Some(storage) = source_storage {
+                if self.is_ancestor(storage, dep) {
+                    continue;
+                }
+            }
+            if let Some(storage) = owner_storage {
+                if self.is_ancestor(storage, dep) {
+                    continue;
+                }
+            }
+            let outlives = self.is_ancestor(dep, dest)
+                || (self.regions.get(dep).map(|node| &node.kind) == Some(&RegionKind::Storage)
+                    && self
+                        .regions
+                        .get(dep)
+                        .and_then(|node| node.parent)
+                        .map_or(false, |header| self.is_ancestor(header, dest)));
+            if !outlives {
+                self.error(
+                    value.span,
+                    format!(
+                        "`{what}` stores a handle from region `{}` that does not outlive destination region `{}`",
+                        self.region_label(dep),
+                        self.region_label(dest)
+                    ),
+                );
+                return;
+            }
+        }
+    }
+
+
+    fn size_expr(&mut self, expr: &Expr) -> Ty {
+        let size = Ty::Int(Int::U64);
+        let actual = self.expr_inner(expr, &size);
+        let mut actual = self.resolved(&actual);
+        if matches!(self.whnf(&actual), Ty::Infer(_)) && self.unify_types(&actual, &size) {
+            actual = self.resolved(&actual);
+        }
+        let ty = actual.clone();
+        if !matches!(actual, Ty::Int(_) | Ty::IntLit | Ty::Unknown) {
+            self.error(
+                expr.span,
+                format!("size expression must be an integer, found {actual}"),
+            );
         }
         if self.report {
             self.typed_exprs.insert(expr.span, ty.clone());
@@ -1811,7 +2146,7 @@ impl<'a> Checker<'a> {
             ExprKind::Index { target, index } => {
                 let ty = self.expr(target, &Ty::Unknown);
                 let region = self.last_region;
-                self.expr(index, &Ty::Int(Int::I32));
+                self.size_expr(index);
                 let result = self.element_type(&ty, expr.span);
                 self.last_region = region;
                 result
@@ -1840,6 +2175,17 @@ impl<'a> Checker<'a> {
                 self.last_region = self.current_region();
                 Ty::Unknown
             }
+            ExprKind::NamedFields(fields) => {
+                self.error(
+                    expr.span,
+                    "named fields are only valid as a `new` initializer",
+                );
+                for (_, value) in fields {
+                    self.expr(value, &Ty::Unknown);
+                }
+                self.last_region = self.current_region();
+                Ty::Unknown
+            }
             ExprKind::List(values) => {
                 self.error(
                     expr.span,
@@ -1859,7 +2205,7 @@ impl<'a> Checker<'a> {
             .lookup_var_at(name)
             .map(|(index, var)| (index, var.clone()))
         {
-            self.note_capture(index);
+            self.note_capture(index, name);
             if !var.alive {
                 self.error(span, format!("binding `{name}` has already been moved"));
             }
@@ -1915,6 +2261,19 @@ impl<'a> Checker<'a> {
             let mark = self.infer.checkpoint();
             if !self.unify_types(&expected, &actual) {
                 self.infer.rollback(mark);
+                let option_inner = match self.whnf(&expected) {
+                    Ty::Option(inner) => Some(self.resolved(&inner)),
+                    _ => None,
+                };
+                if let Some(inner) = option_inner {
+                    if !matches!(self.whnf(&actual), Ty::Option(_)) {
+                        let mark = self.infer.checkpoint();
+                        if self.unify_types(&inner, &actual) {
+                            return;
+                        }
+                        self.infer.rollback(mark);
+                    }
+                }
                 if has_unknown(&actual) {
                     self.error(
                         span,
@@ -1958,6 +2317,9 @@ impl<'a> Checker<'a> {
 
     fn field_type(&mut self, ty: &Ty, name: &str, span: Span) -> Ty {
         let ty = self.resolved(ty);
+        if let Ty::Option(inner) = &ty {
+            return self.field_type(inner, name, span);
+        }
         match &ty {
             Ty::Unknown => Ty::Unknown,
             Ty::Infer(_) => {
@@ -2054,10 +2416,10 @@ impl<'a> Checker<'a> {
         let ty = self.expr(target, &Ty::Unknown);
         let region = self.last_region;
         if let Some(start) = start {
-            self.expr(start, &Ty::Int(Int::I32));
+            self.size_expr(start);
         }
         if let Some(end) = end {
-            self.expr(end, &Ty::Int(Int::I32));
+            self.size_expr(end);
         }
         self.last_region = region;
         let ty = self.resolved(&ty);
@@ -2443,12 +2805,14 @@ impl<'a> Checker<'a> {
                     &name,
                     Var {
                         ty: binding_ty,
-                        mutable: false,
+                        decl_span: Some(span),
+                        mutable: true,
                         consume: false,
                         creator: false,
                         alive: true,
                         dead: false,
                         unique: false,
+                        home: value_region,
                         region: value_region,
                         storage: None,
                         refs: Vec::new(),
@@ -2951,6 +3315,11 @@ impl<'a> Checker<'a> {
                     self.scan_expr_regions(value, active);
                 }
             }
+            ExprKind::NamedFields(fields) => {
+                for (_, value) in fields {
+                    self.scan_expr_regions(value, active);
+                }
+            }
             ExprKind::Field { target, .. } => self.scan_expr_regions(target, active),
             ExprKind::Variant { payload, .. } => {
                 for arg in payload {
@@ -3121,14 +3490,14 @@ impl<'a> Checker<'a> {
                 target.span,
                 "`using` takes an owning variable or region name",
             );
-            return self.block(body, &Ty::Unknown);
+            return self.block_in_place(body, &Ty::Unknown);
         };
         if self.types.contains_key(name) || builtin_type_name(name) {
             self.error(
                 target.span,
                 format!("`using` takes an owning variable or region, not type `{name}`"),
             );
-            return self.block(body, &Ty::Unknown);
+            return self.block_in_place(body, &Ty::Unknown);
         }
         let region = if let Some((index, var)) = self
             .lookup_var_at(name)
@@ -3138,7 +3507,7 @@ impl<'a> Checker<'a> {
                 let ty = self.resolved(&var.ty);
                 self.typed_exprs.insert(target.span, ty);
             }
-            self.note_capture(index);
+            self.note_capture(index, name);
             if !matches!(var.ty, Ty::Unknown) && !self.owns(&var.ty) {
                 self.error(
                     target.span,
@@ -3160,7 +3529,7 @@ impl<'a> Checker<'a> {
             self.require_region(name, target.span)
         };
         self.region_stack.push(region);
-        let ty = self.block(body, &Ty::Unknown);
+        let ty = self.block_in_place(body, &Ty::Unknown);
         self.region_stack.pop();
         if is_void(&ty) {
             self.last_region = self.current_region();
@@ -3200,12 +3569,14 @@ impl<'a> Checker<'a> {
                 param.name.clone(),
                 Var {
                     ty: ty.clone(),
+                    decl_span: None,
                     mutable: true,
                     consume: param.consume,
                     creator: param.consume,
                     alive: true,
                     dead: false,
                     unique: param.consume,
+                    home: outer_region,
                     region: outer_region,
                     storage: None,
                     refs: Vec::new(),
@@ -3472,15 +3843,38 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn product_fields(&self, ty: &Ty) -> Option<Vec<(String, Ty)>> {
+        let ty = self.resolved(ty);
+        let Ty::Named(name, args) = &ty else {
+            return None;
+        };
+        let def = self.types.get(name)?;
+        let TypeShape::Product(fields) = &def.shape else {
+            return None;
+        };
+        let subst = subst_for(&def.params, args);
+        Some(
+            fields
+                .iter()
+                .map(|(field, field_ty)| (field.clone(), substitute(field_ty, &subst)))
+                .collect(),
+        )
+    }
+
+    fn check_initializer_value(&mut self, value: &Expr, ty: &Ty) {
+        let actual = self.expr(value, ty);
+        self.mark_aliased(value, &actual);
+        self.typed_handle_value(value, ty);
+        let dest = self.current_region();
+        self.ensure_store_outlives(value, &actual, dest, None, "initializer");
+    }
+
     fn new_expr(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
-        if args.is_empty() || args.len() > 2 {
+        if args.is_empty() {
             self.error(
                 span,
-                format!("`{name}` takes a type and an optional slice size or initializer"),
+                format!("`{name}` takes a type and an optional initializer"),
             );
-            for arg in args {
-                self.expr(arg, &Ty::Unknown);
-            }
             self.last_region = self.current_region();
             return Ty::Unknown;
         }
@@ -3497,41 +3891,171 @@ impl<'a> Checker<'a> {
         if args.len() == 1 {
             return ty;
         }
-        let Ty::Slice(item) = &ty else {
-            self.error(
-                args[1].span,
-                format!(
-                    "`{name}` needs a slice type for a size or initializer, found {ty}; write `(new []{ty} ...)`"
-                ),
-            );
-            match &args[1].kind {
-                ExprKind::List(values) => {
-                    for value in values {
-                        self.expr(value, &Ty::Unknown);
-                    }
+        let named_count = args[1..]
+            .iter()
+            .filter(|arg| matches!(arg.kind, ExprKind::NamedFields(_)))
+            .count();
+        if named_count > 0 {
+            if named_count > 1 || args.len() != 2 {
+                self.error(span, "named fields cannot be mixed with positional values");
+                for arg in &args[1..] {
+                    self.check_initializer_arg_unknown(arg);
                 }
-                _ => {
-                    self.expr(&args[1], &Ty::Unknown);
+                self.last_region = self.current_region();
+                return ty;
+            }
+            let ExprKind::NamedFields(fields) = &args[1].kind else {
+                unreachable!();
+            };
+            let Some(product) = self.product_fields(&ty) else {
+                self.error(
+                    args[1].span,
+                    format!("named field initializer needs a product type, found {ty}"),
+                );
+                for (_, value) in fields {
+                    self.expr(value, &Ty::Unknown);
+                }
+                self.last_region = self.current_region();
+                return ty;
+            };
+            let mut seen = HashSet::new();
+            for (field, value) in fields {
+                if !seen.insert(field.clone()) {
+                    self.error(
+                        value.span,
+                        format!("field `{field}` is initialized more than once"),
+                    );
+                }
+                if let Some((_, field_ty)) = product.iter().find(|(name, _)| name == field) {
+                    let field_ty = field_ty.clone();
+                    self.check_initializer_value(value, &field_ty);
+                } else {
+                    self.error(value.span, format!("type {ty} has no field `{field}`"));
+                    self.expr(value, &Ty::Unknown);
                 }
             }
             self.last_region = self.current_region();
             return ty;
-        };
-        let item = (**item).clone();
-        match &args[1].kind {
-            ExprKind::List(values) => {
-                for value in values {
-                    let actual = self.expr(value, &item);
-                    self.mark_aliased(value, &actual);
-                    self.typed_handle_value(value, &actual);
+        }
+        let product = self.product_fields(&ty);
+        match &ty {
+            Ty::Slice(item) => {
+                if args.len() != 2 {
+                    self.error(
+                        span,
+                        format!(
+                            "`{name}` slice initializer takes one size or list, not {} values",
+                            args.len() - 1
+                        ),
+                    );
+                    for arg in &args[1..] {
+                        self.expr(arg, &Ty::Unknown);
+                    }
+                    self.last_region = self.current_region();
+                    return ty;
+                }
+                let elem_ty = (**item).clone();
+                match &args[1].kind {
+                    ExprKind::List(values) => {
+                        for value in values {
+                            let actual = self.expr(value, &elem_ty);
+                            self.mark_aliased(value, &actual);
+                            self.typed_handle_value(value, &actual);
+                            let dest = self.current_region();
+                            self.ensure_store_outlives(
+                                value,
+                                &actual,
+                                dest,
+                                None,
+                                "slice initializer",
+                            );
+                        }
+                    }
+                    ExprKind::Str(_) if matches!(elem_ty, Ty::Int(Int::U8)) => {
+                        self.expr(&args[1], &ty);
+                    }
+                    _ => {
+                        self.size_expr(&args[1]);
+                    }
+                }
+                self.last_region = self.current_region();
+                ty
+            }
+            _ if product.is_some() => {
+                let fields = product.unwrap();
+                let provided = &args[1..];
+                if provided.len() > fields.len() {
+                    self.error(
+                        span,
+                        format!(
+                            "`{name}` initializes {} values for {ty}, which has {} fields",
+                            provided.len(),
+                            fields.len()
+                        ),
+                    );
+                }
+                if let Some(indexes) = positional_field_indexes(&fields, provided) {
+                    for (arg, index) in provided.iter().zip(indexes) {
+                        let field_ty = fields[index].1.clone();
+                        self.check_initializer_value(arg, &field_ty);
+                    }
+                } else {
+                    for (arg, (_, field_ty)) in provided.iter().zip(fields.iter()) {
+                        let field_ty = field_ty.clone();
+                        self.check_initializer_value(arg, &field_ty);
+                    }
+                    for arg in provided.iter().skip(fields.len()) {
+                        self.expr(arg, &Ty::Unknown);
+                    }
+                }
+                self.last_region = self.current_region();
+                ty
+            }
+            _ if matches!(ty, Ty::Bool | Ty::Int(_) | Ty::IntLit | Ty::Float(_)) => {
+                if args.len() != 2 {
+                    self.error(
+                        span,
+                        format!(
+                            "`{name}` scalar initializer takes one value, not {}",
+                            args.len() - 1
+                        ),
+                    );
+                    for arg in &args[1..] {
+                        self.expr(arg, &Ty::Unknown);
+                    }
+                } else {
+                    self.check_initializer_value(&args[1], &ty);
+                }
+                self.last_region = self.current_region();
+                ty
+            }
+            _ => {
+                self.error(
+                    args[1].span,
+                    format!(
+                        "`{name}` initializer needs a slice, product, or scalar type, found {ty}"
+                    ),
+                );
+                for arg in &args[1..] {
+                    self.expr(arg, &Ty::Unknown);
+                }
+                self.last_region = self.current_region();
+                ty
+            }
+        }
+    }
+
+    fn check_initializer_arg_unknown(&mut self, arg: &Expr) {
+        match &arg.kind {
+            ExprKind::NamedFields(fields) => {
+                for (_, value) in fields {
+                    self.expr(value, &Ty::Unknown);
                 }
             }
             _ => {
-                self.expr(&args[1], &Ty::Int(Int::I32));
+                self.expr(arg, &Ty::Unknown);
             }
         }
-        self.last_region = self.current_region();
-        ty
     }
 
     fn movement(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
@@ -3640,7 +4164,7 @@ impl<'a> Checker<'a> {
             let ty = self.resolved(&var.ty);
             self.typed_exprs.insert(expr.span, ty);
         }
-        self.note_capture(scope_index);
+        self.note_capture(scope_index, name);
         if !var.alive {
             self.error(
                 expr.span,
@@ -3668,12 +4192,49 @@ impl<'a> Checker<'a> {
         var.ty
     }
 
+    fn invalidate_source(&mut self, expr: &Expr) -> Ty {
+        if matches!(expr.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) {
+            if let Some(root) = lvalue_root(expr) {
+                if let Some(var) = self.lookup_var(&root).cloned() {
+                    if !var.alive {
+                        self.error(
+                            expr.span,
+                            format!("binding `{root}` has already been moved"),
+                        );
+                        self.last_region = var.region;
+                        return Ty::Unknown;
+                    }
+                    if !var.consume && !var.creator {
+                        self.error(
+                            expr.span,
+                            format!(
+                                "`invalidate` needs creator rights; `{root}` is not uniquely owned"
+                            ),
+                        );
+                    }
+                    let (ty, _) = self.lvalue(expr);
+                    self.last_region = var.region;
+                    return self.resolved(&ty);
+                } else if self.values.contains_key(&root) {
+                    self.error(
+                        expr.span,
+                        format!("`invalidate` needs a local binding; `{root}` is not one"),
+                    );
+                    self.last_region = self.current_region();
+                    return Ty::Unknown;
+                }
+            }
+            return self.expr(expr, &Ty::Unknown);
+        }
+        self.take_source(expr, "invalidate")
+    }
+
     fn invalidate_expr(&mut self, args: &[Expr], span: Span) -> Ty {
         if !self.check_arity("invalidate", args, 1, span) {
             self.last_region = self.current_region();
             return Ty::Void;
         }
-        let ty = self.take_source(&args[0], "invalidate");
+        let ty = self.invalidate_source(&args[0]);
         if !matches!(ty, Ty::Unknown | Ty::Void) && !self.owns(&ty) && !self.has_handle(&ty) {
             self.error(
                 span,
@@ -3711,8 +4272,11 @@ impl<'a> Checker<'a> {
             _ => None,
         };
         let ty = self.take_source(&args[0], "escape");
-        if !matches!(ty, Ty::Unknown) && !self.owns(&ty) {
-            self.error(span, format!("`escape` needs an owning value, found {ty}"));
+        if !matches!(ty, Ty::Unknown | Ty::Void) && !self.has_handle(&ty) {
+            self.error(
+                span,
+                format!("`escape` needs a handle-bearing or owning value, found {ty}"),
+            );
         } else if let Some(var) = source {
             if var.alive && var.region != frame.id {
                 self.error(
@@ -3720,7 +4284,10 @@ impl<'a> Checker<'a> {
                     "cannot escape a value that was not created in this subregion",
                 );
             } else if var.refs.iter().any(|ref_region| {
-                self.is_ancestor(frame.id, *ref_region) && Some(*ref_region) != var.storage
+                self.is_ancestor(frame.id, *ref_region)
+                    && !var
+                        .storage
+                        .map_or(false, |storage| self.is_ancestor(storage, *ref_region))
             }) {
                 let label = self.region_label(frame.id);
                 self.error(
@@ -3746,6 +4313,7 @@ impl<'a> Checker<'a> {
             "=" | "not=" => Some(self.equality_call(name, args, span)),
             "and" | "or" => Some(self.bool_call(name, args, span)),
             "not" => Some(self.not_call(args, span)),
+            "puts" => Some(self.puts_call(args, span)),
             _ => None,
         }
     }
@@ -3763,6 +4331,15 @@ impl<'a> Checker<'a> {
             self.expr(arg, &Ty::Unknown);
         }
         false
+    }
+
+    fn puts_call(&mut self, args: &[Expr], span: Span) -> Ty {
+        if self.check_arity("puts", args, 1, span) {
+            let bytes = Ty::Slice(Box::new(Ty::Int(Int::U8)));
+            self.expr(&args[0], &bytes);
+        }
+        self.last_region = self.current_region();
+        Ty::Void
     }
 
     fn len_call(&mut self, args: &[Expr], span: Span) -> Ty {
@@ -3785,7 +4362,7 @@ impl<'a> Checker<'a> {
             }
         }
         self.last_region = self.current_region();
-        Ty::Int(Int::I32)
+        Ty::Int(Int::U64)
     }
 
     fn arith_call(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
@@ -4255,7 +4832,7 @@ impl<'a> Checker<'a> {
                 if !var.alive {
                     return;
                 }
-                self.note_capture(index);
+                self.note_capture(index, name);
                 if !var.unique {
                     self.error(arg.span, format!("cannot consume aliased binding `{name}`"));
                 }
@@ -4459,6 +5036,14 @@ impl<'a> Checker<'a> {
             (Some(ty), 1) => {
                 let actual = self.expr(&payload[0], ty);
                 self.mark_aliased(&payload[0], &actual);
+                let dest = self.current_region();
+                self.ensure_store_outlives(
+                    &payload[0],
+                    &actual,
+                    dest,
+                    None,
+                    "variant payload",
+                );
             }
             (Some(_), 0) => self.error(span, format!("variant `.{name}` needs a payload")),
             (Some(_), _) => self.error(span, format!("variant `.{name}` takes one payload")),
@@ -4500,6 +5085,8 @@ impl<'a> Checker<'a> {
             let expected = substitute(field_ty, &subst);
             let actual = self.expr(arg, &expected);
             self.mark_aliased(arg, &actual);
+            let dest = self.current_region();
+            self.ensure_store_outlives(arg, &actual, dest, None, "constructor field");
         }
         let type_args: Vec<Ty> = type_args.iter().map(|ty| self.resolved(ty)).collect();
         self.last_region = self.current_region();
@@ -4517,6 +5104,24 @@ fn expr_path(expr: &Expr) -> Option<Vec<String>> {
         }
         _ => None,
     }
+}
+
+fn positional_field_indexes(fields: &[(String, Ty)], provided: &[Expr]) -> Option<Vec<usize>> {
+    if provided.is_empty() {
+        return None;
+    }
+    let mut indexes = Vec::with_capacity(provided.len());
+    for arg in provided {
+        let ExprKind::Name(name) = &arg.kind else {
+            return None;
+        };
+        let index = fields.iter().position(|(field, _)| field == name)?;
+        if indexes.contains(&index) {
+            return None;
+        }
+        indexes.push(index);
+    }
+    Some(indexes)
 }
 
 fn lvalue_root(expr: &Expr) -> Option<String> {

@@ -14,6 +14,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         if let ExprKind::Name(name) = &callee.kind {
             match name.as_str() {
                 "new" => return self.lower_new(expr, args),
+                "puts" => return self.lower_puts(args),
                 "copy" => return self.lower_copy(args),
                 "clone" => return self.lower_clone(args),
                 "transmute" => return self.lower_transmute(args),
@@ -227,32 +228,60 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 format!("l {}", info.layout.align),
             ],
         );
+        let buf = self.alloc_slot(info.layout.size);
         for ((_, offset, _), (field_ty, val)) in info.fields.iter().zip(values.iter()) {
-            self.write_to_handle(&handle, *offset, field_ty, val)?;
+            self.store_to_ptr(&buf, *offset, field_ty, val)?;
         }
+        self.write_bytes_to_handle(&handle, 0, &buf, info.layout.size);
         Ok(Val::Long(handle))
     }
 
+    fn lower_puts(&mut self, args: &[Expr]) -> Result<Val, String> {
+        if args.len() != 1 {
+            return Err("`puts` takes 1 argument".to_string());
+        }
+        let value = self.lower_expr(&args[0])?;
+        let slice = match &value {
+            Val::Slice(slot) => self.ptr_reg(slot),
+            _ => return Err("`puts` needs a slice value".to_string()),
+        };
+        self.call_void("$bamm_puts", &[format!("l {slice}")]);
+        Ok(Val::Void)
+    }
+
     fn lower_new(&mut self, expr: &Expr, args: &[Expr]) -> Result<Val, String> {
+        if args.is_empty() {
+            return Err("`new` needs a type".to_string());
+        }
         let ty = self.expr_ty(expr.span)?;
         if args.len() == 1 {
             let target = self.target_id();
             let mut active = HashSet::new();
             return self.blank_value(&ty, &target, &mut active);
         }
-        if args.len() != 2 {
-            return Err("`new` takes a type and an optional slice size or initializer".to_string());
+        let target = self.target_id();
+        if matches!(ty, Ty::Bool | Ty::Int(_) | Ty::IntLit | Ty::Float(_)) {
+            if args.len() != 2 {
+                return Err("`new` scalar initializer takes one value".to_string());
+            }
+            let val = self.lower_expr(&args[1])?;
+            let actual = self.expr_ty(args[1].span)?;
+            return self.coerce_to(val, &actual, &ty);
         }
         let Ty::Slice(item) = &ty else {
-            return Err(format!(
-                "`new` needs a slice type for a size or initializer, found {ty}"
-            ));
+            return self.lower_new_aggregate(&ty, args, &target);
         };
+        if args.len() != 2 {
+            return Err("`new` slice initializer takes one size or list".to_string());
+        }
         let elem_ty = (**item).clone();
-        let lay = self.md.value_layout(&elem_ty);
-        let elem_size = lay.size.max(1);
-        let align = lay.align.max(1);
-        let target = self.target_id();
+        if matches!(args[1].kind, ExprKind::Str(_)) && matches!(elem_ty, Ty::Int(Int::U8)) {
+            let val = self.lower_expr(&args[1])?;
+            let actual = self.expr_ty(args[1].span)?;
+            return self.coerce_to(val, &actual, &ty);
+        }
+        let elem_size = self.md.value_layout(&elem_ty).size.max(1);
+        let align = self.md.value_layout(&elem_ty).align.max(1);
         if let ExprKind::List(values) = &args[1].kind {
             let bytes = (values.len() as u64).saturating_mul(elem_size);
             let storage = self.call_l(
@@ -263,12 +292,23 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     format!("l {align}"),
                 ],
             );
+            let buf = if bytes > 0 {
+                Some(self.alloc_slot(bytes))
+            } else {
+                None
+            };
             for (index, value) in values.iter().enumerate() {
                 let actual = self.expr_ty(value.span)?;
                 let val = self.lower_expr(value)?;
                 let val = self.coerce_to(val, &actual, &elem_ty)?;
-                let offset = ((index as u64) * elem_size).to_string();
-                self.write_to_handle_at(&storage, &offset, &elem_ty, &val)?;
+                if let Some(buf) = &buf {
+                    let offset = (index as u64) * elem_size;
+                    self.store_to_ptr(buf, offset, &elem_ty, &val)?;
+                }
+            }
+            if let Some(buf) = &buf {
+                let buf = buf.clone();
+                self.write_bytes_to_handle(&storage, 0, &buf, bytes);
             }
             let out = self.alloc_slot(24);
             self.call_void(
@@ -328,6 +368,106 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.b.start_label(&done_lbl);
         }
         Ok(Val::Slice(out))
+    }
+
+    fn lower_new_aggregate(&mut self, ty: &Ty, args: &[Expr], target: &str) -> Result<Val, String> {
+        let info = self
+            .md
+            .agg_info(ty)
+            .ok_or_else(|| format!("`new` initializer needs a product type, found {ty}"))?;
+        let mut provided: Vec<Option<&Expr>> = vec![None; info.fields.len()];
+        let named = args.len() == 2 && matches!(args[1].kind, ExprKind::NamedFields(_));
+        if named {
+            let ExprKind::NamedFields(fields) = &args[1].kind else {
+                unreachable!();
+            };
+            for (name, value) in fields {
+                let index = info
+                    .fields
+                    .iter()
+                    .position(|(field, _, _)| field == name)
+                    .ok_or_else(|| format!("type {ty} has no field `{name}`"))?;
+                if provided[index].is_some() {
+                    return Err(format!("field `{name}` is initialized more than once"));
+                }
+                provided[index] = Some(value);
+            }
+        } else {
+            if args[1..]
+                .iter()
+                .any(|arg| matches!(arg.kind, ExprKind::NamedFields(_)))
+            {
+                return Err("named fields cannot be mixed with positional values".to_string());
+            }
+            if args.len() - 1 > info.fields.len() {
+                return Err(format!(
+                    "`new` initializes {} values for {ty}, which has {} fields",
+                    args.len() - 1,
+                    info.fields.len()
+                ));
+            }
+            let mut mapped = Vec::new();
+            let mut by_name = !args[1..].is_empty();
+            for arg in &args[1..] {
+                let ExprKind::Name(name) = &arg.kind else {
+                    by_name = false;
+                    break;
+                };
+                let Some(index) = info.fields.iter().position(|(field, _, _)| field == name) else {
+                    by_name = false;
+                    break;
+                };
+                if mapped.contains(&index) {
+                    by_name = false;
+                    break;
+                }
+                mapped.push(index);
+            }
+            if by_name {
+                for (arg, index) in args[1..].iter().zip(mapped) {
+                    provided[index] = Some(arg);
+                }
+            } else {
+                for (index, arg) in args[1..].iter().enumerate() {
+                    provided[index] = Some(arg);
+                }
+            }
+        }
+        let alloc = if info.owning {
+            "$bamm_alloc_owner_in"
+        } else {
+            "$bamm_alloc_in"
+        };
+        let handle = self.call_l(
+            alloc,
+            &[
+                format!("l {target}"),
+                format!("l {}", info.layout.size),
+                format!("l {}", info.layout.align),
+            ],
+        );
+        let child_target = if info.owning {
+            self.call_l("$bamm_owner_storage", &[format!("l {handle}")])
+        } else {
+            target.to_string()
+        };
+        let key = type_key(ty);
+        let mut active = HashSet::new();
+        active.insert(key.clone());
+        let buf = self.alloc_slot(info.layout.size);
+        for (index, (_, offset, field_ty)) in info.fields.iter().enumerate() {
+            let val = if let Some(arg) = provided[index] {
+                let actual = self.expr_ty(arg.span)?;
+                let val = self.lower_expr(arg)?;
+                self.coerce_to(val, &actual, field_ty)?
+            } else {
+                self.blank_value(field_ty, &child_target, &mut active)?
+            };
+            self.store_to_ptr(&buf, *offset, field_ty, &val)?;
+        }
+        active.remove(&key);
+        self.write_bytes_to_handle(&handle, 0, &buf, info.layout.size);
+        Ok(Val::Long(handle))
     }
 
     fn needs_blank_init(&self, ty: &Ty) -> bool {
@@ -590,9 +730,25 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         if args.len() != 1 {
             return Err("`escape` takes 1 argument".to_string());
         }
+        let src_ty = self.expr_ty(args[0].span)?;
         let src = self.lower_expr(&args[0])?;
-        let handle = self.ptr_reg(src.str());
-        let out = self.call_l("$bamm_escape", &[format!("l {handle}")]);
+        let result = if matches!(src_ty, Ty::Slice(_)) {
+            let slice_ptr = match &src {
+                Val::Slice(ptr) => self.ptr_reg(ptr),
+                _ => return Err("expected slice value for `escape`".to_string()),
+            };
+            let storage = self.load_raw_l(&slice_ptr, 0);
+            let moved = self.call_l("$bamm_escape", &[format!("l {storage}")]);
+            let out = self.alloc_slot(24);
+            self.copy_slice_bytes(&out, 0, &slice_ptr, 0);
+            let storage_ptr = self.temp_ptr_offset(&out, 0);
+            self.b.emit(format!("storel {moved}, {storage_ptr}"));
+            Val::Slice(out)
+        } else {
+            let handle = self.ptr_reg(src.str());
+            let out = self.call_l("$bamm_escape", &[format!("l {handle}")]);
+            Val::Long(out)
+        };
         let escaped_slot = self
             .subregion_escapes
             .last()
@@ -612,10 +768,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             });
         if let Some(prev_slot) = prev {
             let target = self.load_raw_l(&prev_slot, 0);
-            let target_ptr = self.ptr_reg(&self.target_slot.clone());
+            let target_slot = self.ensure_target_slot();
+            let target_ptr = self.ptr_reg(&target_slot);
             self.b.emit(format!("storel {target}, {target_ptr}"));
         }
-        Ok(Val::Long(out))
+        Ok(result)
     }
 
     fn lower_as(&mut self, expr: &Expr, args: &[Expr]) -> Result<Val, String> {
@@ -776,6 +933,11 @@ fn walk_expr(expr: &Expr, bound: &mut Vec<HashSet<String>>, out: &mut Vec<String
         | ExprKind::Fail => {}
         ExprKind::List(values) => {
             for value in values {
+                walk_expr(value, bound, out);
+            }
+        }
+        ExprKind::NamedFields(fields) => {
+            for (_, value) in fields {
                 walk_expr(value, bound, out);
             }
         }

@@ -1,4 +1,6 @@
-use monk::{ExprKind, ItemKind, PatternKind, StmtKind, TypeBody, TypeExpr, TypeExprKind, parse};
+use monk::{
+    Expr, ExprKind, ItemKind, PatternKind, StmtKind, TypeBody, TypeExpr, TypeExprKind, parse,
+};
 
 fn item<'a>(program: &'a monk::Program, name: &str) -> &'a ItemKind {
     program
@@ -264,6 +266,47 @@ fn binding_statements_take_annotations() {
         StmtKind::Let { mutable: true, .. }
     ));
     assert!(body.stmts[2].annotations.is_empty());
+}
+
+#[test]
+fn named_fields_and_equals_bindings() {
+    let program = parse(
+        "f age name =\n    s = (new student (.name name .age age))\n    mut x = 1\n    s\nend\n",
+    )
+    .unwrap();
+    let ItemKind::Fn { body, .. } = &program.items[0].kind else {
+        panic!("f should be a function");
+    };
+    let StmtKind::Assign { target, value } = &body.stmts[0].kind else {
+        panic!("s = ... should be an assignment");
+    };
+    assert!(matches!(&target.kind, ExprKind::Name(name) if name == "s"));
+    let ExprKind::Call { args, .. } = &value.kind else {
+        panic!("new should be a call");
+    };
+    let ExprKind::NamedFields(fields) = &args[1].kind else {
+        panic!("named initializer should parse after the first new argument");
+    };
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0].0, "name");
+    assert!(matches!(&fields[0].1.kind, ExprKind::Name(name) if name == "name"));
+    assert_eq!(fields[1].0, "age");
+    assert!(matches!(&fields[1].1.kind, ExprKind::Name(name) if name == "age"));
+    assert!(matches!(
+        &body.stmts[1].kind,
+        StmtKind::Let {
+            name,
+            mutable: true,
+            ..
+        } if name == "x"
+    ));
+    assert!(matches!(
+        &body.stmts[2].kind,
+        StmtKind::Expr(Expr {
+            kind: ExprKind::Name(name),
+            ..
+        }) if name == "s"
+    ));
 }
 
 #[test]

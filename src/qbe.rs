@@ -281,6 +281,7 @@ impl Val {
 #[derive(Clone)]
 struct Local {
     slot: String,
+    value: Option<Val>,
     ty: Ty,
 }
 

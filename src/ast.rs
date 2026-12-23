@@ -149,6 +149,7 @@ pub enum ExprKind {
         end: Option<Box<Expr>>,
     },
     Type(TypeExpr),
+    NamedFields(Vec<(String, Expr)>),
     List(Vec<Expr>),
     Or {
         value: Box<Expr>,

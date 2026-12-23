@@ -380,7 +380,7 @@ blank-box =
     (new box)
 end
 
---@ box i32
+--@ box u64
 box-items-len b =
     (len b.items)
 end
@@ -411,11 +411,11 @@ blank-shape =
     (new shape)
 end
 
---@ shape i32
+--@ shape u64
 blank-shape-sum s =
     match s
     .circle p
-        (+ p.x p.y)
+        (as u64 (+ p.x p.y))
     .raw bytes
         (len bytes)
     end
@@ -441,7 +441,7 @@ blank-own-box =
     (new own-box)
 end
 
---@ i32
+--@ u64
 blank-own-box-len =
     b := (new own-box)
     (len b.items)
@@ -575,26 +575,26 @@ literal-boxes box =
 end
 "#,
     );
-    assert_err(
+    assert_ok(
         r#"
-bad =
+--@ u8
+scalar-init =
     (new u8 4)
 end
 "#,
-        "needs a slice type",
     );
-    assert_err(
+    assert_ok(
         r#"
 type point =
     x i32
     y i32
 end
 
-bad =
+--@ point
+partial-point =
     (new point 4)
 end
 "#,
-        "needs a slice type",
     );
     assert_err(
         r#"
@@ -626,7 +626,201 @@ bad =
     (new []u8 1 2)
 end
 "#,
-        "takes a type and an optional slice size or initializer",
+        "`new` slice initializer takes one size or list, not 2 values",
+    );
+}
+
+#[test]
+fn checks_new_named_positional_and_scalar_forms() {
+    assert_ok(
+        r#"
+type student =
+    name []u8
+    age u8
+end
+
+--@ student
+named =
+    (new student (.name "Salty" .age 25))
+end
+
+--@ student
+named-partial =
+    (new student (.age 25))
+end
+
+--@ u8 []u8 student
+by-field-name age name =
+    (new student age name)
+end
+
+--@ student
+by-declaration-order =
+    (new student "Salty" 25)
+end
+
+--@ i32
+scalar-i32 =
+    (new i32 0)
+end
+
+--@ []u8
+string-slice =
+    (new []u8 "Alpha")
+end
+
+--@ u8 u8
+implicit-binding age =
+    s = (new student (.age age))
+    s.age
+end
+"#,
+    );
+    assert_err(
+        r#"
+type student =
+    name []u8
+    age u8
+end
+
+bad =
+    (new student 1 (.name "x"))
+end
+"#,
+        "named fields cannot be mixed",
+    );
+    assert_err(
+        r#"
+type student =
+    name []u8
+    age u8
+end
+
+bad =
+    (new student (.missing 1))
+end
+"#,
+        "has no field `missing`",
+    );
+    assert_err(
+        r#"
+bad =
+    x = 1
+    x = 2
+    x
+end
+"#,
+        "immutable binding",
+    );
+}
+
+#[test]
+fn checks_option_sugar_using_scope_and_puts() {
+    assert_ok(
+        r#"
+type point =
+    x i32
+    y i32
+end
+
+type maybe-point =
+    value (option point)
+end
+
+type (owning box) =
+    items []i32
+end
+
+type holder =
+    b (option box)
+end
+
+--@ i32 (option point)
+make-option x =
+    (point x 2)
+end
+
+--@ (option point) i32
+option-x p =
+    p.x
+end
+
+--@ i32 maybe-point
+fill-option x =
+    mut m := (new maybe-point)
+    m.value = (new point x 4)
+    m
+end
+
+--@ maybe-point i32
+read-option m =
+    m.value.x
+end
+
+--@ (option i32) i32
+pattern-binding-assignment o =
+    match o
+    .some x
+        x = 7
+        x
+    .none
+        0
+    end
+end
+
+--@ i32 void
+invalidate-field count =
+    mut h := (new holder)
+    h.b = (new box)
+    (invalidate h.b)
+end
+
+--@ i32 i32
+using-is-not-a-scope count =
+    mut b := (new box)
+    using b
+        items := (new []i32 count)
+        b.items = items
+        answer := count
+    end
+    answer
+end
+
+--@ i32 []u8
+escape-slice-bytes count =
+    subregion scratch
+        bytes := (new []u8 count)
+        (escape bytes)
+    end
+end
+
+--@ []u8 void
+say bytes =
+    (puts bytes)
+end
+"#,
+    );
+    assert_err(
+        r#"
+type point =
+    x i32
+end
+
+--@ (option point) i32
+bad p =
+    p.missing
+end
+"#,
+        "has no field `missing`",
+    );
+    assert_err(
+        r#"
+--@ i32 void
+bad x =
+    (puts x)
+end
+"#,
+        "expected []u8",
     );
 }
 
@@ -2241,5 +2435,107 @@ alias x =
     y
 end
 "#,
+    );
+}
+
+#[test]
+fn checks_size_type_is_u64() {
+    assert_ok(
+        r#"
+--@ []u8 u64
+size-of bytes =
+    (len bytes)
+end
+
+--@ []u8 u8
+first-byte bytes =
+    bytes[0]
+end
+
+--@ []u8 []u8
+tail bytes =
+    bytes[1:(len bytes)]
+end
+
+--@ []u8 []u8
+copy-bytes bytes =
+    (new []u8 (len bytes))
+end
+"#,
+    );
+    assert_err(
+        r#"
+--@ []u8 i32
+wrong-size bytes =
+    (len bytes)
+end
+"#,
+        "expected i32, found u64",
+    );
+}
+
+#[test]
+fn rejects_storing_subregion_handle_into_outer_field() {
+    assert_err(
+        r#"
+type node =
+    value i32
+    next (option node)
+end
+
+--@ i32
+broken-list =
+    mut head := (new node)
+    head.value = 1
+    region scratch
+        mut n := (new node)
+        n.value = 99
+        head.next = n
+    end
+    match head.next
+    .none
+        0
+    .some n
+        n.value
+    end
+end
+"#,
+        "does not outlive destination region",
+    );
+}
+
+#[test]
+fn rejects_escaping_aggregate_with_nested_subregion_handle() {
+    assert_err(
+        r#"
+type holder =
+    s []u8
+end
+
+--@ holder
+leak-holder =
+    subregion scratch
+        b := (new []u8 "Alpha")
+        h := (holder b)
+        (escape h)
+    end
+end
+"#,
+        "handles into subregion",
+    );
+}
+
+#[test]
+fn rejects_invalidating_closure_captured_handle() {
+    assert_err(
+        r#"
+main =
+    bytes := (new []u8 "Alpha")
+    get := (fn i = bytes[i] end)
+    (invalidate bytes)
+    (puts (new []u8 [(get 0), (get 1), (get 2), (get 3), (get 4)]))
+end
+"#,
+        "`invalidate` needs a unique handle; `bytes` is aliased",
     );
 }

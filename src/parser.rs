@@ -295,10 +295,12 @@ impl Parser {
         if !annotations.is_empty() && self.at_eof() {
             return Err(self.error("annotation has nothing to annotate"));
         }
-        let kind = if self.at_word("mut") && self.binding_after(1) {
+        let kind = if self.at_word("mut") && (self.binding_after(1) || self.binding_eq_after(1)) {
             self.bump();
             let name = self.expect_ident("binding name")?.0;
-            self.expect(&TokenKind::ColonEq, "`:=`")?;
+            if !self.eat(&TokenKind::ColonEq) {
+                self.expect(&TokenKind::Eq, "`:=` or `=`")?;
+            }
             let value = self.expr(true)?;
             StmtKind::Let {
                 name,
@@ -524,12 +526,18 @@ impl Parser {
             });
         }
         let callee = self.form_head()?;
+        let is_new = matches!(&callee.kind, ExprKind::Name(name) if name == "new");
         let mut args = Vec::new();
         while !self.check(&TokenKind::RParen) {
             if self.at_eof() {
                 return Err(self.error("call is missing `)`"));
             }
-            args.push(self.expr(false)?);
+            if is_new && !args.is_empty() && self.named_fields_ahead() {
+                let start = self.peek().span;
+                args.push(self.named_fields_expr(start)?);
+            } else {
+                args.push(self.expr(false)?);
+            }
         }
         self.expect(&TokenKind::RParen, "`)`")?;
         Ok(Expr {
@@ -537,6 +545,39 @@ impl Parser {
                 callee: Box::new(callee),
                 args,
             },
+            span: self.span_from(start),
+        })
+    }
+
+    fn named_fields_ahead(&self) -> bool {
+        self.check(&TokenKind::LParen)
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|token| &token.kind),
+                Some(TokenKind::Dot)
+            )
+    }
+
+    fn named_fields_expr(&mut self, start: Span) -> Result<Expr, Error> {
+        self.expect(&TokenKind::LParen, "`(`")?;
+        let mut fields = Vec::new();
+        while !self.check(&TokenKind::RParen) {
+            if self.at_eof() {
+                return Err(self.error("named initializer is missing `)`"));
+            }
+            self.expect(&TokenKind::Dot, "`.field`")?;
+            let name = self.expect_ident("field name")?.0;
+            if self.check(&TokenKind::RParen) {
+                return Err(self.error(format!("field `{name}` needs a value")));
+            }
+            let value = self.expr(false)?;
+            fields.push((name, value));
+        }
+        self.expect(&TokenKind::RParen, "`)`")?;
+        if fields.is_empty() {
+            return Err(self.error("named initializer needs at least one field"));
+        }
+        Ok(Expr {
+            kind: ExprKind::NamedFields(fields),
             span: self.span_from(start),
         })
     }
@@ -784,6 +825,18 @@ impl Parser {
 
     fn next_is_binding(&self) -> bool {
         self.binding_after(0)
+    }
+
+    fn binding_eq_after(&self, offset: usize) -> bool {
+        matches!(
+            self.tokens.get(self.pos + offset).map(|token| &token.kind),
+            Some(TokenKind::Ident(_))
+        ) && matches!(
+            self.tokens
+                .get(self.pos + offset + 1)
+                .map(|token| &token.kind),
+            Some(TokenKind::Eq)
+        )
     }
 
     fn binding_after(&self, offset: usize) -> bool {

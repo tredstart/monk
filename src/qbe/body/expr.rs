@@ -30,6 +30,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             ExprKind::Using { target, body } => self.lower_using(target, body, &ty),
             ExprKind::Fn { params, body } => self.lower_closure_expr(expr, params, body, &ty),
             ExprKind::Type(_) => Err("a type is not a value".to_string()),
+            ExprKind::NamedFields(_) => {
+                Err("named fields are only valid as a `new` initializer".to_string())
+            }
             ExprKind::List(_) => {
                 Err("a list literal is only valid as a `new` initializer".to_string())
             }
@@ -116,13 +119,35 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
 
     fn lower_field(&mut self, target: &Expr, name: &str) -> Result<Val, String> {
         let target_ty = self.expr_ty(target.span)?;
+        let val = self.lower_expr(target)?;
+        let (handle, target_ty) = self.unwrap_option_value(val, &target_ty)?;
         let (offset, field_ty) = self
             .md
             .field_type_offset(&target_ty, name)
             .ok_or_else(|| format!("no field `{name}` on {target_ty}"))?;
-        let val = self.lower_expr(target)?;
-        let handle = self.ptr_reg(val.str());
         self.read_from_handle(&handle, offset, &field_ty)
+    }
+
+    pub(super) fn unwrap_option_value(
+        &mut self,
+        val: Val,
+        ty: &Ty,
+    ) -> Result<(String, Ty), String> {
+        let mut handle = self.ptr_reg(val.str());
+        let mut ty = ty.clone();
+        loop {
+            let Ty::Option(inner) = ty.clone() else {
+                break;
+            };
+            let info = self
+                .md
+                .agg_info(&ty)
+                .ok_or_else(|| format!("missing option layout for {ty}"))?;
+            let payload = self.read_from_handle(&handle, info.payload_offset, &inner)?;
+            handle = self.ptr_reg(payload.str());
+            ty = *inner;
+        }
+        Ok((handle, ty))
     }
 
     fn lower_index(&mut self, target: &Expr, index: &Expr) -> Result<Val, String> {
@@ -204,11 +229,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         } else {
             self.call_l("$bamm_alloc_in", &args)
         };
+        let buf = self.alloc_slot(info.layout.size);
         let tag_val = Val::Word(format!("{idx}"));
-        self.write_to_handle(&handle, info.tag_offset, &Ty::Int(Int::U32), &tag_val)?;
+        self.store_to_ptr(&buf, info.tag_offset, &Ty::Int(Int::U32), &tag_val)?;
         if let (Some(pt), Some(pv)) = (payload_ty, payload_val) {
-            self.write_to_handle(&handle, info.payload_offset, &pt, &pv)?;
+            self.store_to_ptr(&buf, info.payload_offset, &pt, &pv)?;
         }
+        self.write_bytes_to_handle(&handle, 0, &buf, info.layout.size);
         Ok(Val::Long(handle))
     }
 
@@ -219,6 +246,30 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         if from == to {
             return Ok(val);
         }
+        if let Ty::Option(inner) = to {
+            if !matches!(from, Ty::Option(_)) {
+                let payload = self.coerce_to(val, from, inner)?;
+                let info = self
+                    .md
+                    .agg_info(to)
+                    .ok_or_else(|| format!("missing option layout for {to}"))?;
+                let target = self.target_id();
+                let handle = self.call_l(
+                    "$bamm_alloc_in",
+                    &[
+                        format!("l {target}"),
+                        format!("l {}", info.layout.size),
+                        format!("l {}", info.layout.align),
+                    ],
+                );
+                let buf = self.alloc_slot(info.layout.size);
+                let tag = Val::Word("1".to_string());
+                self.store_to_ptr(&buf, info.tag_offset, &Ty::Int(Int::U32), &tag)?;
+                self.store_to_ptr(&buf, info.payload_offset, inner, &payload)?;
+                self.write_bytes_to_handle(&handle, 0, &buf, info.layout.size);
+                return Ok(Val::Long(handle));
+            }
+        }
         if is_scalar(from) && is_scalar(to) {
             return self.convert_scalar(val, from, to);
         }
@@ -226,22 +277,15 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     }
 
     pub(super) fn to_size_l(&mut self, val: Val, ty: &Ty) -> Result<String, String> {
-        let v = self.coerce_to(val, ty, &Ty::Int(Int::I32))?;
+        let v = self.coerce_to(val, ty, &Ty::Int(Int::U64))?;
         match v {
             Val::Long(s) => Ok(s),
             Val::Word(s) => {
-                let w = if s.starts_with('%') {
-                    s
-                } else {
-                    let t = self.b.temp();
-                    self.b.emit(format!("{t} =w copy {s}"));
-                    t
-                };
                 let l = self.b.temp();
                 if is_unsigned_int(ty) || matches!(ty, Ty::Bool) {
-                    self.b.emit(format!("{l} =l extuw {w}"));
+                    self.b.emit(format!("{l} =l extuw {s}"));
                 } else {
-                    self.b.emit(format!("{l} =l extsw {w}"));
+                    self.b.emit(format!("{l} =l extsw {s}"));
                 }
                 Ok(l)
             }
@@ -441,6 +485,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     }
                 }
                 (QTy::W, QTy::L) => {
+                    if let Val::Word(s) = &val {
+                        if !s.starts_with('%') && int_bits(from) == 32 {
+                            return Ok(Val::Long(s.clone()));
+                        }
+                    }
                     let w = self.ensure_word(&val);
                     let w = if int_bits(from) < 32 {
                         self.extend_word_to_32(w, from)
@@ -796,8 +845,6 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             _ => return Err("`len` needs a slice".to_string()),
         };
         let r = self.call_l("$bamm_slice_len", &[format!("l {ptr}")]);
-        let w = self.b.temp();
-        self.b.emit(format!("{w} =w copy {r}"));
-        Ok(Val::Word(w))
+        Ok(Val::Long(r))
     }
 }

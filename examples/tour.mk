@@ -1,0 +1,562 @@
+// first, this is a comment as you might have noticed
+
+// then we have some constants
+
+t = true
+f = false
+
+// the following line is type annotation
+// it's only needed when you would like to hint the compiler with the type
+// or when the compiler actually cannot resolve the type itself
+--@ i32
+zero/i32 = 0
+--@ u8
+zero/u8 = 0
+
+
+// generally you get integers from 8 to 64 (both (u)nsigned and (i)signed)
+// f32 and f64
+// bool (true and false)
+// and slices []T
+
+// one can create a type (struct)
+type student =
+  name []u8
+  age u8
+end
+
+// or an enum
+enum study-type =
+  full-time
+  part-time
+end
+
+// or generic struct
+type (pair t) =
+  first t
+  second t
+end
+
+// or union
+union location =
+  campus bool
+  coords (pair i32)
+end
+
+
+// you can fully annotate the function by providing types one
+// after another, the last type is the return type.
+--@ []u64 u64
+double-length slice =
+  (as u64 (* (len slice) 2))
+end
+
+// or you can partially annotate by providing (name type) pair
+// btw if you haven't noticed by that point, identifiers can you 
+// almost any character since we're using s expressions for calls
+--@ (s student)
+student/location s loc =
+  if (> s.age 20)
+    // match lets you unpack unions and enum
+    match loc
+    .campus _ 
+	  (pair 100 100)
+	.coords c 
+	  c
+	end
+  else
+	(pair 0 0)
+  end
+end
+
+// errors in the language are represented by
+// (result t e) and null is absent so we can use
+// (option t) instead
+// see the option/result section later for examples
+
+
+// memory is your responsibility.
+// but regions in this language are the only allocation primitive.
+// if you don't know what region (or arena) is, think of it as a bag.
+// |......main......| <- and you throw everything you create in this bag
+// and then when the scope of the particular region ends, everything in that 
+// bag gets freed. that's right, you don't think when to delete/free/deallocate.
+// and btw you can name your regions
+
+some-random-func =
+  region a
+    // this is going to create an immutable variable s in the region a
+	s := (new student (.name "Salty" .age 25))
+	region b
+	  // and this is thrown into region b
+	  // careful there! you cannot reassign handles, meaning
+	  // s = (new student ...) is not allowed
+	  mut s2 := (new student)
+	  s2.name = "Grandpa"
+	  s2.age = 65
+	  // do some work
+	end // at this point s2 will get freed
+  end // and here s will get freed
+end
+
+// if you have some temporary work you have to do 
+// there is no need to create another region, one can use 
+// subregion
+// |......a......| <- that's your region
+// |.........a.......| <- normally when you put stuff in there used memory grows
+// but since there is no way to reclaim that memory, it just keeps growing
+// and this is where subregion comes useful
+// |.......a.....~~~~~scratch~~~~~| at the end of the scope, it's gets retracted
+// |.......a.....=================| and you get empty space you can reuse now, 
+// without additional growing
+// or if you need only the result of some temporary calculations, you can use
+// (escape value) to return that value from the subregion and place it into the
+// original region
+// |.......a.....some-value=======|
+other-random-func =
+  region a
+    mut s := (new student)
+	s.age = 18
+	subregion scratch
+	   // some temporary calculation
+       temp := (new i32 0)
+       name := (new []u8 "Alpha")
+	   s.name = (escape name) // escape retracts the subregion, and places it in the region
+    end
+	// temp variable is not available here
+	s.name[3] = 'h' // totally cool with that
+  end
+end
+
+// and it would create a lot of fragmentation if 
+// somebody wanted to create let's say a linked list where
+// nodes should ideally be freed or deleted at some point in time.
+// such a structure would create "holes" in your bag of continuious memory.
+// so marking a type "owning" let's the compiler know, you can allocate using 
+// it's own storage. such type gets freed as it goes out of scope.
+
+type (owning list) =
+  head (option node)
+  tail (option node)
+end
+
+type node =
+  s student
+  next (option node)
+  prev (option node)
+end
+
+add-student l age name =
+  using l // here we say "please, allocate using the l own storage
+    s = (new student age name)
+	mut n = (new node)
+	n.s = s
+  end // closing this block switches allocation back; `s` and `n` stay in scope
+
+  match l.tail
+  .none
+    l.head = n
+	l.tail = n
+  .some tail
+    tail.next = n
+	n.prev = tail
+	l.tail = n
+  end
+end
+
+// you can also invalidate the handle
+// it doesn't clear the memory, but it zeros it and marks
+// it avaible for compaction (future works!)
+// to insure it's safe to invalidate the handle, the compiler
+// verifies if it has active aliases.
+// you cannot do that from the function level, since you can pass practically anything
+// so you can mark a parameter so that the compiler can tell it's safe to invalidate it
+// here
+--@ list void
+delete-students (consume l) =
+  match l.head
+  .none
+    (puts "finished")
+	(invalidate l)
+  .some n
+    (puts n.s.name)
+	tmp := l.head.next
+	l.head = tmp
+	l.head.prev = .none
+	(delete-students l)
+  end
+end
+
+// when you need to move a piece out of one region to another
+// you can copy (or clone if the handle is nested)
+// or you can transmute (or transmute/deep, again if nested)
+--@ list student
+pop-student l =
+  last-node := l.tail
+  l.tail = last-node.prev
+  l.tail.next = .none
+  (clone last-node.s main) // here, i'm using main, but since all regions are named
+  // you can use any name here.
+end
+
+// ---------------------------------------------------------------------------
+// operators, casts, and control flow
+// ---------------------------------------------------------------------------
+
+// arithmetic and comparisons are variadic calls; booleans use and/or/not.
+// the tail expression is the function result; there is no `return` or `defer`.
+--@ i32 i32 i32 i32
+sum-three a b c =
+  (+ a b c)
+end
+
+--@ i32 i32 i32
+difference a b =
+  (- a b)
+end
+
+--@ i32 i32 i32 i32
+product-and-quotient a b c =
+  (* (/ a b) c)
+end
+
+--@ i32 i32 bool
+less-than a b =
+  (< a b)
+end
+
+--@ bool bool bool
+both a b =
+  (and a b)
+end
+
+--@ bool bool bool
+either a b =
+  (or a b)
+end
+
+// `as` casts only between primitive scalar types.
+--@ f32 i32
+float-to-int x =
+  (as i32 x)
+end
+
+--@ i32 f32
+int-to-float x =
+  (as f32 x)
+end
+
+--@ f32
+decimal =
+  (as f32 1.5)
+end
+
+// integer comparisons widen the smaller operand to the larger width.
+--@ u8 i32 bool
+byte-below byte limit =
+  (< byte limit)
+end
+
+// `if` is an expression and yields the value of the chosen branch.
+--@ i32 i32 i32
+max-of a b =
+  if (> a b)
+    a
+  else
+    b
+  end
+end
+
+// `while` is the loop form; there is no `for`.
+--@ i32 i32
+countdown-sum n =
+  mut i := n
+  mut total := 0
+  while (> i 0)
+    total = (+ total i)
+    i = (- i 1)
+  end
+  total
+end
+
+// ---------------------------------------------------------------------------
+// first-class slices
+// ---------------------------------------------------------------------------
+
+// []T is a non-owning slice with `len`, indexing, and range slicing.
+--@ []u8
+empty-bytes =
+  (new []u8)
+end
+
+--@ i32 []u8
+counted-bytes count =
+  (new []u8 count)
+end
+
+--@ []u8
+literal-bytes =
+  (new []u8 ['m', 'o', 'n', 'k'])
+end
+
+--@ []i32
+literal-numbers =
+  (new []i32 [1, 2, 3])
+end
+
+--@ []u8
+string-bytes =
+  (new []u8 "Alpha")
+end
+
+--@ []u8 i32 u8
+byte-at bytes i =
+  bytes[i]
+end
+
+--@ []u8 i32 u8 u64
+set-byte bytes i value =
+  bytes[i] = value
+  (len bytes)
+end
+
+--@ []u8 []u8
+middle-bytes bytes =
+  bytes[1:3]
+end
+
+// `puts` writes a []u8 slice plus a newline to stdout.
+--@ []u8 void
+print-bytes bytes =
+  (puts bytes)
+end
+
+// ---------------------------------------------------------------------------
+// product forms, generics, enums, unions, and match
+// ---------------------------------------------------------------------------
+
+// omitted product fields default to blank values.
+--@ u8 u8
+partial-student age =
+  s := (new student (.age age))
+  s.age
+end
+
+// scalar `new` initializes a scalar in the current region.
+--@ i32
+fresh-counter =
+  (new i32 0)
+end
+
+// generic functions receive type arguments explicitly at the call site.
+--@ (t type) (value t)
+duplicate t value =
+  (pair value value)
+end
+
+--@ i32 (pair i32)
+duplicate-number x =
+  (duplicate i32 x)
+end
+
+// enum variants are tags; every match arm is required.
+--@ study-type i32
+study-hours kind =
+  match kind
+  .full-time
+    40
+  .part-time
+    20
+  end
+end
+
+// unions carry payloads; match binds them and checks exhaustiveness.
+--@ bool location
+campus-location open =
+  (.campus open)
+end
+
+--@ (pair i32) location
+coords-location where =
+  (.coords where)
+end
+
+// nested patterns and wildcard arms work together.
+enum bracket =
+  lbrace
+  rbrace
+end
+
+union token =
+  word []u8
+  mark bracket
+end
+
+--@ study-type i32
+full-time-only kind =
+  match kind
+  .full-time
+    1
+  _
+    0
+  end
+end
+
+--@ token u64
+token-size tok =
+  match tok
+  .word bytes
+    (len bytes)
+  .mark .lbrace
+    1
+  .mark .rbrace
+    1
+  end
+end
+
+// ---------------------------------------------------------------------------
+// options, results, and custom errors
+// ---------------------------------------------------------------------------
+
+// option represents absence; `or` supplies a fallback for `.none`.
+--@ i32 (option i32)
+positive-option x =
+  if (> x 0)
+    (.some x)
+  else
+    .none
+  end
+end
+
+--@ (option i32) i32
+option-value o =
+  match o
+  .some x
+    x
+  .none
+    0
+  end
+end
+
+--@ (option i32) i32
+option-or-zero o =
+  o or 0
+end
+
+// result carries success or an error payload; `or fail` propagates `.err`.
+union app-error =
+  missing i32
+  invalid i32
+end
+
+--@ []u8 (result i32 app-error)
+read-length bytes =
+  if (= (len bytes) 0)
+    (.err (.invalid 0))
+  else
+    (.ok (as i32 (len bytes)))
+  end
+end
+
+--@ []u8 (result i32 app-error)
+length-plus-one bytes =
+  n := (read-length bytes) or fail
+  (.ok (+ n 1))
+end
+
+--@ (result i32 app-error) i32
+result-or-zero result =
+  match result
+  .ok value
+    value
+  .err _
+    0
+  end
+end
+
+// a composite error union maps `or fail` payloads into matching variants.
+union job-error =
+  parse app-error
+  range i32
+end
+
+--@ []u8 (result i32 job-error)
+length-in-job bytes =
+  n := (read-length bytes) or fail
+  (.ok n)
+end
+
+// ---------------------------------------------------------------------------
+// function handles and downward-only closures
+// ---------------------------------------------------------------------------
+
+// typed function handles never capture; pass state explicitly.
+type i32-handler =
+  fn i32 i32
+end
+
+--@ i32 i32
+triple x =
+  (* x 3)
+end
+
+--@ i32-handler i32 i32
+apply-twice f x =
+  (f (f x))
+end
+
+--@ i32 i32
+call-handle x =
+  (apply-twice triple x)
+end
+
+// closures may capture, but stay downward-only within the creating scope.
+--@ i32 i32
+scale-twice x =
+  factor := 2
+  scale := (fn y = (* y factor) end)
+  (scale (scale x))
+end
+
+// ---------------------------------------------------------------------------
+// copy, clone, transmute, escape, and consume
+// ---------------------------------------------------------------------------
+
+// copy makes a shallow copy of a plain value (no owning types).
+type point =
+  x i32
+  y i32
+end
+
+--@ i32 i32 point
+new-point x y =
+  (point x y)
+end
+
+// owning types carry storage tied to their header and use `using` for it.
+type (owning box) =
+  items []i32
+end
+
+// transmute moves a unique value; transmute/deep moves nested handles too.
+--@ box box
+move-box (consume b) =
+  (transmute b main)
+end
+
+--@ box box
+move-box-deep (consume b) =
+  (transmute/deep b main)
+end
+
+main =
+  mut lst := (list .none .none)
+  (add-student lst 20 "Salty")
+  (add-student lst 25 "Grandpa")
+  (add-student lst 30 "Someone Else")
+  st := (pop-student lst)
+  (puts st.name)
+  (delete-students lst)
+end
+
+

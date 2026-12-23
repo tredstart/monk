@@ -11,8 +11,7 @@ pub(crate) struct FnBuilder<'m, 'a> {
     pub(crate) captures: HashMap<String, Capture>,
     pub(crate) env_reg: Option<String>,
     pub(crate) subst: TypeSubst,
-    pub(crate) target_slot: String,
-    pub(crate) entry_target_slot: String,
+    pub(crate) target_slot: Option<String>,
     pub(crate) regions: HashMap<String, RegionRef>,
     pub(crate) cleanups: Vec<Cleanup>,
     pub(crate) ret_ty: Ty,
@@ -23,9 +22,8 @@ pub(crate) struct FnBuilder<'m, 'a> {
 
 impl<'m, 'a> FnBuilder<'m, 'a> {
     fn new(md: &'m mut Lowerer<'a>, subst: TypeSubst, ret_ty: Ty) -> Self {
-        let mut b = Builder::new();
-        let target_slot = b.alloc_slot(8);
-        let entry_target_slot = b.alloc_slot(8);
+        let b = Builder::new();
+        let target_slot = None;
         FnBuilder {
             md,
             b,
@@ -34,7 +32,6 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             env_reg: None,
             subst,
             target_slot,
-            entry_target_slot,
             regions: HashMap::new(),
             cleanups: Vec::new(),
             ret_ty,
@@ -187,9 +184,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 }
             }
         } else if matches!(ty, Ty::Slice(_)) {
-            let slot = self.alloc_slot(24);
-            self.copy_slice_bytes(&slot, 0, ptr, offset);
-            Ok(Val::Slice(slot))
+            let p = self.temp_ptr_offset(ptr, offset);
+            Ok(Val::Slice(p))
         } else if matches!(ty, Ty::Void) {
             Ok(Val::Void)
         } else {
@@ -276,14 +272,21 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.emit_call_raw(func, args, Some(QTy::L)).unwrap()
     }
 
+    pub(crate) fn ensure_target_slot(&mut self) -> String {
+        if self.target_slot.is_none() {
+            let slot = self.alloc_slot(8);
+            self.target_slot = Some(slot);
+        }
+        self.target_slot.clone().unwrap()
+    }
+
     pub(crate) fn target_id(&mut self) -> String {
-        let slot = self.target_slot.clone();
+        let slot = self.ensure_target_slot();
         self.load_raw_l(&slot, 0)
     }
 
     pub(crate) fn entry_target_id(&mut self) -> String {
-        let slot = self.entry_target_slot.clone();
-        self.load_raw_l(&slot, 0)
+        "%target".to_string()
     }
 
     pub(crate) fn main_arena_id(&mut self) -> String {
@@ -321,6 +324,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
 
     pub(crate) fn load_name(&mut self, name: &str) -> Result<Option<Val>, String> {
         if let Some(local) = self.lookup_local(name) {
+            if let Some(v) = local.value {
+                return Ok(Some(v));
+            }
+            if matches!(local.ty, Ty::Slice(_)) {
+                let slot = self.alloc_slot(24);
+                self.copy_slice_bytes(&slot, 0, &local.slot, 0);
+                return Ok(Some(Val::Slice(slot)));
+            }
             let v = self.load_from_ptr(&local.slot, 0, &local.ty)?;
             return Ok(Some(v));
         }
@@ -329,6 +340,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 .env_reg
                 .clone()
                 .ok_or_else(|| format!("capture `{name}` used without closure environment"))?;
+            if matches!(cap.ty, Ty::Slice(_)) {
+                let slot = self.alloc_slot(24);
+                self.copy_slice_bytes(&slot, 0, &env, cap.offset);
+                return Ok(Some(Val::Slice(slot)));
+            }
             let v = self.load_from_ptr(&env, cap.offset, &cap.ty)?;
             return Ok(Some(v));
         }
@@ -417,6 +433,24 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         Ok(())
     }
 
+    pub(crate) fn write_bytes_to_handle(
+        &mut self,
+        handle: &str,
+        offset: u64,
+        src: &str,
+        size: u64,
+    ) {
+        let h = self.ptr_reg(handle);
+        let s = self.ptr_reg(src);
+        let args = vec![
+            format!("l {h}"),
+            format!("l {offset}"),
+            format!("l {s}"),
+            format!("l {size}"),
+        ];
+        self.call_void("$bamm_handle_write", &args);
+    }
+
     pub(crate) fn result_slot_for(&mut self, ty: &Ty) -> String {
         let lay = self.md.value_layout(ty);
         self.alloc_slot(lay.size)
@@ -432,6 +466,20 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
 
     pub(crate) fn lower_block(&mut self, block: &Block, result_ty: &Ty) -> Result<Val, String> {
         self.push_scope();
+        let result = self.lower_block_contents(block, result_ty);
+        self.pop_scope();
+        result
+    }
+
+    pub(crate) fn lower_block_in_place(
+        &mut self,
+        block: &Block,
+        result_ty: &Ty,
+    ) -> Result<Val, String> {
+        self.lower_block_contents(block, result_ty)
+    }
+
+    fn lower_block_contents(&mut self, block: &Block, result_ty: &Ty) -> Result<Val, String> {
         let mut result = Val::Void;
         let mut terminated = false;
         for (index, stmt) in block.stmts.iter().enumerate() {
@@ -451,28 +499,62 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         if block.stmts.is_empty() {
             result = Val::Void;
         }
-        self.pop_scope();
         let _ = terminated;
         Ok(result)
+    }
+
+    fn lower_binding(
+        &mut self,
+        name: &str,
+        value: &Expr,
+        mutable: bool,
+        span: Span,
+    ) -> Result<(), String> {
+        let ty = self.binding_ty(span)?;
+        let val = self.lower_expr(value)?;
+        let val = self.coerce_to(val, &self.expr_ty(value.span)?, &ty)?;
+        if !mutable {
+            self.bind_local(
+                name,
+                Local {
+                    slot: String::new(),
+                    value: Some(val),
+                    ty,
+                },
+            );
+            return Ok(());
+        }
+        let lay = self.md.value_layout(&ty);
+        let slot = self.alloc_slot(lay.size);
+        self.store_to_ptr(&slot, 0, &ty, &val)?;
+        self.bind_local(
+            name,
+            Local {
+                slot,
+                value: None,
+                ty,
+            },
+        );
+        Ok(())
     }
 
     pub(crate) fn lower_stmt(&mut self, stmt: &Stmt, tail_ty: Option<&Ty>) -> Result<Val, String> {
         match &stmt.kind {
             StmtKind::Let {
                 name,
-                mutable: _,
+                mutable,
                 value,
             } => {
-                let ty = self.binding_ty(stmt.span)?;
-                let val = self.lower_expr(value)?;
-                let val = self.coerce_to(val, &self.expr_ty(value.span)?, &ty)?;
-                let lay = self.md.value_layout(&ty);
-                let slot = self.alloc_slot(lay.size);
-                self.store_to_ptr(&slot, 0, &ty, &val)?;
-                self.bind_local(name, Local { slot, ty });
+                self.lower_binding(name, value, *mutable, stmt.span)?;
                 Ok(Val::Void)
             }
             StmtKind::Assign { target, value } => {
+                if let ExprKind::Name(name) = &target.kind {
+                    if self.md.checked.binding_types.contains_key(&stmt.span) {
+                        self.lower_binding(name, value, false, stmt.span)?;
+                        return Ok(Val::Void);
+                    }
+                }
                 self.lower_assign(target, value)?;
                 Ok(Val::Void)
             }
@@ -494,14 +576,25 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
     }
 
+    fn local_slot(&self, local: &Local) -> Option<String> {
+        if local.value.is_none() {
+            Some(local.slot.clone())
+        } else {
+            None
+        }
+    }
+
     fn lower_assign(&mut self, target: &Expr, value: &Expr) -> Result<(), String> {
         match &target.kind {
             ExprKind::Name(name) => {
                 if let Some(local) = self.lookup_local(name) {
+                    let Some(slot) = self.local_slot(&local) else {
+                        return Err(format!("cannot assign to immutable `{name}`"));
+                    };
                     let val = self.lower_expr(value)?;
                     let vt = self.expr_ty(value.span)?;
                     let val = self.coerce_to(val, &vt, &local.ty)?;
-                    return self.store_to_ptr(&local.slot, 0, &local.ty, &val);
+                    return self.store_to_ptr(&slot, 0, &local.ty, &val);
                 }
                 if let Some(cap) = self.lookup_capture(name) {
                     let env = self.env_reg.clone().ok_or_else(|| {
@@ -515,16 +608,50 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 Err(format!("cannot assign to `{name}`: not a local"))
             }
             ExprKind::Field { target: base, name } => {
-                let base_ty = self.expr_ty(base.span)?;
+                let mut base_ty = self.expr_ty(base.span)?;
+                let base_val = self.lower_expr(base)?;
+                let mut handle = self.ptr_reg(base_val.str());
+                let mut end_label: Option<String> = None;
+                loop {
+                    let Ty::Option(inner) = base_ty.clone() else {
+                        break;
+                    };
+                    let info = self
+                        .md
+                        .agg_info(&base_ty)
+                        .ok_or_else(|| format!("missing option layout for {base_ty}"))?;
+                    let tag_val =
+                        self.read_from_handle(&handle, info.tag_offset, &Ty::Int(Int::U32))?;
+                    let tag_w = self.ensure_word(&tag_val);
+                    let is_some = self.b.temp();
+                    self.b.emit(format!("{is_some} =w ceqw {tag_w}, 1"));
+                    let proceed = self.b.label("assign_some");
+                    let end = match &end_label {
+                        Some(label) => label.clone(),
+                        None => {
+                            let label = self.b.label("assign_end");
+                            end_label = Some(label.clone());
+                            label
+                        }
+                    };
+                    self.b.branch(&is_some, &proceed, &end);
+                    self.b.start_label(&proceed);
+                    let payload = self.read_from_handle(&handle, info.payload_offset, &inner)?;
+                    handle = self.ptr_reg(payload.str());
+                    base_ty = *inner;
+                }
                 let (offset, field_ty) = self
                     .md
                     .field_type_offset(&base_ty, name)
                     .ok_or_else(|| format!("no field `{name}` on {base_ty}"))?;
-                let handle = self.lower_expr(base)?;
                 let val = self.lower_expr(value)?;
                 let vt = self.expr_ty(value.span)?;
                 let val = self.coerce_to(val, &vt, &field_ty)?;
-                self.write_to_handle(handle.str(), offset, &field_ty, &val)
+                self.write_to_handle(&handle, offset, &field_ty, &val)?;
+                if let Some(end) = end_label {
+                    self.b.start_label(&end);
+                }
+                Ok(())
             }
             ExprKind::Index {
                 target: slice_expr,
@@ -583,6 +710,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             Some(q) => format!("{} ", q.as_str()),
             None => String::new(),
         };
+        let mut b = self.b;
+        if let Some(slot) = self.target_slot {
+            b.lines
+                .insert(0, format!("  storel %target, {slot}"));
+        }
         let mut out = String::new();
         out.push_str(&format!(
             "function {}{}({}) {{\n",
@@ -590,7 +722,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             symbol,
             params.join(", ")
         ));
-        out.push_str(&self.b.finish());
+        out.push_str(&b.finish());
         out.push_str("}\n");
         out
     }
@@ -706,8 +838,6 @@ impl<'a> Lowerer<'a> {
         let mut fb = FnBuilder::new(self, TypeSubst::default(), Ty::Void);
         let target = "%target".to_string();
         let param_defs = vec![format!("l {target}")];
-        fb.b.emit(format!("storel {target}, {}", fb.target_slot));
-        fb.b.emit(format!("storel {target}, {}", fb.entry_target_slot));
         for item in items {
             let ItemKind::Let { name, value } = item.kind else {
                 continue;
@@ -786,25 +916,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         let target = "%target".to_string();
         param_defs.push(format!("l {target}"));
-        self.b
-            .emit(format!("storel {target}, {}", self.target_slot));
-        self.b
-            .emit(format!("storel {target}, {}", self.entry_target_slot));
         for p in params {
-            let (def, val) = self.add_param(&p.name, &p.ty)?;
+            let def = self.add_param(&p.name, &p.ty)?;
             param_defs.push(def);
-            let slot = self
-                .lookup_local(&p.name)
-                .ok_or_else(|| format!("param `{}` not bound", p.name))?
-                .slot;
-            self.store_to_ptr(&slot, 0, &p.ty, &val)?;
         }
         Ok(())
     }
 
-    fn add_param(&mut self, name: &str, ty: &Ty) -> Result<(String, Val), String> {
-        let lay = self.md.value_layout(ty);
-        let slot = self.alloc_slot(lay.size);
+    fn add_param(&mut self, name: &str, ty: &Ty) -> Result<String, String> {
         let pname = self.b.temp();
         let (def, val) = if let Some(q) = scalar_qty(ty) {
             (
@@ -816,19 +935,15 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         } else {
             (format!("l {pname}"), Val::Long(pname.clone()))
         };
-        if matches!(ty, Ty::Slice(_)) {
-            self.copy_slice_bytes(&slot, 0, &pname, 0);
-        } else {
-            self.store_to_ptr(&slot, 0, ty, &val)?;
-        }
         self.bind_local(
             name,
             Local {
-                slot,
+                slot: String::new(),
+                value: Some(val),
                 ty: ty.clone(),
             },
         );
-        Ok((def, val))
+        Ok(def)
     }
 
     pub(crate) fn emit_early_return(&mut self, result: &Val) -> Result<(), String> {

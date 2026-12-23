@@ -140,4 +140,7 @@ size_t bamm_slice_len(const bamm_slice *s);
 void *bamm_slice_at(const bamm_slice *s, size_t elem_size, size_t index);
 void bamm_slice_copy(const bamm_slice *dst, const bamm_slice *src, size_t elem_size);
 
+// Print a byte slice followed by a newline to stdout.
+void bamm_puts(const bamm_slice *s);
+
 #endif // BAMM_H
