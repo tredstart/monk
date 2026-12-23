@@ -30,6 +30,11 @@ extern char **bamm_argv;
 
 void bamm_init(int argc, char **argv);
 
+// Process arguments captured by bamm_init. Exposed through accessors because
+// Monk FFI binds functions, not foreign global variables.
+int bamm_get_argc(void);
+const char *bamm_get_argv(int index);
+
 // Returns 1 when no unclosed arena/subarena/using context, leaked named arena,
 // or orphaned owning storage was found before cleanup; 0 otherwise.
 // Shutdown still releases everything, then verifies all internal maps are gone.
@@ -135,6 +140,8 @@ void bamm_invalidate(bamm_handle h);
 
 // Covers the whole backing allocation (length = size / elem_size).
 void bamm_slice_all(bamm_handle storage, size_t elem_size, bamm_slice *out);
+// Copy a byte slice into `dest` with a trailing NUL and return the pointer.
+void *bamm_slice_cstr(const bamm_slice *s, bamm_arena_id dest);
 void bamm_slice_sub(const bamm_slice *s, size_t start, size_t end, bamm_slice *out);
 size_t bamm_slice_len(const bamm_slice *s);
 void *bamm_slice_at(const bamm_slice *s, size_t elem_size, size_t index);

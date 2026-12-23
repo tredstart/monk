@@ -1,5 +1,5 @@
-import json/value
-import io
+value = import "json/value"
+io = import "io"
 
 indent-width = 2
 

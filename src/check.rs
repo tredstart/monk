@@ -21,10 +21,19 @@ pub fn check_typed(program: &Program) -> Result<Checked, Vec<Error>> {
 pub struct Checked {
     pub types: HashMap<String, TypeDef>,
     pub values: HashMap<String, ValueDef>,
+    pub externs: HashMap<String, ExternDef>,
     pub expr_types: HashMap<Span, Ty>,
     pub binding_types: HashMap<Span, Ty>,
     pub pattern_types: HashMap<Span, Ty>,
     pub calls: HashMap<Span, CallInfo>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternDef {
+    pub symbol: String,
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    pub module: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +44,7 @@ pub enum Ty {
     Int(Int),
     IntLit,
     Float(Float),
+    Ptr,
     Slice(Box<Ty>),
     Option(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
@@ -92,6 +102,7 @@ impl fmt::Display for Ty {
             Ty::IntLit => write!(f, "integer literal"),
             Ty::Float(Float::F32) => write!(f, "f32"),
             Ty::Float(Float::F64) => write!(f, "f64"),
+            Ty::Ptr => write!(f, "ptr"),
             Ty::Slice(item) => write!(f, "[]{item}"),
             Ty::Option(item) => write!(f, "(option {item})"),
             Ty::Result(ok, err) => write!(f, "(result {ok} {err})"),
@@ -349,6 +360,10 @@ struct Checker<'a> {
     infer: Infer,
     types: HashMap<String, TypeDef>,
     values: HashMap<String, ValueDef>,
+    externs: HashMap<String, ExternDef>,
+    ffi_modules: HashSet<String>,
+    current_module: String,
+    allow_ptr: bool,
     modules: HashMap<String, String>,
     scopes: Vec<HashMap<String, Var>>,
     errors: Vec<Error>,
@@ -386,6 +401,10 @@ impl<'a> Checker<'a> {
             infer: Infer::default(),
             types: HashMap::new(),
             values: HashMap::new(),
+            externs: HashMap::new(),
+            ffi_modules: HashSet::new(),
+            current_module: "$entry".to_string(),
+            allow_ptr: false,
             modules: HashMap::new(),
             scopes: Vec::new(),
             errors: Vec::new(),
@@ -461,7 +480,7 @@ impl<'a> Checker<'a> {
             }
         }
         match (&a, &b) {
-            (Ty::Void, Ty::Void) | (Ty::Bool, Ty::Bool) => true,
+            (Ty::Void, Ty::Void) | (Ty::Bool, Ty::Bool) | (Ty::Ptr, Ty::Ptr) => true,
             (Ty::Int(left), Ty::Int(right)) => left == right,
             (Ty::IntLit, Ty::Int(_)) | (Ty::Int(_), Ty::IntLit) => true,
             (Ty::IntLit, Ty::Float(_)) | (Ty::Float(_), Ty::IntLit) => true,
@@ -573,6 +592,7 @@ impl<'a> Checker<'a> {
     fn run(mut self) -> (Vec<Error>, Checked) {
         let pending = self.collect_types();
         self.resolve_types(pending);
+        self.collect_externs();
         self.collect_values();
         self.scan_regions();
         self.report = false;
@@ -600,6 +620,7 @@ impl<'a> Checker<'a> {
         let mut checked = self.checked;
         checked.types = self.types;
         checked.values = self.values;
+        checked.externs = self.externs;
         (errors, checked)
     }
 
@@ -706,7 +727,9 @@ impl<'a> Checker<'a> {
         for index in 0..self.program.items.len() {
             let item = self.program.items[index].clone();
             match item.kind {
-                ItemKind::Import(path) => self.add_module(&path, item.span),
+                ItemKind::Import { path, alias } => {
+                    self.add_module(&path, &alias, item.span)
+                }
                 ItemKind::Type { head, body } => {
                     self.declare_type(&head, item.span);
                     pending.push(PendingType {
@@ -737,8 +760,8 @@ impl<'a> Checker<'a> {
         pending
     }
 
-    fn add_module(&mut self, path: &str, span: Span) {
-        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+    fn add_module(&mut self, path: &str, alias: &str, span: Span) {
+        let name = alias.to_string();
         if self.modules.contains_key(&name) {
             self.error(span, format!("module `{name}` is already imported"));
         }
@@ -752,6 +775,10 @@ impl<'a> Checker<'a> {
     }
 
     fn declare_type(&mut self, head: &TypeHead, span: Span) {
+        if head.name == "ptr" {
+            self.error(span, "`ptr` is reserved and cannot be declared as a type");
+            return;
+        }
         if builtin_type_name(&head.name) {
             self.error(
                 span,
@@ -862,6 +889,13 @@ impl<'a> Checker<'a> {
         if params.iter().any(|param| param == name) {
             return Ty::Param(name.to_string());
         }
+        if name == "ptr" {
+            if self.allow_ptr {
+                return Ty::Ptr;
+            }
+            self.error(span, "`ptr` is only allowed in extern function signatures");
+            return Ty::Unknown;
+        }
         if let Some(ty) = primitive_type(name) {
             return ty;
         }
@@ -944,11 +978,165 @@ impl<'a> Checker<'a> {
         Ty::Unknown
     }
 
+    fn collect_externs(&mut self) {
+        for index in 0..self.program.items.len() {
+            let item = self.program.items[index].clone();
+            let ItemKind::Extern {
+                name,
+                symbol,
+                params,
+            } = item.kind
+            else {
+                continue;
+            };
+            if symbol.is_empty() {
+                self.error(item.span, "extern symbol cannot be empty");
+            }
+            if self.externs.contains_key(&name) {
+                self.error(item.span, format!("duplicate extern `{name}`"));
+                continue;
+            }
+            if self.types.contains_key(&name) {
+                self.error(
+                    item.span,
+                    format!("`{name}` is already declared as a type, not an extern function"),
+                );
+                continue;
+            }
+            let mut seen_params = HashSet::new();
+            for param in &params {
+                if !seen_params.insert(param.name.as_str()) {
+                    self.error(param.span, format!("duplicate parameter `{}`", param.name));
+                }
+                if param.consume {
+                    self.error(
+                        param.span,
+                        format!("extern parameter `{}` cannot be consumed", param.name),
+                    );
+                }
+            }
+            let mut param_tys = vec![Ty::Unknown; params.len()];
+            let mut ret_ty = Ty::Unknown;
+            if item.annotations.len() == params.len() + 1 {
+                self.allow_ptr = true;
+                for (index, annotation) in item.annotations[..params.len()].iter().enumerate() {
+                    param_tys[index] = self.resolve_type(annotation, &[]);
+                }
+                ret_ty = self.resolve_type(&item.annotations[params.len()], &[]);
+                self.allow_ptr = false;
+            } else {
+                self.error(
+                    item.span,
+                    format!(
+                        "extern `{name}` expects {} parameter types and a return type, found {} annotations",
+                        params.len(),
+                        item.annotations.len()
+                    ),
+                );
+            }
+            for index in 0..param_tys.len() {
+                let ty = param_tys[index].clone();
+                let mut stack = Vec::new();
+                if !self.extern_abi_type(&ty, false, item.span, &mut stack) {
+                    self.error(
+                        item.span,
+                        format!(
+                            "extern `{name}` parameter {} type {ty} is not C ABI compatible",
+                            index + 1
+                        ),
+                    );
+                }
+                if matches!(self.resolved(&ty), Ty::Void) {
+                    self.error(
+                        item.span,
+                        format!("extern `{name}` parameter {} cannot be void", index + 1),
+                    );
+                }
+            }
+            let mut stack = Vec::new();
+            if !self.extern_abi_type(&ret_ty, true, item.span, &mut stack) {
+                self.error(
+                    item.span,
+                    format!("extern `{name}` return type {ret_ty} is not C ABI compatible"),
+                );
+            }
+            let module = item.module.clone().unwrap_or_else(|| "$entry".to_string());
+            self.ffi_modules.insert(module.clone());
+            self.externs.insert(
+                name,
+                ExternDef {
+                    symbol,
+                    params: param_tys,
+                    ret: ret_ty,
+                    module,
+                },
+            );
+        }
+    }
+
+    fn extern_abi_type(
+        &self,
+        ty: &Ty,
+        allow_void: bool,
+        _span: Span,
+        stack: &mut Vec<String>,
+    ) -> bool {
+        match ty {
+            Ty::Bool | Ty::Int(_) | Ty::IntLit | Ty::Float(_) | Ty::Ptr => true,
+            Ty::Void => allow_void,
+            Ty::Named(name, args) => {
+                let Some(def) = self.types.get(name) else {
+                    return false;
+                };
+                if def.owning {
+                    return false;
+                }
+                let TypeShape::Product(fields) = &def.shape else {
+                    return false;
+                };
+                if fields.is_empty() {
+                    return false;
+                }
+                let key = format!("{name}:{ty}");
+                if stack.contains(&key) {
+                    return false;
+                }
+                stack.push(key);
+                let subst = subst_for(&def.params, args);
+                let ok = fields.iter().all(|(_, field_ty)| {
+                    let field_ty = substitute(field_ty, &subst);
+                    if matches!(field_ty, Ty::Ptr) {
+                        return false;
+                    }
+                    self.extern_abi_type(&field_ty, false, _span, stack)
+                });
+                stack.pop();
+                ok
+            }
+            Ty::Unknown
+            | Ty::Param(_)
+            | Ty::Generic(_)
+            | Ty::Infer(_)
+            | Ty::Slice(_)
+            | Ty::Option(_)
+            | Ty::Result(..)
+            | Ty::Fn(..)
+            | Ty::Closure(..) => false,
+        }
+    }
+
     fn collect_values(&mut self) {
         for index in 0..self.program.items.len() {
             let item = self.program.items[index].clone();
             match item.kind {
                 ItemKind::Let { name, .. } => {
+                    if self.externs.contains_key(&name) {
+                        self.error(
+                            item.span,
+                            format!("`{name}` is already declared as an extern function"),
+                        );
+                        continue;
+                    }
                     if self.values.contains_key(&name) {
                         self.error(item.span, format!("`{name}` is already defined"));
                         continue;
@@ -962,6 +1150,13 @@ impl<'a> Checker<'a> {
                     );
                 }
                 ItemKind::Fn { name, params, .. } => {
+                    if self.externs.contains_key(&name) {
+                        self.error(
+                            item.span,
+                            format!("`{name}` is already declared as an extern function"),
+                        );
+                        continue;
+                    }
                     if self.values.contains_key(&name) {
                         self.error(item.span, format!("`{name}` is already defined"));
                         continue;
@@ -989,6 +1184,7 @@ impl<'a> Checker<'a> {
             };
             self.infer = Infer::default();
             self.value_regions.clear();
+            self.current_module = item.module.clone().unwrap_or_else(|| "$entry".to_string());
             if self.report {
                 self.clear_typed();
             }
@@ -1014,6 +1210,12 @@ impl<'a> Checker<'a> {
             } else {
                 self.resolved(&expected)
             };
+            if has_ptr(&self.resolved(&ty)) {
+                self.error(
+                    item.span,
+                    format!("`ptr` cannot be stored in top-level value `{name}`"),
+                );
+            }
             let (mut generalized, vars) = self.generalize_with_vars(&[ty]);
             let ty = generalized.remove(0);
             self.finish_typed(&vars);
@@ -1169,6 +1371,7 @@ impl<'a> Checker<'a> {
             self.local_types.clear();
             self.generalized.clear();
             self.value_regions.clear();
+            self.current_module = item.module.clone().unwrap_or_else(|| "$entry".to_string());
             if self.report {
                 self.clear_typed();
             }
@@ -1196,6 +1399,25 @@ impl<'a> Checker<'a> {
                         );
                     } else {
                         self.error(body.span, format!("expected {}, found {ret}", sig.ret));
+                    }
+                }
+            }
+            let resolved_ret = self.resolved(&sig.ret);
+            if has_ptr(&resolved_ret) {
+                self.error(
+                    body.span,
+                    format!("function `{name}` cannot use `ptr` in its signature"),
+                );
+            }
+            for (index, param_ty) in sig.params.iter().enumerate() {
+                if let ParamTy::Value(ty) = param_ty {
+                    let resolved = self.resolved(ty);
+                    if has_ptr(&resolved) {
+                        let span = params.get(index).map_or(body.span, |param| param.span);
+                        self.error(
+                            span,
+                            format!("function `{name}` cannot use `ptr` in its signature"),
+                        );
                     }
                 }
             }
@@ -1511,6 +1733,20 @@ impl<'a> Checker<'a> {
         } else {
             self.resolved(&expected_ty)
         };
+        let ty = self.resolved(&ty);
+        if has_ptr(&ty) {
+            if ty != Ty::Ptr {
+                self.error(
+                    value.span,
+                    "`ptr` cannot be stored inside a container, composite, or function type",
+                );
+            } else if !expr_fresh_ptr(value) {
+                self.error(
+                    value.span,
+                    "`ptr` values cannot be aliased; bind directly from an extern call, `cstr`, or `null`",
+                );
+            }
+        }
         let region = self.last_region;
         let home = self.current_region();
         self.ensure_store_outlives(value, &ty, home, None, "binding");
@@ -1596,6 +1832,20 @@ impl<'a> Checker<'a> {
                     self.error(target.span, "cannot assign to an immutable binding");
                 }
                 let value_ty = self.expr(value, &ty);
+                let value_ptr_ty = self.resolved(&value_ty);
+                if has_ptr(&value_ptr_ty) {
+                    if value_ptr_ty != Ty::Ptr {
+                        self.error(
+                            value.span,
+                            "`ptr` cannot be stored inside a container, composite, or function type",
+                        );
+                    } else if !expr_fresh_ptr(value) {
+                        self.error(
+                            value.span,
+                            "`ptr` values cannot be aliased; assign directly from an extern call, `cstr`, or `null`",
+                        );
+                    }
+                }
                 self.mark_aliased(value, &value_ty);
                 let region = self.last_region;
                 let creator = creates_value(value);
@@ -2129,6 +2379,10 @@ impl<'a> Checker<'a> {
                 self.last_region = self.current_region();
                 Ty::Bool
             }
+            ExprKind::Null => {
+                self.last_region = self.current_region();
+                Ty::Ptr
+            }
             ExprKind::Name(name) => self.name_expr(name, expr.span),
             ExprKind::Field { target, name } => {
                 let ty = self.expr(target, &Ty::Unknown);
@@ -2143,6 +2397,9 @@ impl<'a> Checker<'a> {
                 ty
             }
             ExprKind::Call { callee, args } => self.call(callee, args, expected, expr.span),
+            ExprKind::ExternCall { name, args } => {
+                self.extern_call(name, args, expr.span)
+            }
             ExprKind::Index { target, index } => {
                 let ty = self.expr(target, &Ty::Unknown);
                 let region = self.last_region;
@@ -2169,7 +2426,16 @@ impl<'a> Checker<'a> {
             ExprKind::Region { name, body } => self.region_expr(name, body, expr.span),
             ExprKind::Subregion { name, body } => self.subregion_expr(name, body, expr.span),
             ExprKind::Using { target, body } => self.using_expr(target, body),
-            ExprKind::Fn { params, body } => self.closure_expr(params, body, expected),
+            ExprKind::Fn { params, body } => {
+                let ty = self.closure_expr(params, body, expected);
+                if has_ptr(&self.resolved(&ty)) {
+                    self.error(
+                        expr.span,
+                        "`ptr` cannot appear in a function or closure type",
+                    );
+                }
+                ty
+            }
             ExprKind::Type(_) => {
                 self.error(expr.span, "a type is not a value");
                 self.last_region = self.current_region();
@@ -3311,6 +3577,7 @@ impl<'a> Checker<'a> {
             | ExprKind::Str(_)
             | ExprKind::Char(_)
             | ExprKind::Bool(_)
+            | ExprKind::Null
             | ExprKind::Name(_)
             | ExprKind::Type(_)
             | ExprKind::Fail => {}
@@ -3332,6 +3599,11 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Call { callee, args } => {
                 self.scan_expr_regions(callee, active);
+                for arg in args {
+                    self.scan_expr_regions(arg, active);
+                }
+            }
+            ExprKind::ExternCall { args, .. } => {
                 for arg in args {
                     self.scan_expr_regions(arg, active);
                 }
@@ -3867,6 +4139,12 @@ impl<'a> Checker<'a> {
 
     fn check_initializer_value(&mut self, value: &Expr, ty: &Ty) {
         let actual = self.expr(value, ty);
+        if has_ptr(&self.resolved(&actual)) {
+            self.error(
+                value.span,
+                "`ptr` cannot be stored in a field or initializer",
+            );
+        }
         self.mark_aliased(value, &actual);
         self.typed_handle_value(value, ty);
         let dest = self.current_region();
@@ -4652,8 +4930,81 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn ffi_intrinsic(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
+        let bytes = Ty::Slice(Box::new(Ty::Int(Int::U8)));
+        if !self.ffi_modules.contains(&self.current_module) {
+            self.error(
+                span,
+                format!(
+                    "`{name}` is only allowed in a module that declares extern functions"
+                ),
+            );
+            for arg in args {
+                self.expr(arg, &Ty::Unknown);
+            }
+            self.last_region = self.current_region();
+            return if name == "cstr" { Ty::Ptr } else { bytes };
+        }
+        match name {
+            "cstr" => {
+                if self.check_arity("cstr", args, 1, span) {
+                    self.expr(&args[0], &bytes);
+                }
+                self.last_region = self.current_region();
+                Ty::Ptr
+            }
+            "ffi-copy" => {
+                if self.check_arity("ffi-copy", args, 2, span) {
+                    self.expr(&args[0], &Ty::Ptr);
+                    self.expr(&args[1], &Ty::Int(Int::U64));
+                }
+                self.last_region = self.current_region();
+                bytes
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn extern_call(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
+        let Some(def) = self.externs.get(name).cloned() else {
+            self.error(span, format!("unknown extern `{name}`"));
+            for arg in args {
+                self.expr(arg, &Ty::Unknown);
+            }
+            self.last_region = self.current_region();
+            return Ty::Unknown;
+        };
+        if args.len() != def.params.len() {
+            self.error(
+                span,
+                format!(
+                    "extern `{}` takes {} arguments, not {}",
+                    def.symbol,
+                    def.params.len(),
+                    args.len()
+                ),
+            );
+            for arg in args {
+                self.expr(arg, &Ty::Unknown);
+            }
+            self.last_region = self.current_region();
+            return def.ret;
+        }
+        for (arg, param) in args.iter().zip(&def.params) {
+            self.expr(arg, param);
+        }
+        self.last_region = self.current_region();
+        def.ret
+    }
+
     fn call(&mut self, callee: &Expr, args: &[Expr], _expected: &Ty, span: Span) -> Ty {
         if let ExprKind::Name(name) = &callee.kind {
+            if name == "cstr" || name == "ffi-copy" {
+                return self.ffi_intrinsic(name, args, span);
+            }
+            if self.externs.contains_key(name) {
+                return self.extern_call(name, args, span);
+            }
             if let Some(ty) = self.special_form(name, args, span) {
                 return ty;
             }
@@ -4787,7 +5138,13 @@ impl<'a> Checker<'a> {
             if let ParamTy::Value(ty) = param {
                 let substituted = substitute(ty, &subst);
                 let expected = self.instantiate_generic(&substituted, &mut generics);
-                self.expr(arg, &expected);
+                let actual = self.expr(arg, &expected);
+                if has_ptr(&self.resolved(&actual)) {
+                    self.error(
+                        arg.span,
+                        "`ptr` can only be passed to extern functions",
+                    );
+                }
                 self.typed_handle_value(arg, &expected);
                 value_params.push(expected);
             }
@@ -4901,7 +5258,13 @@ impl<'a> Checker<'a> {
                 return ret;
             }
             for (param, arg) in params.iter().zip(args) {
-                self.expr(arg, param);
+                let actual = self.expr(arg, param);
+                if has_ptr(&self.resolved(&actual)) {
+                    self.error(
+                        arg.span,
+                        "`ptr` can only be passed to extern functions",
+                    );
+                }
             }
             self.last_region = caller_region;
             let ret = self.resolved(&ret);
@@ -5039,6 +5402,12 @@ impl<'a> Checker<'a> {
             (None, _) => self.error(span, format!("variant `.{name}` has no payload")),
             (Some(ty), 1) => {
                 let actual = self.expr(&payload[0], ty);
+                if has_ptr(&self.resolved(&actual)) {
+                    self.error(
+                        payload[0].span,
+                        "`ptr` cannot be stored in a variant payload",
+                    );
+                }
                 self.mark_aliased(&payload[0], &actual);
                 let dest = self.current_region();
                 self.ensure_store_outlives(
@@ -5088,6 +5457,9 @@ impl<'a> Checker<'a> {
         for ((_, field_ty), arg) in fields.iter().zip(args) {
             let expected = substitute(field_ty, &subst);
             let actual = self.expr(arg, &expected);
+            if has_ptr(&self.resolved(&actual)) {
+                self.error(arg.span, "`ptr` cannot be stored in a product field");
+            }
             self.mark_aliased(arg, &actual);
             let dest = self.current_region();
             self.ensure_store_outlives(arg, &actual, dest, None, "constructor field");
@@ -5135,6 +5507,29 @@ fn lvalue_root(expr: &Expr) -> Option<String> {
         | ExprKind::Index { target, .. }
         | ExprKind::Slice { target, .. } => lvalue_root(target),
         _ => None,
+    }
+}
+
+fn has_ptr(ty: &Ty) -> bool {
+    match ty {
+        Ty::Ptr => true,
+        Ty::Slice(item) | Ty::Option(item) => has_ptr(item),
+        Ty::Result(ok, err) => has_ptr(ok) || has_ptr(err),
+        Ty::Named(_, args) => args.iter().any(has_ptr),
+        Ty::Fn(params, ret) | Ty::Closure(params, ret) => {
+            params.iter().any(has_ptr) || has_ptr(ret)
+        }
+        _ => false,
+    }
+}
+
+fn expr_fresh_ptr(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Null | ExprKind::ExternCall { .. } => true,
+        ExprKind::Call { callee, .. } => {
+            matches!(&callee.kind, ExprKind::Name(name) if name == "cstr")
+        }
+        _ => false,
     }
 }
 

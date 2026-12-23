@@ -694,6 +694,15 @@ int bamm_leak_check(bamm_stats *out) {
     return leak ? 0 : 1;
 }
 
+int bamm_get_argc(void) {
+    return bamm_argc;
+}
+
+const char *bamm_get_argv(int index) {
+    if (index < 0 || index >= bamm_argc) return NULL;
+    return bamm_argv[index];
+}
+
 int bamm_shutdown(void) {
     require_init();
     int clean = bamm_leak_check(NULL);
@@ -1008,6 +1017,19 @@ void bamm_slice_all(bamm_handle storage, size_t elem_size, bamm_slice *out) {
     out->storage = storage;
     out->offset = 0;
     out->len = e->size / elem_size;
+}
+
+void *bamm_slice_cstr(const bamm_slice *s, bamm_arena_id dest) {
+    require_init();
+    if (!s) bamm_panic("slice_cstr: null slice");
+    slice_validate(s, 1, "slice_cstr");
+    size_t len = s->len;
+    bamm_handle h = bamm_alloc_in(dest, len + 1, 1);
+    char *out = bamm_handle_at(h, 0, len + 1);
+    const char *src = bamm_handle_at(s->storage, s->offset, len);
+    if (len) memcpy(out, src, len);
+    out[len] = '\0';
+    return out;
 }
 
 void bamm_slice_sub(const bamm_slice *s, size_t start, size_t end,

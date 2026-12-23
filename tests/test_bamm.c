@@ -629,6 +629,16 @@ static void test_slices_and_bytes(void) {
     CHECK(bamm_slice_len(&zb) == 0);
     bamm_invalidate(zarr);
 
+    bamm_arena_id cstr_scope = bamm_arena_open("slice-cstr");
+    bamm_handle word = bamm_alloc(3, 1);
+    bamm_handle_write(word, 0, "abc", 3);
+    bamm_slice ws;
+    bamm_slice_all(word, 1, &ws);
+    char *cstr = bamm_slice_cstr(&ws, cstr_scope);
+    CHECK(strcmp(cstr, "abc") == 0);
+    bamm_invalidate(word);
+    bamm_arena_close(cstr_scope);
+
     bamm_arena_id a = bamm_arena_open("slice-scope");
     bamm_handle scoped = bamm_alloc(8, 4);
     bamm_slice sb;
@@ -727,6 +737,10 @@ int main(int argc, char **argv) {
     bamm_init(argc, argv);
     CHECK(bamm_argc == argc);
     CHECK(bamm_argv == argv);
+    CHECK(bamm_get_argc() == argc);
+    CHECK(bamm_get_argv(0) == argv[0]);
+    CHECK(bamm_get_argv(-1) == NULL);
+    CHECK(bamm_get_argv(argc) == NULL);
     bamm_stats baseline;
     bamm_stats_get(&baseline);
     CHECK(baseline.live_arenas == 1);

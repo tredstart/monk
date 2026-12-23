@@ -1,4 +1,4 @@
-import json/value
+value = import "json/value"
 
 enum token-kind =
     eof

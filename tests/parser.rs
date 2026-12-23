@@ -22,7 +22,7 @@ fn item<'a>(program: &'a monk::Program, name: &str) -> &'a ItemKind {
                 head: monk::TypeHead { name: item, .. },
                 ..
             } => item == name,
-            ItemKind::Import(_) => false,
+            ItemKind::Import { .. } | ItemKind::Extern { .. } => false,
         })
         .unwrap()
 }
@@ -381,4 +381,39 @@ fn rejects_malformed_slice_and_list_syntax() {
 fn missing_end_reports_a_parse_error() {
     let error = parse("f =\n    1\n").unwrap_err();
     assert_eq!(error.span.line, 3);
+}
+
+
+#[test]
+fn parses_extern_declarations_and_null() {
+    let program = parse(
+        "--@ ptr i32\nextern c-puts s = \"puts\"\n\nf =\n    p := null\n    (c-puts p)\nend\n",
+    )
+    .unwrap();
+    let ItemKind::Extern {
+        name,
+        symbol,
+        params,
+    } = &program.items[0].kind
+    else {
+        panic!("expected extern");
+    };
+    assert_eq!(name, "c-puts");
+    assert_eq!(symbol, "puts");
+    assert_eq!(params.len(), 1);
+    assert_eq!(params[0].name, "s");
+    let ItemKind::Fn { body, .. } = &program.items[1].kind else {
+        panic!("expected function");
+    };
+    let StmtKind::Let { value, .. } = &body.stmts[0].kind else {
+        panic!("expected binding");
+    };
+    assert!(matches!(value.kind, ExprKind::Null));
+    let StmtKind::Expr(expr) = &body.stmts[1].kind else {
+        panic!("expected call");
+    };
+    let ExprKind::Call { callee, .. } = &expr.kind else {
+        panic!("expected call");
+    };
+    assert!(matches!(&callee.kind, ExprKind::Name(name) if name == "c-puts"));
 }

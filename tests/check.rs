@@ -2429,14 +2429,14 @@ end
 fn rejects_unresolved_types_after_inference() {
     assert_err(
         r#"
-import io
+io = import "io"
 x = (io.write 1 "hi")
 "#,
         "add an annotation",
     );
     assert_err(
         r#"
-import io
+io = import "io"
 --@ i32
 x = (io.write 1 "hi")
 "#,
@@ -2444,14 +2444,14 @@ x = (io.write 1 "hi")
     );
     assert_err(
         r#"
-import io
+io = import "io"
 x = (io.write 1 "hi")
 "#,
         "module loading is not implemented",
     );
     assert_err(
         r#"
-import io
+io = import "io"
 f =
     g := (io.write 1 "hi")
     1

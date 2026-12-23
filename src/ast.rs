@@ -8,13 +8,17 @@ pub struct Program {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub annotations: Vec<TypeExpr>,
+    pub module: Option<String>,
     pub kind: ItemKind,
     pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ItemKind {
-    Import(String),
+    Import {
+        path: String,
+        alias: String,
+    },
     Let {
         name: String,
         value: Expr,
@@ -35,6 +39,11 @@ pub enum ItemKind {
     Enum {
         head: TypeHead,
         variants: Vec<String>,
+    },
+    Extern {
+        name: String,
+        symbol: String,
+        params: Vec<Param>,
     },
 }
 
@@ -126,6 +135,7 @@ pub enum ExprKind {
     Str(String),
     Char(char),
     Bool(bool),
+    Null,
     Name(String),
     Field {
         target: Box<Expr>,
@@ -137,6 +147,10 @@ pub enum ExprKind {
     },
     Call {
         callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    ExternCall {
+        name: String,
         args: Vec<Expr>,
     },
     Index {

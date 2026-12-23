@@ -177,6 +177,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     self.b.emit(format!("{t} =d loadd {p}"));
                     Ok(Val::Double(t))
                 }
+                Ty::Ptr => {
+                    self.b.emit(format!("{t} =l loadl {p}"));
+                    Ok(Val::Long(t))
+                }
                 _ => {
                     let _ = lay;
                     let _ = (t, p);
@@ -224,6 +228,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 }
                 Ty::Float(Float::F64) => {
                     self.b.emit(format!("stored {}, {p}", val.str()));
+                }
+                Ty::Ptr => {
+                    self.b.emit(format!("storel {}, {p}", val.str()));
                 }
                 _ => return Err(format!("cannot store scalar {ty}")),
             }

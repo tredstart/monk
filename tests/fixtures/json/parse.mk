@@ -1,5 +1,5 @@
-import json/value
-import json/lexer
+value = import "json/value"
+lexer = import "json/lexer"
 
 max-depth = 256
 initial-capacity = 8

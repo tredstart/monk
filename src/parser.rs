@@ -49,19 +49,23 @@ impl Parser {
 
     fn item(&mut self, annotations: Vec<TypeExpr>) -> Result<Item, Error> {
         let start = self.peek().span;
-        let kind = if self.eat_word("import") {
-            ItemKind::Import(self.expect_ident("module path")?.0)
-        } else if self.at_word("type") {
+        if self.at_word("import") {
+            return Err(self.error("imports must be bound: `name = import \"path\"`"));
+        }
+        let kind = if self.at_word("type") {
             self.type_decl()?
         } else if self.at_word("union") {
             self.union_decl()?
         } else if self.at_word("enum") {
             self.enum_decl()?
+        } else if self.at_word("extern") {
+            self.extern_decl()?
         } else {
             self.definition()?
         };
         Ok(Item {
             annotations,
+            module: None,
             kind,
             span: self.span_from(start),
         })
@@ -71,6 +75,11 @@ impl Parser {
         let name = self.expect_ident("definition name")?.0;
         let params = self.params()?;
         let eq = self.expect(&TokenKind::Eq, "`=`")?.span;
+        if params.is_empty() && self.at_word("import") {
+            self.bump();
+            let path = self.import_path()?;
+            return Ok(ItemKind::Import { path, alias: name });
+        }
         if !params.is_empty() || self.peek().span.line > eq.line {
             let body = self.block_until(&["end"])?;
             self.expect_word("end")?;
@@ -90,6 +99,26 @@ impl Parser {
             return Ok(ItemKind::Fn { name, params, body });
         }
         Ok(ItemKind::Let { name, value })
+    }
+
+
+    fn extern_decl(&mut self) -> Result<ItemKind, Error> {
+        self.expect_word("extern")?;
+        let (name, _) = self.expect_ident("extern name")?;
+        let params = self.params()?;
+        self.expect(&TokenKind::Eq, "`=`")?;
+        let symbol = match self.peek().kind.clone() {
+            TokenKind::Str(symbol) => {
+                self.bump();
+                symbol
+            }
+            _ => return Err(self.error("extern needs a string symbol name")),
+        };
+        Ok(ItemKind::Extern {
+            name,
+            symbol,
+            params,
+        })
     }
 
     fn type_decl(&mut self) -> Result<ItemKind, Error> {
@@ -447,6 +476,7 @@ impl Parser {
                 match name.as_str() {
                     "true" => ExprKind::Bool(true),
                     "false" => ExprKind::Bool(false),
+                    "null" => ExprKind::Null,
                     "fail" => ExprKind::Fail,
                     _ => ExprKind::Name(name),
                 }
@@ -870,6 +900,15 @@ impl Parser {
         } else {
             Err(self.error(format!("expected `{word}`")))
         }
+    }
+
+    fn import_path(&mut self) -> Result<String, Error> {
+        let path = match self.peek().kind.clone() {
+            TokenKind::Str(path) | TokenKind::Ident(path) => path,
+            _ => return Err(self.error("expected module path")),
+        };
+        self.bump();
+        Ok(path)
     }
 
     fn expect_ident(&mut self, what: &str) -> Result<(String, Span), Error> {

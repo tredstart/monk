@@ -29,7 +29,7 @@ All of the (available) language features are located in the [tour](/examples/tou
 
 # Future works
 - [ ] Compaction mechanism and compiler setting
-- [ ] FFI and arena pinning
+- [X] FFI and arena pinning
 - [ ] Concurrency
 - [ ] More types
 - [ ] Standard lib

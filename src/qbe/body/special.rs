@@ -19,6 +19,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 "clone" => return self.lower_clone(args),
                 "transmute" => return self.lower_transmute(args),
                 "transmute/deep" => return self.lower_transmute_deep(args),
+                "cstr" => return self.lower_cstr(args),
+                "ffi-copy" => return self.lower_ffi_copy(args),
                 "invalidate" => return self.lower_invalidate(args),
                 "escape" => return self.lower_escape(args),
                 "as" => return self.lower_as(expr, args),
@@ -785,6 +787,197 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.convert_scalar(value, &source_ty, &target)
     }
 
+    fn lower_cstr(&mut self, args: &[Expr]) -> Result<Val, String> {
+        if args.len() != 1 {
+            return Err("`cstr` takes 1 argument".to_string());
+        }
+        let slice_ty = Ty::Slice(Box::new(Ty::Int(Int::U8)));
+        let actual = self.expr_ty(args[0].span)?;
+        let val = self.lower_expr(&args[0])?;
+        let val = self.coerce_to(val, &actual, &slice_ty)?;
+        let slice_ptr = match val {
+            Val::Slice(slot) => self.ptr_reg(&slot),
+            _ => return Err("`cstr` needs a byte slice".to_string()),
+        };
+        let target = self.target_id();
+        let out = self.call_l(
+            "$bamm_slice_cstr",
+            &[format!("l {slice_ptr}"), format!("l {target}")],
+        );
+        Ok(Val::Long(out))
+    }
+
+    fn lower_ffi_copy(&mut self, args: &[Expr]) -> Result<Val, String> {
+        if args.len() != 2 {
+            return Err("`ffi-copy` takes a pointer and a length".to_string());
+        }
+        let ptr_ty = self.expr_ty(args[0].span)?;
+        let ptr_val = self.lower_expr(&args[0])?;
+        let ptr_val = self.coerce_to(ptr_val, &ptr_ty, &Ty::Ptr)?;
+        let ptr = if ptr_val.str().starts_with('%') {
+            ptr_val.str().to_string()
+        } else {
+            let t = self.b.temp();
+            self.b.emit(format!("{t} =l copy {}", ptr_val.str()));
+            t
+        };
+        let len_ty = self.expr_ty(args[1].span)?;
+        let len_val = self.lower_expr(&args[1])?;
+        let len_val = self.coerce_to(len_val, &len_ty, &Ty::Int(Int::U64))?;
+        let len = self.to_size_l(len_val, &Ty::Int(Int::U64))?;
+        let target = self.target_id();
+        let storage = self.call_l(
+            "$bamm_alloc_in",
+            &[format!("l {target}"), format!("l {len}"), "l 1".to_string()],
+        );
+        self.call_void(
+            "$bamm_handle_write",
+            &[
+                format!("l {storage}"),
+                "l 0".to_string(),
+                format!("l {ptr}"),
+                format!("l {len}"),
+            ],
+        );
+        let out = self.alloc_slot(24);
+        self.call_void(
+            "$bamm_slice_all",
+            &[
+                format!("l {storage}"),
+                "l 1".to_string(),
+                format!("l {out}"),
+            ],
+        );
+        Ok(Val::Slice(out))
+    }
+
+    pub(super) fn lower_extern_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Val, String> {
+        let def = self
+            .md
+            .checked
+            .externs
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("unknown extern `{name}`"))?;
+        if args.len() != def.params.len() {
+            return Err(format!(
+                "extern `{}` takes {} arguments, not {}",
+                def.symbol,
+                def.params.len(),
+                args.len()
+            ));
+        }
+        let mut call_args = Vec::new();
+        for (arg, param) in args.iter().zip(def.params.iter()) {
+            let param = self.resolve_ty(param)?;
+            let actual = self.expr_ty(arg.span)?;
+            let val = self.lower_expr(arg)?;
+            let val = self.coerce_to(val, &actual, &param)?;
+            if let Some(abity) = extern_abity(&param) {
+                if matches!(param, Ty::Bool) {
+                    let w = self.ensure_word(&val);
+                    call_args.push(format!("{abity} {w}"));
+                } else {
+                    call_args.push(format!("{abity} {}", val.str()));
+                }
+            } else if matches!(param, Ty::Named(..)) {
+                let layout = extern_c_layout(&param, self.md)
+                    .ok_or_else(|| format!("missing C layout for extern argument {param}"))?;
+                let slot = self.alloc_slot(layout.size);
+                self.call_void(
+                    "$bamm_handle_read",
+                    &[
+                        format!("l {}", val.str()),
+                        "l 0".to_string(),
+                        format!("l {slot}"),
+                        format!("l {}", layout.size),
+                    ],
+                );
+                call_args.push(format!("{} {slot}", qbe_type_name(&param)));
+            } else {
+                return Err(format!("unsupported extern argument type {param}"));
+            }
+        }
+        let symbol = format!("${}", def.symbol);
+        let arglist = call_args.join(", ");
+        let ret = self.resolve_ty(&def.ret)?;
+        match ret {
+            Ty::Void => {
+                self.b.emit(format!("call {symbol}({arglist})"));
+                Ok(Val::Void)
+            }
+            Ty::Named(..) => {
+                let layout = extern_c_layout(&ret, self.md)
+                    .ok_or_else(|| format!("missing C layout for extern return {ret}"))?;
+                let result = self.b.temp();
+                self.b.emit(format!(
+                    "{result} ={} call {symbol}({arglist})",
+                    qbe_type_name(&ret)
+                ));
+                let target = self.target_id();
+                let handle = self.call_l(
+                    "$bamm_alloc_in",
+                    &[
+                        format!("l {target}"),
+                        format!("l {}", layout.size),
+                        format!("l {}", layout.align),
+                    ],
+                );
+                self.write_bytes_to_handle(&handle, 0, &result, layout.size);
+                Ok(Val::Long(handle))
+            }
+            _ => {
+                let abity = extern_abity(&ret)
+                    .ok_or_else(|| format!("unsupported extern return type {ret}"))?;
+                let temp = self.b.temp();
+                self.b
+                    .emit(format!("{temp} ={abity} call {symbol}({arglist})"));
+                self.extern_scalar_result(temp, &ret)
+            }
+        }
+    }
+
+    fn extern_scalar_result(&mut self, temp: String, ty: &Ty) -> Result<Val, String> {
+        match ty {
+            Ty::Bool => {
+                let u = self.b.temp();
+                self.b.emit(format!("{u} =w extub {temp}"));
+                let c = self.b.temp();
+                self.b.emit(format!("{c} =w cnew {u}, 0"));
+                Ok(Val::Word(c))
+            }
+            Ty::Int(Int::I8) => {
+                let t = self.b.temp();
+                self.b.emit(format!("{t} =w extsb {temp}"));
+                Ok(Val::Word(t))
+            }
+            Ty::Int(Int::U8) => {
+                let t = self.b.temp();
+                self.b.emit(format!("{t} =w extub {temp}"));
+                Ok(Val::Word(t))
+            }
+            Ty::Int(Int::I16) => {
+                let t = self.b.temp();
+                self.b.emit(format!("{t} =w extsh {temp}"));
+                Ok(Val::Word(t))
+            }
+            Ty::Int(Int::U16) => {
+                let t = self.b.temp();
+                self.b.emit(format!("{t} =w extuh {temp}"));
+                Ok(Val::Word(t))
+            }
+            Ty::Int(Int::I32 | Int::U32) | Ty::IntLit => Ok(Val::Word(temp)),
+            Ty::Int(Int::I64 | Int::U64) | Ty::Ptr => Ok(Val::Long(temp)),
+            Ty::Float(Float::F32) => Ok(Val::Single(temp)),
+            Ty::Float(Float::F64) => Ok(Val::Double(temp)),
+            other => Err(format!("unsupported extern return type {other}")),
+        }
+    }
+
     pub(super) fn lower_closure_expr(
         &mut self,
         _expr: &Expr,
@@ -929,6 +1122,7 @@ fn walk_expr(expr: &Expr, bound: &mut Vec<HashSet<String>>, out: &mut Vec<String
         | ExprKind::Str(_)
         | ExprKind::Char(_)
         | ExprKind::Bool(_)
+        | ExprKind::Null
         | ExprKind::Type(_)
         | ExprKind::Fail => {}
         ExprKind::List(values) => {
@@ -950,6 +1144,11 @@ fn walk_expr(expr: &Expr, bound: &mut Vec<HashSet<String>>, out: &mut Vec<String
         }
         ExprKind::Call { callee, args } => {
             walk_expr(callee, bound, out);
+            for arg in args {
+                walk_expr(arg, bound, out);
+            }
+        }
+        ExprKind::ExternCall { args, .. } => {
             for arg in args {
                 walk_expr(arg, bound, out);
             }
