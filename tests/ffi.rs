@@ -516,3 +516,55 @@ end
     assert_eq!(String::from_utf8_lossy(&output.stdout), "append ok\n");
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn runs_map_builtin_end_to_end() {
+    let dir = temp_dir("map");
+    write(
+        &dir,
+        "main.mk",
+        r#"
+--@ i32 i32
+add-five x =
+    (+ x 5)
+end
+
+main =
+    xs := (new []i32 [1, 2, 3])
+    factor := 3
+    doubled := (map (fn x = (* x factor) end) xs)
+    shifted := (map add-five xs)
+    rows := (map (fn x = (new []u8 [(as u8 (+ 96 x))]) end) xs)
+    none := (map (fn x = (* x 2) end) (new []i32 0))
+    ok := (and
+        (= (len doubled) 3)
+        (= doubled[0] 3)
+        (= doubled[1] 6)
+        (= doubled[2] 9)
+        (= (len shifted) 3)
+        (= shifted[0] 6)
+        (= shifted[2] 8)
+        (= (len rows) 3)
+        (= (len rows[0]) 1)
+        (= rows[0][0] 97)
+        (= rows[1][0] 98)
+        (= rows[2][0] 99)
+        (= (len none) 0))
+    if ok
+        (puts "map ok")
+    else
+        (puts "map bad")
+    end
+end
+"#,
+    );
+    let exe = env!("CARGO_BIN_EXE_monk");
+    run_checked(Command::new(exe).current_dir(&dir).arg("main.mk"));
+    let output = Command::new(dir.join("build/main"))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "map ok\n");
+    fs::remove_dir_all(&dir).unwrap();
+}

@@ -345,6 +345,12 @@ append-number numbers value =
   (append numbers value)
 end
 
+// map applies a function to every element, returning a new slice.
+--@ []i32 []i32
+double-all numbers =
+  (map (fn x = (* x 2) end) numbers)
+end
+
 // `puts` writes a []u8 slice plus a newline to stdout.
 --@ []u8 void
 print-bytes bytes =

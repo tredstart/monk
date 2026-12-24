@@ -2253,6 +2253,15 @@ impl<'a> Checker<'a> {
                             self.append_expr_full(arg, &mut refs);
                         }
                     }
+                    "map" => {
+                        if let Some(arg) = args.get(1) {
+                            if let Some(info) = self.value_regions.get(&arg.span) {
+                                for region in &info.refs {
+                                    Self::push_region(&mut refs, *region);
+                                }
+                            }
+                        }
+                    }
                     "transmute" | "transmute/deep" | "escape" => {
                         if let Some(arg) = args.first() {
                             if let Some(info) = self.value_regions.get(&arg.span) {
@@ -4080,6 +4089,7 @@ impl<'a> Checker<'a> {
                 Some(self.movement(name, args, span))
             }
             "append" => Some(self.append_expr(args, span)),
+            "map" => Some(self.map_expr(args, span)),
             "invalidate" => Some(self.invalidate_expr(args, span)),
             "escape" => Some(self.escape_expr(args, span)),
             "as" => Some(self.cast_expr(args, span)),
@@ -4461,6 +4471,100 @@ impl<'a> Checker<'a> {
             self.last_region = slice_region;
             Ty::Unknown
         }
+    }
+
+    fn map_expr(&mut self, args: &[Expr], span: Span) -> Ty {
+        if !self.check_arity("map", args, 2, span) {
+            self.last_region = self.current_region();
+            return Ty::Unknown;
+        }
+        let result_region = self.current_region();
+        let fn_ty = self.expr(&args[0], &Ty::Unknown);
+        let fn_ty = self.resolved(&fn_ty);
+        let slice_ty = self.expr(&args[1], &Ty::Unknown);
+        let slice_ty = self.resolved(&slice_ty);
+        let elem_ty = match &slice_ty {
+            Ty::Slice(item) => Some((**item).clone()),
+            Ty::Infer(_) => {
+                let item = self.fresh();
+                let slice = Ty::Slice(Box::new(item.clone()));
+                if self.unify_types(&slice_ty, &slice) {
+                    Some(self.resolved(&item))
+                } else {
+                    None
+                }
+            }
+            Ty::Unknown => None,
+            other => {
+                self.error(
+                    args[1].span,
+                    format!("`map` needs a slice, found {other}"),
+                );
+                None
+            }
+        };
+        let fn_parts = if matches!(self.whnf(&fn_ty), Ty::Infer(_)) {
+            let param = self.fresh();
+            let ret = self.fresh();
+            let expected = Ty::Fn(vec![param.clone()], Box::new(ret.clone()));
+            if self.unify_types(&fn_ty, &expected) {
+                Some((vec![param], ret))
+            } else {
+                None
+            }
+        } else if matches!(self.whnf(&fn_ty), Ty::Unknown) {
+            None
+        } else {
+            let parts = self.callable(&fn_ty);
+            if parts.is_none() {
+                self.error(
+                    args[0].span,
+                    format!("`map` needs a function, found {fn_ty}"),
+                );
+            }
+            parts
+        };
+        let out_ty = if let Some((params, ret)) = fn_parts {
+            if params.len() != 1 {
+                self.error(
+                    args[0].span,
+                    format!(
+                        "`map` function takes {} arguments, not 1",
+                        params.len()
+                    ),
+                );
+            } else if let Some(elem_ty) = &elem_ty {
+                if !matches!(elem_ty, Ty::Unknown | Ty::Infer(_)) {
+                    if !self.unify_types(&params[0], elem_ty) {
+                        let param = self.resolved(&params[0]);
+                        self.error(
+                            args[0].span,
+                            format!(
+                                "`map` function takes {param}, found slice of {elem_ty}"
+                            ),
+                        );
+                    }
+                } else if matches!(elem_ty, Ty::Infer(_)) {
+                    self.unify_types(&params[0], elem_ty);
+                }
+            }
+            let out = self.resolved(&ret);
+            if has_ptr(&out) {
+                self.error(span, "`ptr` cannot be stored in a slice element");
+            }
+            out
+        } else {
+            Ty::Unknown
+        };
+        if let Some(elem_ty) = &elem_ty {
+            if (self.has_handle(elem_ty) || self.has_owning(elem_ty))
+                && !matches!(elem_ty, Ty::Unknown | Ty::Infer(_))
+            {
+                self.mark_aliased(&args[1], &slice_ty);
+            }
+        }
+        self.last_region = result_region;
+        Ty::Slice(Box::new(out_ty))
     }
 
     fn check_destination(&mut self, dest: &Expr) -> Option<RegionId> {

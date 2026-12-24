@@ -2659,3 +2659,85 @@ end
         "`append` stores a handle from region",
     );
 }
+
+#[test]
+fn checks_map_builtin_and_lifetimes() {
+    assert_ok(
+        r#"
+--@ []i32 []i32
+double-all xs =
+    (map (fn x = (* x 2) end) xs)
+end
+
+--@ []i32 i32 []i32
+scale-all xs factor =
+    (map (fn x = (* x factor) end) xs)
+end
+
+--@ [][]u8 [][]u8
+keep-rows rows =
+    (map (fn row = row end) rows)
+end
+"#,
+    );
+    assert_err(
+        r#"
+--@ i32 []i32
+bad x =
+    (map (fn y = y end) x)
+end
+"#,
+        "`map` needs a slice",
+    );
+    assert_err(
+        r#"
+--@ []i32 []i32
+bad xs =
+    (map 1 xs)
+end
+"#,
+        "`map` needs a function",
+    );
+    assert_err(
+        r#"
+--@ i32 i32 i32
+add2 x y =
+    (+ x y)
+end
+
+--@ []i32 []i32
+bad xs =
+    (map add2 xs)
+end
+"#,
+        "`map` function takes 2 arguments, not 1",
+    );
+    assert_err(
+        r#"
+--@ []u8 []u8
+only-bytes b =
+    b
+end
+
+--@ []i32 []i32
+bad xs =
+    (map only-bytes xs)
+end
+"#,
+        "`map` function takes []u8, found slice of i32",
+    );
+    assert_err(
+        r#"
+--@ []u8 [][]u8
+bad bytes =
+    mut out := (new [][]u8 0)
+    subregion scratch
+        rows := (new [][]u8 [(new []u8 bytes)])
+        out = (map (fn row = row end) rows)
+    end
+    out
+end
+"#,
+        "stores a handle from region",
+    );
+}

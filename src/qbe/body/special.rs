@@ -24,6 +24,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 "invalidate" => return self.lower_invalidate(args),
                 "escape" => return self.lower_escape(args),
                 "append" => return self.lower_append(args),
+                "map" => return self.lower_map(expr, args),
                 "as" => return self.lower_as(expr, args),
                 "len" => return self.lower_len(args),
                 "+" | "-" | "*" | "/" | "%" => return self.lower_arith(name, args),
@@ -796,6 +797,116 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.b.emit(format!("storel {target}, {target_ptr}"));
         }
         Ok(result)
+    }
+
+    fn lower_map(&mut self, expr: &Expr, args: &[Expr]) -> Result<Val, String> {
+        if args.len() != 2 {
+            return Err("`map` takes a function and a slice".to_string());
+        }
+        let result_ty = self.expr_ty(expr.span)?;
+        let Ty::Slice(out_item) = result_ty else {
+            return Err("`map` must return a slice".to_string());
+        };
+        let out_elem = *out_item;
+        let slice_ty = self.expr_ty(args[1].span)?;
+        let Ty::Slice(elem_ty) = slice_ty else {
+            return Err("`map` needs a slice".to_string());
+        };
+        let elem_ty = *elem_ty;
+        let callee_ty = self.expr_ty(args[0].span)?;
+        let callee_val = self.lower_expr(&args[0])?;
+        let (params, _ret) = self
+            .md
+            .fn_alias(&callee_ty)
+            .ok_or_else(|| format!("`map` needs a function, found {callee_ty}"))?;
+        let param_ty = params
+            .first()
+            .cloned()
+            .ok_or_else(|| "`map` function must take one argument".to_string())?;
+        let (code, env) = match &callee_ty {
+            Ty::Closure(..) => {
+                let record = self.ptr_reg(callee_val.str());
+                let code = self.load_raw_l(&record, 0);
+                let env = self.load_raw_l(&record, 8);
+                (self.ptr_reg(&code), Some(env))
+            }
+            Ty::Fn(..) => (self.ptr_reg(callee_val.str()), None),
+            Ty::Named(..) if self.md.fn_alias(&callee_ty).is_some() => {
+                (self.ptr_reg(callee_val.str()), None)
+            }
+            other => return Err(format!("{other} is not a function")),
+        };
+        let slice_val = self.lower_expr(&args[1])?;
+        let slice_ptr = match &slice_val {
+            Val::Slice(ptr) => self.ptr_reg(ptr),
+            _ => return Err("`map` needs a slice".to_string()),
+        };
+        let len = self.call_l("$bamm_slice_len", &[format!("l {slice_ptr}")]);
+        let out_layout = self.md.value_layout(&out_elem);
+        let out_size = out_layout.size.max(1);
+        let out_align = out_layout.align.max(1);
+        let bytes = self.b.temp();
+        self.b.emit(format!("{bytes} =l mul {len}, {out_size}"));
+        let target = self.target_id();
+        let storage = self.call_l(
+            "$bamm_alloc_in",
+            &[
+                format!("l {target}"),
+                format!("l {bytes}"),
+                format!("l {out_align}"),
+            ],
+        );
+        let out_slot = self.alloc_slot(24);
+        self.call_void(
+            "$bamm_slice_all",
+            &[
+                format!("l {storage}"),
+                format!("l {out_size}"),
+                format!("l {out_slot}"),
+            ],
+        );
+        let i_slot = self.alloc_slot(8);
+        self.b.emit(format!("storel 0, {i_slot}"));
+        let loop_lbl = self.b.label("map_loop");
+        let body_lbl = self.b.label("map_body");
+        let done_lbl = self.b.label("map_done");
+        self.b.start_label(&loop_lbl);
+        let i = self.load_raw_l(&i_slot, 0);
+        let more = self.b.temp();
+        self.b
+            .emit(format!("{more} =w csltl {i}, {len}"));
+        self.b.branch(&more, &body_lbl, &done_lbl);
+        self.b.start_label(&body_lbl);
+        let src_ptr = self.slice_at_pointer(&slice_val, &elem_ty, &i)?;
+        let raw_elem = self.load_from_ptr(&src_ptr, 0, &elem_ty)?;
+        let arg_val = self.coerce_to(raw_elem, &elem_ty, &param_ty)?;
+        let mut call_args = Vec::new();
+        if let Some(env) = &env {
+            call_args.push(format!("env {env}"));
+        }
+        let ret_out_slot = if matches!(out_elem, Ty::Slice(_)) {
+            let slot = self.alloc_slot(24);
+            call_args.push(format!("l {slot}"));
+            Some(slot)
+        } else {
+            None
+        };
+        let call_target = self.target_id();
+        call_args.push(format!("l {call_target}"));
+        call_args.push(self.call_arg(&param_ty, &arg_val));
+        let ret_qty = self.call_ret_qty(&out_elem);
+        let raw_ret = self.emit_call_raw(&code, &call_args, ret_qty);
+        let ret_val = self.finish_call_result(raw_ret, &out_elem, ret_out_slot)?;
+        let out_val = Val::Slice(out_slot.clone());
+        let out_ptr = self.slice_at_pointer(&out_val, &out_elem, &i)?;
+        self.store_to_ptr(&out_ptr, 0, &out_elem, &ret_val)?;
+        let next = self.b.temp();
+        self.b.emit(format!("{next} =l add {i}, 1"));
+        let i_ptr = self.ptr_reg(&i_slot);
+        self.b.emit(format!("storel {next}, {i_ptr}"));
+        self.b.jump(&loop_lbl);
+        self.b.start_label(&done_lbl);
+        Ok(out_val)
     }
 
     fn lower_append(&mut self, args: &[Expr]) -> Result<Val, String> {
