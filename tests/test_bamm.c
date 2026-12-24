@@ -588,6 +588,40 @@ static void test_movement(void) {
     check_clean("movement");
 }
 
+static void test_clone_map(void) {
+    void *map = bamm_clone_map_new();
+    CHECK(bamm_clone_map_get(map, 0) == BAMM_HANDLE_NONE);
+    bamm_handle old1 = bamm_alloc(8, 8);
+    bamm_handle old2 = bamm_alloc(8, 8);
+    bamm_handle new1 = bamm_alloc(8, 8);
+    bamm_handle new2 = bamm_alloc(8, 8);
+    CHECK(bamm_clone_map_get(map, old1) == BAMM_HANDLE_NONE);
+    bamm_clone_map_put(map, old1, new1);
+    bamm_clone_map_put(map, old2, new2);
+    bamm_clone_map_put(map, old1, new1);
+    CHECK(bamm_clone_map_get(map, old1) == new1);
+    CHECK(bamm_clone_map_get(map, old2) == new2);
+    bamm_clone_map_free(map);
+    bamm_invalidate(old1);
+    bamm_invalidate(old2);
+    bamm_invalidate(new1);
+    bamm_invalidate(new2);
+
+    bamm_handle root = bamm_alloc_owner(8, 8);
+    bamm_using_open(root);
+    bamm_handle nested = bamm_alloc(8, 8);
+    bamm_using_close();
+    bamm_handle target = bamm_alloc(8, 8);
+    map = bamm_clone_map_new();
+    bamm_clone_map_put(map, root, target);
+    bamm_clone_map_put(map, nested, target);
+    bamm_clone_map_invalidate_sources(map);
+    CHECK(!bamm_handle_is_alive(root));
+    CHECK(!bamm_handle_is_alive(nested));
+    CHECK(bamm_handle_is_alive(target));
+    bamm_invalidate(target);
+}
+
 static void test_slices_and_bytes(void) {
     bamm_handle arr = bamm_alloc(3 * sizeof(int32_t), 4);
     int32_t values[3] = {10, 20, 30};
@@ -811,6 +845,7 @@ int main(int argc, char **argv) {
     test_subarena_and_escape();
     test_owning_storage();
     test_movement();
+    test_clone_map();
     test_slices_and_bytes();
     test_slice_append();
     test_escape_slice_storage();

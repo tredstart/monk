@@ -619,3 +619,84 @@ end
     assert_eq!(String::from_utf8_lossy(&output.stdout), "b\na\n");
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn runs_clone_and_transmute_deep_cycles_end_to_end() {
+    let dir = temp_dir("clone-cycles");
+    write(
+        &dir,
+        "main.mk",
+        r#"
+type node =
+    name []u8
+    mark i32
+    next (option node)
+    prev (option node)
+end
+
+link x y =
+    x.next = (.some y)
+    y.prev = (.some x)
+end
+
+main =
+    mut a := (new node (.name "a" .mark 0))
+    mut b := (new node (.name "b" .mark 0))
+    (link a b)
+    c := (clone a main)
+    match c.next
+    .some d
+        match d.prev
+        .some e
+            (puts c.name)
+            (puts d.name)
+            e.mark = 7
+            if (= c.mark 7)
+                (puts "shared")
+            else
+                (puts "unshared")
+            end
+            b.name = (new []u8 "old")
+            (puts d.name)
+        .none
+            (puts "clone-missing-prev")
+        end
+    .none
+        (puts "clone-missing-next")
+    end
+
+    z := (transmute/deep c main)
+    match z.next
+    .some w
+        match w.prev
+        .some v
+            (puts z.name)
+            (puts w.name)
+            v.mark = 9
+            if (= z.mark 9)
+                (puts "deep-shared")
+            else
+                (puts "deep-unshared")
+            end
+        .none
+            (puts "deep-missing-prev")
+        end
+    .none
+        (puts "deep-missing-next")
+    end
+end
+"#,
+    );
+    let exe = env!("CARGO_BIN_EXE_monk");
+    run_checked(Command::new(exe).current_dir(&dir).arg("main.mk"));
+    let output = Command::new(dir.join("build/main"))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "a\nb\nshared\nb\na\nb\ndeep-shared\n"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}

@@ -977,6 +977,108 @@ bamm_handle bamm_transmute_deep(bamm_handle src, bamm_arena_id dest) {
     bamm_panic("transmute/deep: user owning type must be lowered by the compiler");
 }
 
+typedef struct bamm_clone_entry {
+    bamm_handle old_handle;
+    bamm_handle new_handle;
+} bamm_clone_entry;
+
+typedef struct bamm_clone_map {
+    bamm_clone_entry *entries;
+    size_t cap;
+    size_t len;
+} bamm_clone_map;
+
+static size_t clone_map_hash(bamm_handle h) {
+    uint64_t x = h;
+    x ^= x >> 33;
+    x *= UINT64_C(0xff51afd7ed558ccd);
+    x ^= x >> 33;
+    return (size_t)x;
+}
+
+static size_t clone_map_slot(const bamm_clone_entry *entries, size_t cap,
+                             bamm_handle old_handle) {
+    size_t mask = cap - 1;
+    size_t i = clone_map_hash(old_handle) & mask;
+    while (entries[i].old_handle != 0 &&
+           entries[i].old_handle != old_handle)
+        i = (i + 1) & mask;
+    return i;
+}
+
+static void clone_map_grow(bamm_clone_map *m) {
+    size_t new_cap = m->cap ? m->cap * 2 : 8;
+    bamm_clone_entry *entries =
+        sys_alloc(checked_mul(new_cap, sizeof *entries));
+    memset(entries, 0, checked_mul(new_cap, sizeof *entries));
+    if (m->entries) {
+        for (size_t i = 0; i < m->cap; i++) {
+            bamm_handle old_handle = m->entries[i].old_handle;
+            if (old_handle == 0) continue;
+            size_t slot = clone_map_slot(entries, new_cap, old_handle);
+            entries[slot] = m->entries[i];
+        }
+        sys_free(m->entries, checked_mul(m->cap, sizeof *m->entries));
+    }
+    m->entries = entries;
+    m->cap = new_cap;
+}
+
+void *bamm_clone_map_new(void) {
+    require_init();
+    bamm_clone_map *m = sys_alloc(sizeof *m);
+    memset(m, 0, sizeof *m);
+    return m;
+}
+
+bamm_handle bamm_clone_map_get(const void *ptr, bamm_handle old_handle) {
+    require_init();
+    const bamm_clone_map *m = ptr;
+    if (!m || old_handle == 0 || m->cap == 0) return BAMM_HANDLE_NONE;
+    size_t slot = clone_map_slot(m->entries, m->cap, old_handle);
+    if (m->entries[slot].old_handle == 0) return BAMM_HANDLE_NONE;
+    return m->entries[slot].new_handle;
+}
+
+void bamm_clone_map_put(void *ptr, bamm_handle old_handle,
+                        bamm_handle new_handle) {
+    require_init();
+    bamm_clone_map *m = ptr;
+    if (!m) bamm_panic("clone_map_put: null map");
+    if (old_handle == 0) return;
+    if (m->cap == 0 || checked_mul(m->len + 1, 4) > m->cap * 3)
+        clone_map_grow(m);
+    size_t slot = clone_map_slot(m->entries, m->cap, old_handle);
+    if (m->entries[slot].old_handle == 0) {
+        m->entries[slot].old_handle = old_handle;
+        m->len++;
+    }
+    m->entries[slot].new_handle = new_handle;
+}
+
+void bamm_clone_map_free(void *ptr) {
+    bamm_clone_map *m = ptr;
+    if (!m) return;
+    if (m->entries)
+        sys_free(m->entries, checked_mul(m->cap, sizeof *m->entries));
+    sys_free(m, sizeof *m);
+}
+
+void bamm_clone_map_invalidate_sources(void *ptr) {
+    bamm_clone_map *m = ptr;
+    if (!m) return;
+    if (m->entries) {
+        for (size_t i = 0; i < m->cap; i++) {
+            bamm_handle old_handle = m->entries[i].old_handle;
+            if (old_handle == 0) continue;
+            if (!entry_of(old_handle)) continue;
+            invalidate_entry_index(handle_index(old_handle));
+        }
+        sys_free(m->entries, checked_mul(m->cap, sizeof *m->entries));
+    }
+    sys_free(m, sizeof *m);
+}
+
 void bamm_invalidate(bamm_handle h) {
     require_init();
     bamm_handle_entry *e = entry_required(h, "invalidate");

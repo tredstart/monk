@@ -133,6 +133,17 @@ bamm_handle bamm_transmute(bamm_handle src, bamm_arena_id dest);
 // Runtime handles plain values; user owning types are lowered.
 bamm_handle bamm_transmute_deep(bamm_handle src, bamm_arena_id dest);
 
+// Clone traversal map: old handle -> new handle. Generated clone helpers use
+// it to break cycles and preserve sharing; handles old_handle=0 are ignored.
+// The free form releases only metadata. The invalidate_sources form first
+// invalidates every still-live old handle, then releases metadata, for
+// transmute/deep.
+void *bamm_clone_map_new(void);
+bamm_handle bamm_clone_map_get(const void *map, bamm_handle old_handle);
+void bamm_clone_map_put(void *map, bamm_handle old_handle, bamm_handle new_handle);
+void bamm_clone_map_free(void *map);
+void bamm_clone_map_invalidate_sources(void *map);
+
 // invalidate: ends a value's life and marks its memory free to compact.
 // It is not drop and does not free the arena. It is not shallow: storage
 // held through the handle is invalidated/dead with it, including nested

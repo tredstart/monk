@@ -95,6 +95,7 @@ fn emit_clone_field(
     dest_arena: &str,
     offset: u64,
     ty: &Ty,
+    map: &str,
 ) -> Result<(), String> {
     match clone_kind(lowerer, ty) {
         CloneKind::Shallow => Ok(()),
@@ -124,6 +125,7 @@ fn emit_clone_field(
                     format!("l {slot}"),
                     format!("l {dest_arena}"),
                     format!("l {out_slot}"),
+                    format!("l {map}"),
                 ],
             );
             call_void(
@@ -157,7 +159,11 @@ fn emit_clone_field(
                 ],
             );
             let old = load_l(b, &slot, 0);
-            let new = call_l(b, &sym, &[format!("l {old}"), format!("l {dest_arena}")]);
+            let new = call_l(
+                b,
+                &sym,
+                &[format!("l {old}"), format!("l {dest_arena}"), format!("l {map}")],
+            );
             store_l(b, &slot, 0, &new);
             call_void(
                 b,
@@ -237,13 +243,17 @@ impl<'a> Lowerer<'a> {
             let out = call_l(
                 &mut b,
                 &inner,
-                &["l %src".to_string(), "l %dest".to_string()],
+                &[
+                    "l %src".to_string(),
+                    "l %dest".to_string(),
+                    "l %map".to_string(),
+                ],
             );
             b.ret(Some(&out));
             b.start_label(&none_lbl);
             b.ret(Some("0"));
             let mut text = String::new();
-            text.push_str(&format!("function l {symbol}(l %src, l %dest) {{\n"));
+            text.push_str(&format!("function l {symbol}(l %src, l %dest, l %map) {{\n"));
             text.push_str(&b.finish());
             text.push_str("}\n");
             return Ok(text);
@@ -252,6 +262,19 @@ impl<'a> Lowerer<'a> {
             .agg_info(ty)
             .ok_or_else(|| format!("cannot clone {ty} as a handle"))?;
         let mut b = Builder::new();
+        let existing = call_l(
+            &mut b,
+            "$bamm_clone_map_get",
+            &["l %map".to_string(), "l %src".to_string()],
+        );
+        let found = b.temp();
+        b.emit(format!("{found} =w cnel {existing}, 0"));
+        let hit_lbl = b.label("clone_hit");
+        let miss_lbl = b.label("clone_miss");
+        b.branch(&found, &hit_lbl, &miss_lbl);
+        b.start_label(&hit_lbl);
+        b.ret(Some(&existing));
+        b.start_label(&miss_lbl);
         let alloc_fn = if info.owning {
             "$bamm_alloc_owner_in"
         } else {
@@ -264,6 +287,15 @@ impl<'a> Lowerer<'a> {
                 "l %dest".to_string(),
                 format!("l {}", info.layout.size),
                 format!("l {}", info.layout.align),
+            ],
+        );
+        call_void(
+            &mut b,
+            "$bamm_clone_map_put",
+            &[
+                "l %map".to_string(),
+                "l %src".to_string(),
+                format!("l {out}"),
             ],
         );
         let dest_arena = if info.owning {
@@ -295,7 +327,16 @@ impl<'a> Lowerer<'a> {
             );
         }
         for (_, offset, field_ty) in &info.fields {
-            emit_clone_field(&mut b, self, "%src", &out, &dest_arena, *offset, field_ty)?;
+            emit_clone_field(
+                &mut b,
+                self,
+                "%src",
+                &out,
+                &dest_arena,
+                *offset,
+                field_ty,
+                "%map",
+            )?;
         }
         let needs_payload: Vec<(usize, Ty)> = info
             .variants
@@ -336,6 +377,7 @@ impl<'a> Lowerer<'a> {
                     &dest_arena,
                     info.payload_offset,
                     &payload_ty,
+                    "%map",
                 )?;
                 b.jump(&done);
                 b.start_label(&next);
@@ -345,7 +387,7 @@ impl<'a> Lowerer<'a> {
         }
         b.ret(Some(&out));
         let mut text = String::new();
-        text.push_str(&format!("function l {symbol}(l %src, l %dest) {{\n"));
+        text.push_str(&format!("function l {symbol}(l %src, l %dest, l %map) {{\n"));
         text.push_str(&b.finish());
         text.push_str("}\n");
         Ok(text)
@@ -377,6 +419,7 @@ impl<'a> Lowerer<'a> {
             ),
         };
         let mut b = Builder::new();
+        let old_storage = load_l(&mut b, "%src", 0);
         let len = load_l(&mut b, "%src", 16);
         let bytes = b.temp();
         b.emit(format!("{bytes} =l mul {len}, {elem_size}"));
@@ -387,6 +430,15 @@ impl<'a> Lowerer<'a> {
                 "l %dest".to_string(),
                 format!("l {bytes}"),
                 format!("l {elem_align}"),
+            ],
+        );
+        call_void(
+            &mut b,
+            "$bamm_clone_map_put",
+            &[
+                "l %map".to_string(),
+                format!("l {old_storage}"),
+                format!("l {storage}"),
             ],
         );
         call_void(
@@ -431,6 +483,7 @@ impl<'a> Lowerer<'a> {
                             format!("l {esrc}"),
                             "l %dest".to_string(),
                             format!("l {eout}"),
+                            "l %map".to_string(),
                         ],
                     );
                     let dp = call_l(
@@ -458,7 +511,11 @@ impl<'a> Lowerer<'a> {
                     let new = call_l(
                         &mut b,
                         &helper,
-                        &[format!("l {old}"), "l %dest".to_string()],
+                        &[
+                            format!("l {old}"),
+                            "l %dest".to_string(),
+                            "l %map".to_string(),
+                        ],
                     );
                     let dp = call_l(
                         &mut b,
@@ -491,7 +548,9 @@ impl<'a> Lowerer<'a> {
         }
         b.ret(None);
         let mut text = String::new();
-        text.push_str(&format!("function {symbol}(l %src, l %dest, l %out) {{\n"));
+        text.push_str(&format!(
+            "function {symbol}(l %src, l %dest, l %out, l %map) {{\n"
+        ));
         text.push_str(&b.finish());
         text.push_str("}\n");
         Ok(text)

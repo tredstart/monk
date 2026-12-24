@@ -645,6 +645,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 Val::Slice(ptr) => self.ptr_reg(ptr),
                 _ => return Err("expected slice value for clone".to_string()),
             };
+            let map = self.call_l("$bamm_clone_map_new", &[]);
             let out = self.alloc_slot(24);
             self.call_void(
                 &symbol,
@@ -652,14 +653,25 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     format!("l {src_ptr}"),
                     format!("l {dest}"),
                     format!("l {out}"),
+                    format!("l {map}"),
                 ],
             );
+            self.call_void("$bamm_clone_map_free", &[format!("l {map}")]);
             return Ok(Val::Slice(out));
         }
         if self.md.is_runtime_handle(&src_ty) {
             let symbol = self.md.ensure_clone_handle(&src_ty);
             let handle = self.ptr_reg(src.str());
-            let out = self.call_l(&symbol, &[format!("l {handle}"), format!("l {dest}")]);
+            let map = self.call_l("$bamm_clone_map_new", &[]);
+            let out = self.call_l(
+                &symbol,
+                &[
+                    format!("l {handle}"),
+                    format!("l {dest}"),
+                    format!("l {map}"),
+                ],
+            );
+            self.call_void("$bamm_clone_map_free", &[format!("l {map}")]);
             return Ok(Val::Long(out));
         }
         Ok(src)
@@ -725,6 +737,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     return Err("expected slice value for transmute/deep".to_string());
                 }
             };
+            let map = self.call_l("$bamm_clone_map_new", &[]);
             let out = self.alloc_slot(24);
             self.call_void(
                 &symbol,
@@ -732,25 +745,50 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     format!("l {src_ptr}"),
                     format!("l {dest}"),
                     format!("l {out}"),
+                    format!("l {map}"),
                 ],
             );
-            let old = self.load_raw_l(&src_ptr, 0);
-            self.call_void("$bamm_invalidate", &[format!("l {old}")]);
+            self.call_void(
+                "$bamm_clone_map_invalidate_sources",
+                &[format!("l {map}")],
+            );
             return Ok(Val::Slice(out));
         }
         if self.md.is_unboxed_option(&src_ty) {
             let symbol = self.md.ensure_clone_handle(&src_ty);
             return self.option_handle_result(&src_ty, &src, |this, handle| {
-                let out = this.call_l(&symbol, &[format!("l {handle}"), format!("l {dest}")]);
-                this.call_void("$bamm_invalidate", &[format!("l {handle}")]);
+                let map = this.call_l("$bamm_clone_map_new", &[]);
+                let out = this.call_l(
+                    &symbol,
+                    &[
+                        format!("l {handle}"),
+                        format!("l {dest}"),
+                        format!("l {map}"),
+                    ],
+                );
+                this.call_void(
+                    "$bamm_clone_map_invalidate_sources",
+                    &[format!("l {map}")],
+                );
                 Ok(Val::Long(out))
             });
         }
         if self.md.is_runtime_handle(&src_ty) {
             let symbol = self.md.ensure_clone_handle(&src_ty);
             let old = self.ptr_reg(src.str());
-            let out = self.call_l(&symbol, &[format!("l {old}"), format!("l {dest}")]);
-            self.call_void("$bamm_invalidate", &[format!("l {old}")]);
+            let map = self.call_l("$bamm_clone_map_new", &[]);
+            let out = self.call_l(
+                &symbol,
+                &[
+                    format!("l {old}"),
+                    format!("l {dest}"),
+                    format!("l {map}"),
+                ],
+            );
+            self.call_void(
+                "$bamm_clone_map_invalidate_sources",
+                &[format!("l {map}")],
+            );
             return Ok(Val::Long(out));
         }
         Ok(src)
