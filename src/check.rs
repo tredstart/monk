@@ -303,6 +303,10 @@ struct Var {
     region: RegionId,
     storage: Option<RegionId>,
     refs: Vec<RegionId>,
+    places: Vec<RegionId>,
+    stored: Vec<RegionId>,
+    field_places: HashMap<String, Vec<RegionId>>,
+    elem_places: Vec<RegionId>,
     handle_param: bool,
     handle_origin: Option<String>,
 }
@@ -311,6 +315,21 @@ struct Var {
 struct RegionDeps {
     own: Option<RegionId>,
     refs: Vec<RegionId>,
+    places: Vec<RegionId>,
+    stored: Vec<RegionId>,
+    field_places: HashMap<String, Vec<RegionId>>,
+    elem_places: Vec<RegionId>,
+}
+
+struct PatternBinding {
+    name: String,
+    ty: Ty,
+    span: Span,
+    refs: Vec<RegionId>,
+    places: Vec<RegionId>,
+    stored: Vec<RegionId>,
+    field_places: HashMap<String, Vec<RegionId>>,
+    elem_places: Vec<RegionId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1614,6 +1633,10 @@ impl<'a> Checker<'a> {
                     region: CALL_REGION,
                     storage: None,
                     refs: Vec::new(),
+                    places: if handle_param { vec![CALL_REGION] } else { Vec::new() },
+                    stored: Vec::new(),
+                    field_places: HashMap::new(),
+                    elem_places: Vec::new(),
                     handle_param,
                     handle_origin,
                 },
@@ -1809,6 +1832,14 @@ impl<'a> Checker<'a> {
         self.ensure_store_outlives(value, &ty, home, None, "binding");
         let creator = creates_value(value);
         let (storage, refs) = self.binding_storage(value, &ty, region);
+        let (places, stored, field_places, elem_places) = if self.region_value_ty(&ty) {
+            match self.value_regions.get(&value.span).cloned() {
+                Some(info) => (info.places, info.stored, info.field_places, info.elem_places),
+                None => (vec![region], Vec::new(), HashMap::new(), Vec::new()),
+            }
+        } else {
+            (Vec::new(), Vec::new(), HashMap::new(), Vec::new())
+        };
         let handle_origin = if self.has_handle(&ty) {
             self.expr_handle_origin(value)
         } else {
@@ -1839,6 +1870,10 @@ impl<'a> Checker<'a> {
             region,
             storage,
             refs,
+            places,
+            stored,
+            field_places,
+            elem_places,
             handle_param: false,
             handle_origin,
         };
@@ -1909,30 +1944,32 @@ impl<'a> Checker<'a> {
                 self.typed_handle_value(value, &ty);
                 self.refine(target, &value_ty);
                 let (storage, refs) = self.binding_storage(value, &value_ty, region);
-                let (dest_region, owner_storage) = match &target.kind {
+                let (dest_regions, owner_storage) = match &target.kind {
                     ExprKind::Name(name) => (
-                        self.lookup_var(name).map(|var| var.home),
+                        self.lookup_var(name)
+                            .map(|var| vec![var.home])
+                            .unwrap_or_default(),
                         None,
                     ),
-                    ExprKind::Field { .. } | ExprKind::Index { .. } => {
+                    ExprKind::Field { target: base, .. } => {
                         let root = lvalue_root(target);
                         let var = root.as_deref().and_then(|root| self.lookup_var(root));
                         (
-                            var.map(|var| var.region),
-                            if matches!(target.kind, ExprKind::Field { .. }) {
-                                var.and_then(|var| var.storage)
-                            } else {
-                                None
-                            },
+                            self.possible_places_at(base),
+                            var.and_then(|var| var.storage),
                         )
                     }
-                    _ => (None, None),
+                    ExprKind::Index { target: base, .. } => (
+                        self.possible_places_at(base),
+                        None,
+                    ),
+                    _ => (Vec::new(), None),
                 };
-                if let Some(dest_region) = dest_region {
-                    self.ensure_store_outlives(
+                if !dest_regions.is_empty() {
+                    self.ensure_store_outlives_many(
                         value,
                         &value_ty,
-                        dest_region,
+                        &dest_regions,
                         owner_storage,
                         "assignment",
                     );
@@ -1978,6 +2015,7 @@ impl<'a> Checker<'a> {
                 } else {
                     None
                 };
+                let value_deps = self.value_regions.get(&value.span).cloned();
                 if let ExprKind::Name(name) = &target.kind {
                     if let Some(var) = self.var_mut(name) {
                         var.region = region;
@@ -1986,8 +2024,50 @@ impl<'a> Checker<'a> {
                         var.unique = creator;
                         var.storage = storage;
                         var.refs = refs;
+                        if let Some(info) = &value_deps {
+                            var.places = info.places.clone();
+                            var.stored = info.stored.clone();
+                            var.field_places = info.field_places.clone();
+                            var.elem_places = info.elem_places.clone();
+                        } else {
+                            var.places.clear();
+                            var.stored.clear();
+                            var.field_places.clear();
+                            var.elem_places.clear();
+                        }
                         if !var.handle_param {
                             var.handle_origin = value_handle_origin;
+                        }
+                    }
+                } else if matches!(target.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) {
+                    let stores_handle = self.region_value_ty(&value_ty);
+                    let field_name = match &target.kind {
+                        ExprKind::Field { name, .. } => Some(name.clone()),
+                        _ => None,
+                    };
+                    let is_index = matches!(target.kind, ExprKind::Index { .. });
+                    if let (Some(root), Some(info)) = (root.as_deref(), value_deps) {
+                        let mut places_to_store = Vec::new();
+                        if stores_handle {
+                            for place in info.places.iter().chain(info.stored.iter()) {
+                                Self::push_region(&mut places_to_store, *place);
+                            }
+                        }
+                        if let Some(var) = self.var_mut(root) {
+                            for place in &places_to_store {
+                                Self::push_region(&mut var.stored, *place);
+                            }
+                            if let Some(field_name) = field_name {
+                                let entry = var.field_places.entry(field_name).or_default();
+                                for place in &places_to_store {
+                                    Self::push_region(entry, *place);
+                                }
+                            }
+                            if is_index {
+                                for place in &places_to_store {
+                                    Self::push_region(&mut var.elem_places, *place);
+                                }
+                            }
                         }
                     }
                 }
@@ -2258,30 +2338,118 @@ impl<'a> Checker<'a> {
             return;
         }
         let mut refs = Vec::new();
+        let mut places = Vec::new();
+        let mut stored = Vec::new();
+        let mut field_places: HashMap<String, Vec<RegionId>> = HashMap::new();
+        let mut elem_places = Vec::new();
+        let mut explicit_places = false;
         match &expr.kind {
             ExprKind::Name(name) => {
+                explicit_places = true;
                 if let Some(var) = self.lookup_var(name) {
                     for region in &var.refs {
                         Self::push_region(&mut refs, *region);
                     }
+                    for region in &var.places {
+                        Self::push_region(&mut places, *region);
+                    }
+                    for region in &var.stored {
+                        Self::push_region(&mut stored, *region);
+                    }
+                    field_places = var.field_places.clone();
+                    elem_places = var.elem_places.clone();
                 }
             }
-            ExprKind::Field { target, .. } => {
+            ExprKind::Field { target, name } => {
+                explicit_places = true;
                 self.append_expr_full(target, &mut refs);
-            }
-            ExprKind::Index { target, .. } => {
-                self.append_expr_full(target, &mut refs);
-            }
-            ExprKind::Slice { target, .. } => {
-                if let Some(info) = self.value_regions.get(&target.span) {
-                    for region in &info.refs {
-                        Self::push_region(&mut refs, *region);
+                if let Some(info) = self.value_regions.get(&target.span).cloned() {
+                    if let Some(field_regions) = info.field_places.get(name) {
+                        for region in field_regions {
+                            Self::push_region(&mut places, *region);
+                        }
+                    } else if !info.stored.is_empty() {
+                        for region in &info.stored {
+                            Self::push_region(&mut places, *region);
+                        }
+                    } else {
+                        for region in &info.places {
+                            Self::push_region(&mut places, *region);
+                        }
+                    }
+                    for region in &info.stored {
+                        Self::push_region(&mut stored, *region);
                     }
                 }
             }
-            ExprKind::Variant { payload, .. } => {
+            ExprKind::Index { target, .. } => {
+                explicit_places = true;
+                self.append_expr_full(target, &mut refs);
+                if let Some(info) = self.value_regions.get(&target.span).cloned() {
+                    if !info.elem_places.is_empty() {
+                        for region in &info.elem_places {
+                            Self::push_region(&mut places, *region);
+                        }
+                    } else if !info.stored.is_empty() {
+                        for region in &info.stored {
+                            Self::push_region(&mut places, *region);
+                        }
+                    } else {
+                        for region in &info.places {
+                            Self::push_region(&mut places, *region);
+                        }
+                    }
+                    for region in &info.stored {
+                        Self::push_region(&mut stored, *region);
+                    }
+                }
+            }
+            ExprKind::Slice { target, .. } => {
+                explicit_places = true;
+                if let Some(info) = self.value_regions.get(&target.span).cloned() {
+                    for region in &info.refs {
+                        Self::push_region(&mut refs, *region);
+                    }
+                    for region in &info.places {
+                        Self::push_region(&mut places, *region);
+                    }
+                    for region in &info.stored {
+                        Self::push_region(&mut stored, *region);
+                    }
+                    field_places = info.field_places.clone();
+                    elem_places = info.elem_places.clone();
+                }
+            }
+            ExprKind::Variant { name, payload } => {
                 for arg in payload {
                     self.append_expr_full(arg, &mut refs);
+                }
+                explicit_places = true;
+                let payload_info = payload
+                    .first()
+                    .and_then(|arg| self.value_regions.get(&arg.span).cloned());
+                if self.is_unboxed_option(ty) {
+                    if name != "none" {
+                        if let Some(info) = payload_info {
+                            for region in &info.places {
+                                Self::push_region(&mut places, *region);
+                            }
+                            for region in &info.stored {
+                                Self::push_region(&mut stored, *region);
+                            }
+                            field_places = info.field_places;
+                            elem_places = info.elem_places;
+                        }
+                    }
+                } else {
+                    Self::push_region(&mut places, own_region);
+                    if let Some(info) = payload_info {
+                        for region in info.places.iter().chain(info.stored.iter()) {
+                            Self::push_region(&mut stored, *region);
+                        }
+                        field_places = info.field_places;
+                        elem_places = info.elem_places;
+                    }
                 }
             }
             ExprKind::Call { callee, args } => {
@@ -2293,18 +2461,49 @@ impl<'a> Checker<'a> {
                         if args.len() > 1 {
                             match &args[1].kind {
                                 ExprKind::NamedFields(fields) => {
-                                    for (_, value) in fields {
+                                    for (field, value) in fields {
                                         self.append_expr_full(value, &mut refs);
+                                        if let Some(info) = self.value_regions.get(&value.span).cloned() {
+                                            let entry = field_places.entry(field.clone()).or_default();
+                                            for region in info.places.iter().chain(info.stored.iter()) {
+                                                Self::push_region(entry, *region);
+                                                Self::push_region(&mut stored, *region);
+                                            }
+                                        }
                                     }
                                 }
                                 ExprKind::List(values) => {
                                     for value in values {
                                         self.append_expr_full(value, &mut refs);
+                                        if let Some(info) = self.value_regions.get(&value.span).cloned() {
+                                            for region in info.places.iter().chain(info.stored.iter()) {
+                                                Self::push_region(&mut elem_places, *region);
+                                                Self::push_region(&mut stored, *region);
+                                            }
+                                        }
                                     }
                                 }
                                 _ if !matches!(self.resolved(ty), Ty::Slice(_)) => {
-                                    for arg in &args[1..] {
+                                    let resolved_ty = self.resolved(ty);
+                                    let product = self.product_fields(&resolved_ty).unwrap_or_default();
+                                    for (index, arg) in args[1..].iter().enumerate() {
                                         self.append_expr_full(arg, &mut refs);
+                                        if let Some(info) = self.value_regions.get(&arg.span).cloned() {
+                                            let add_to_field = |field_places: &mut HashMap<String, Vec<RegionId>>, stored: &mut Vec<RegionId>| {
+                                                if let Some((field, _)) = product.get(index) {
+                                                    let entry = field_places.entry(field.clone()).or_default();
+                                                    for region in info.places.iter().chain(info.stored.iter()) {
+                                                        Self::push_region(entry, *region);
+                                                        Self::push_region(stored, *region);
+                                                    }
+                                                } else {
+                                                    for region in info.places.iter().chain(info.stored.iter()) {
+                                                        Self::push_region(stored, *region);
+                                                    }
+                                                }
+                                            };
+                                            add_to_field(&mut field_places, &mut stored);
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -2312,27 +2511,68 @@ impl<'a> Checker<'a> {
                         }
                     }
                     "copy" | "clone" => {
-                        if name == "copy" {
-                            if let Some(arg) = args.first() {
-                                self.append_expr_full(arg, &mut refs);
+                        if let Some(arg) = args.first() {
+                            if let Some(info) = self.value_regions.get(&arg.span).cloned() {
+                                if name == "copy" {
+                                    self.append_expr_full(arg, &mut refs);
+                                    explicit_places = true;
+                                    for region in &info.places {
+                                        Self::push_region(&mut places, *region);
+                                    }
+                                    for region in &info.stored {
+                                        Self::push_region(&mut stored, *region);
+                                    }
+                                    if places.is_empty() {
+                                        Self::push_region(&mut places, own_region);
+                                    }
+                                    field_places = info.field_places;
+                                    elem_places = info.elem_places;
+                                } else {
+                                    // clone reallocates its handle graph in the destination region
+                                    explicit_places = true;
+                                    Self::push_region(&mut places, own_region);
+                                    Self::push_region(&mut stored, own_region);
+                                    if !info.elem_places.is_empty() {
+                                        Self::push_region(&mut elem_places, own_region);
+                                    }
+                                }
                             }
                         }
                     }
                     "append" => {
+                        explicit_places = true;
                         if let Some(arg) = args.first() {
-                            if let Some(info) = self.value_regions.get(&arg.span) {
+                            if let Some(info) = self.value_regions.get(&arg.span).cloned() {
                                 for region in &info.refs {
                                     Self::push_region(&mut refs, *region);
+                                }
+                                for region in &info.places {
+                                    Self::push_region(&mut places, *region);
+                                }
+                                for region in &info.stored {
+                                    Self::push_region(&mut stored, *region);
+                                }
+                                for region in &info.elem_places {
+                                    Self::push_region(&mut elem_places, *region);
                                 }
                             }
                         }
                         if let Some(arg) = args.get(1) {
                             self.append_expr_full(arg, &mut refs);
+                            if let Some(info) = self.value_regions.get(&arg.span).cloned() {
+                                for region in info.places.iter().chain(info.stored.iter()) {
+                                    Self::push_region(&mut stored, *region);
+                                    Self::push_region(&mut elem_places, *region);
+                                }
+                            }
+                        }
+                        if places.is_empty() {
+                            Self::push_region(&mut places, own_region);
                         }
                     }
                     "map" => {
                         if let Some(arg) = args.get(1) {
-                            if let Some(info) = self.value_regions.get(&arg.span) {
+                            if let Some(info) = self.value_regions.get(&arg.span).cloned() {
                                 for region in &info.refs {
                                     Self::push_region(&mut refs, *region);
                                 }
@@ -2340,46 +2580,146 @@ impl<'a> Checker<'a> {
                         }
                     }
                     "transmute" | "transmute/deep" | "escape" => {
+                        explicit_places = true;
                         if let Some(arg) = args.first() {
-                            if let Some(info) = self.value_regions.get(&arg.span) {
+                            if let Some(info) = self.value_regions.get(&arg.span).cloned() {
                                 for region in &info.refs {
                                     Self::push_region(&mut refs, *region);
                                 }
+                                if name == "transmute/deep" || name == "escape" {
+                                    Self::push_region(&mut places, own_region);
+                                    field_places = info.field_places;
+                                    elem_places = info.elem_places;
+                                    for region in &info.stored {
+                                        Self::push_region(&mut stored, *region);
+                                    }
+                                } else {
+                                    for region in &info.places {
+                                        Self::push_region(&mut places, *region);
+                                    }
+                                    if places.is_empty() {
+                                        Self::push_region(&mut places, own_region);
+                                    }
+                                    field_places = info.field_places;
+                                    elem_places = info.elem_places;
+                                    for region in &info.stored {
+                                        Self::push_region(&mut stored, *region);
+                                    }
+                                }
+                            } else {
+                                Self::push_region(&mut places, own_region);
                             }
                         }
                     }
                     _ if self.types.contains_key(name) => {
-                        for arg in args {
+                        let resolved_ty = self.resolved(ty);
+                        let product = self.product_fields(&resolved_ty).unwrap_or_default();
+                        for (index, arg) in args.iter().enumerate() {
                             self.append_expr_full(arg, &mut refs);
+                            if let Some(info) = self.value_regions.get(&arg.span).cloned() {
+                                if let Some((field, _)) = product.get(index) {
+                                    let entry = field_places.entry(field.clone()).or_default();
+                                    for region in info.places.iter().chain(info.stored.iter()) {
+                                        Self::push_region(entry, *region);
+                                    }
+                                }
+                                for region in info.places.iter().chain(info.stored.iter()) {
+                                    Self::push_region(&mut stored, *region);
+                                }
+                            }
                         }
                     }
                     _ => {}
                 }
             }
             ExprKind::Or { value, fallback } => {
+                explicit_places = true;
                 self.append_expr_full(value, &mut refs);
                 self.append_expr_full(fallback, &mut refs);
+                for part in [value.as_ref(), fallback] {
+                    if let Some(info) = self.value_regions.get(&part.span).cloned() {
+                        for region in info.places.iter().chain(info.stored.iter()) {
+                            Self::push_region(&mut places, *region);
+                            Self::push_region(&mut stored, *region);
+                        }
+                        for (field, regions) in info.field_places {
+                            let entry = field_places.entry(field).or_default();
+                            for region in regions {
+                                Self::push_region(entry, region);
+                            }
+                        }
+                        for region in info.elem_places {
+                            Self::push_region(&mut elem_places, region);
+                        }
+                    }
+                }
             }
             _ => {}
+        }
+        if !explicit_places {
+            Self::push_region(&mut places, own_region);
         }
         let own = if self.is_unboxed_option(ty)
             && matches!(&expr.kind, ExprKind::Variant { name, .. } if name == "none")
         {
+            places.clear();
+            stored.clear();
+            field_places.clear();
+            elem_places.clear();
             None
         } else {
             Some(own_region)
         };
         self.value_regions.insert(
             expr.span,
-            RegionDeps { own, refs },
+            RegionDeps {
+                own,
+                refs,
+                places,
+                stored,
+                field_places,
+                elem_places,
+            },
         );
     }
 
-    fn ensure_store_outlives(
+    fn possible_places_at(&self, expr: &Expr) -> Vec<RegionId> {
+        let mut out = Vec::new();
+        match &expr.kind {
+            ExprKind::Name(name) => {
+                if let Some(var) = self.lookup_var(name) {
+                    for region in &var.places {
+                        Self::push_region(&mut out, *region);
+                    }
+                    Self::push_region(&mut out, var.region);
+                }
+            }
+            _ => {
+                if let Some(info) = self.value_regions.get(&expr.span) {
+                    for region in info.places.iter().chain(info.stored.iter()) {
+                        Self::push_region(&mut out, *region);
+                    }
+                }
+                if out.is_empty() {
+                    if let Some(root) = lvalue_root(expr) {
+                        if let Some(var) = self.lookup_var(&root) {
+                            for region in &var.stored {
+                                Self::push_region(&mut out, *region);
+                            }
+                            Self::push_region(&mut out, var.region);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn ensure_store_outlives_many(
         &mut self,
         value: &Expr,
         ty: &Ty,
-        dest: RegionId,
+        dests: &[RegionId],
         owner_storage: Option<RegionId>,
         what: &str,
     ) {
@@ -2394,44 +2734,63 @@ impl<'a> Checker<'a> {
             _ => None,
         };
         let mut deps = Vec::new();
-        if let Some(own) = info.own {
-            Self::push_region(&mut deps, own);
-        }
-        for region in info.refs {
-            Self::push_region(&mut deps, region);
-        }
-        for dep in deps {
-            if let Some(storage) = source_storage {
-                if self.is_ancestor(storage, dep) {
-                    continue;
-                }
+        if !info.places.is_empty() {
+            for region in &info.places {
+                Self::push_region(&mut deps, *region);
             }
-            if let Some(storage) = owner_storage {
-                if self.is_ancestor(storage, dep) {
-                    continue;
-                }
+        } else if info.own.is_some() || !info.refs.is_empty() {
+            if let Some(own) = info.own {
+                Self::push_region(&mut deps, own);
             }
-            let outlives = self.is_ancestor(dep, dest)
-                || (self.regions.get(dep).map(|node| &node.kind) == Some(&RegionKind::Storage)
-                    && self
-                        .regions
-                        .get(dep)
-                        .and_then(|node| node.parent)
-                        .map_or(false, |header| self.is_ancestor(header, dest)));
-            if !outlives {
-                self.error(
-                    value.span,
-                    format!(
-                        "`{what}` stores a handle from region `{}` that does not outlive destination region `{}`",
-                        self.region_label(dep),
-                        self.region_label(dest)
-                    ),
-                );
-                return;
+            for region in info.refs {
+                Self::push_region(&mut deps, region);
+            }
+        }
+        for dest in dests {
+            for dep in &deps {
+                if let Some(storage) = source_storage {
+                    if self.is_ancestor(storage, *dep) {
+                        continue;
+                    }
+                }
+                if let Some(storage) = owner_storage {
+                    if self.is_ancestor(storage, *dep) {
+                        continue;
+                    }
+                }
+                let outlives = self.is_ancestor(*dep, *dest)
+                    || (self.regions.get(*dep).map(|node| &node.kind)
+                        == Some(&RegionKind::Storage)
+                        && self
+                            .regions
+                            .get(*dep)
+                            .and_then(|node| node.parent)
+                            .map_or(false, |header| self.is_ancestor(header, *dest)));
+                if !outlives {
+                    self.error(
+                        value.span,
+                        format!(
+                            "`{what}` stores a handle from region `{}` that does not outlive destination region `{}`",
+                            self.region_label(*dep),
+                            self.region_label(*dest)
+                        ),
+                    );
+                    return;
+                }
             }
         }
     }
 
+    fn ensure_store_outlives(
+        &mut self,
+        value: &Expr,
+        ty: &Ty,
+        dest: RegionId,
+        owner_storage: Option<RegionId>,
+        what: &str,
+    ) {
+        self.ensure_store_outlives_many(value, ty, &[dest], owner_storage, what);
+    }
 
     fn size_expr(&mut self, expr: &Expr) -> Ty {
         let size = Ty::Int(Int::U64);
@@ -2939,6 +3298,10 @@ impl<'a> Checker<'a> {
                 let mut unique = true;
                 let mut regions = Vec::new();
                 let mut refs = Vec::new();
+                let mut places = Vec::new();
+                let mut stored = Vec::new();
+                let mut field_places: HashMap<String, Vec<RegionId>> = HashMap::new();
+                let mut elem_places = Vec::new();
                 let mut ty = merged[si][&name].ty.clone();
                 let mut storage = merged[si][&name].storage;
                 let mut first_storage = true;
@@ -2953,6 +3316,29 @@ impl<'a> Checker<'a> {
                             for region in &var.refs {
                                 if !refs.contains(region) {
                                     refs.push(*region);
+                                }
+                            }
+                            for region in &var.places {
+                                if !places.contains(region) {
+                                    places.push(*region);
+                                }
+                            }
+                            for region in &var.stored {
+                                if !stored.contains(region) {
+                                    stored.push(*region);
+                                }
+                            }
+                            for (field, regions) in &var.field_places {
+                                let entry = field_places.entry(field.clone()).or_default();
+                                for region in regions {
+                                    if !entry.contains(region) {
+                                        entry.push(*region);
+                                    }
+                                }
+                            }
+                            for region in &var.elem_places {
+                                if !elem_places.contains(region) {
+                                    elem_places.push(*region);
                                 }
                             }
                             if first_storage {
@@ -2991,6 +3377,10 @@ impl<'a> Checker<'a> {
                     var.region = region;
                     var.storage = storage;
                     var.refs = refs;
+                    var.places = places;
+                    var.stored = stored;
+                    var.field_places = field_places;
+                    var.elem_places = elem_places;
                 }
             }
         }
@@ -3168,8 +3558,39 @@ impl<'a> Checker<'a> {
             self.restore_state(&base);
             self.scopes.push(HashMap::new());
             let mut bindings = Vec::new();
-            self.bind_pattern(&arm.pattern, &ty, &mut bindings);
-            for (name, binding_ty, span) in bindings {
+            let value_info = self.value_regions.get(&value.span).cloned();
+            let binding_refs = value_info.as_ref().map(|info| info.refs.clone()).unwrap_or_default();
+            let binding_places = value_info.as_ref().map(|info| info.places.clone()).unwrap_or_default();
+            let binding_stored = value_info.as_ref().map(|info| info.stored.clone()).unwrap_or_default();
+            let binding_fields = value_info
+                .as_ref()
+                .map(|info| info.field_places.clone())
+                .unwrap_or_default();
+            let binding_elem = value_info
+                .as_ref()
+                .map(|info| info.elem_places.clone())
+                .unwrap_or_default();
+            self.bind_pattern(
+                &arm.pattern,
+                &ty,
+                &binding_refs,
+                &binding_places,
+                &binding_stored,
+                &binding_fields,
+                &binding_elem,
+                &mut bindings,
+            );
+            for binding in bindings {
+                let PatternBinding {
+                    name,
+                    ty: binding_ty,
+                    span,
+                    refs,
+                    places,
+                    stored,
+                    field_places,
+                    elem_places,
+                } = binding;
                 if self.report {
                     self.local_types
                         .push((span, format!("binding `{name}`"), binding_ty.clone()));
@@ -3188,7 +3609,11 @@ impl<'a> Checker<'a> {
                         home: value_region,
                         region: value_region,
                         storage: None,
-                        refs: Vec::new(),
+                        refs,
+                        places,
+                        stored,
+                        field_places,
+                        elem_places,
                         handle_param: false,
                         handle_origin: None,
                     },
@@ -3228,7 +3653,17 @@ impl<'a> Checker<'a> {
         ty
     }
 
-    fn bind_pattern(&mut self, pattern: &Pattern, ty: &Ty, out: &mut Vec<(String, Ty, Span)>) {
+    fn bind_pattern(
+        &mut self,
+        pattern: &Pattern,
+        ty: &Ty,
+        refs: &[RegionId],
+        places: &[RegionId],
+        stored: &[RegionId],
+        field_places: &HashMap<String, Vec<RegionId>>,
+        elem_places: &[RegionId],
+        out: &mut Vec<PatternBinding>,
+    ) {
         if self.report {
             let resolved = self.resolved(ty);
             self.typed_patterns.insert(pattern.span, resolved);
@@ -3240,7 +3675,16 @@ impl<'a> Checker<'a> {
                     let resolved = self.resolved(ty);
                     self.typed_bindings.insert(pattern.span, resolved);
                 }
-                out.push((name.clone(), ty.clone(), pattern.span))
+                out.push(PatternBinding {
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    span: pattern.span,
+                    refs: refs.to_vec(),
+                    places: places.to_vec(),
+                    stored: stored.to_vec(),
+                    field_places: field_places.clone(),
+                    elem_places: elem_places.to_vec(),
+                })
             }
             PatternKind::Variant { name, fields } => {
                 let mut ty = self.resolved(ty);
@@ -3255,7 +3699,7 @@ impl<'a> Checker<'a> {
                     } else if owners.is_empty() {
                         self.error(pattern.span, format!("unknown variant `.{name}`"));
                         for field in fields {
-                            self.bind_pattern(field, &Ty::Unknown, out);
+                            self.bind_pattern(field, &Ty::Unknown, refs, &[], &[], field_places, &[], out);
                         }
                         return;
                     } else {
@@ -3264,7 +3708,7 @@ impl<'a> Checker<'a> {
                             format!("variant `.{name}` is ambiguous; annotate the value"),
                         );
                         for field in fields {
-                            self.bind_pattern(field, &Ty::Unknown, out);
+                            self.bind_pattern(field, &Ty::Unknown, refs, &[], &[], field_places, &[], out);
                         }
                         return;
                     }
@@ -3272,7 +3716,7 @@ impl<'a> Checker<'a> {
                 let Some(variants) = variants else {
                     if matches!(self.whnf(&ty), Ty::Unknown) {
                         for field in fields {
-                            self.bind_pattern(field, &Ty::Unknown, out);
+                            self.bind_pattern(field, &Ty::Unknown, refs, &[], &[], field_places, &[], out);
                         }
                     } else {
                         self.error(pattern.span, format!("cannot match `.{name}` on type {ty}"));
@@ -3287,11 +3731,35 @@ impl<'a> Checker<'a> {
                 if fields.len() > 1 {
                     self.error(pattern.span, format!("variant `.{name}` takes one payload"));
                 }
+                let mut payload_places = places.to_vec();
+                if !self.is_unboxed_option(&ty) {
+                    for region in stored {
+                        Self::push_region(&mut payload_places, *region);
+                    }
+                }
+                let payload_stored = if self.is_unboxed_option(&ty) {
+                    stored.to_vec()
+                } else {
+                    let mut regions = stored.to_vec();
+                    for region in places {
+                        Self::push_region(&mut regions, *region);
+                    }
+                    regions
+                };
                 match (payload, fields.first()) {
                     (None, Some(_)) => {
                         self.error(pattern.span, format!("variant `.{name}` has no payload"))
                     }
-                    (Some(payload), Some(field)) => self.bind_pattern(field, payload, out),
+                    (Some(payload), Some(field)) => self.bind_pattern(
+                        field,
+                        payload,
+                        refs,
+                        &payload_places,
+                        &payload_stored,
+                        field_places,
+                        elem_places,
+                        out,
+                    ),
                     _ => {}
                 }
             }
@@ -3959,6 +4427,14 @@ impl<'a> Checker<'a> {
                     region: outer_region,
                     storage: None,
                     refs: Vec::new(),
+                    places: if self.has_handle(&ty) {
+                        vec![outer_region]
+                    } else {
+                        Vec::new()
+                    },
+                    stored: Vec::new(),
+                    field_places: HashMap::new(),
+                    elem_places: Vec::new(),
                     handle_param: false,
                     handle_origin: None,
                 },

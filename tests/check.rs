@@ -2850,3 +2850,33 @@ end
         "does not outlive destination",
     );
 }
+
+#[test]
+fn tracks_loaded_handle_pointee_regions() {
+    assert_err(
+        r#"
+type node =
+    name []u8
+    next (option node)
+    prev (option node)
+end
+
+main =
+    region long
+        mut o := (new node (.name "long"))
+        region short
+            mut x := (new node (.name "short"))
+            x.next = (.some o)
+            match x.next
+            .some same-o
+                same-o.prev = (.some x)
+            .none
+                (puts "none")
+            end
+        end
+    end
+end
+"#,
+        "does not outlive destination region",
+    );
+}
