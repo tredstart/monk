@@ -649,6 +649,61 @@ static void test_slices_and_bytes(void) {
     check_clean("slices_and_bytes");
 }
 
+static void test_slice_append(void) {
+    bamm_arena_id a = bamm_arena_open("slice-append");
+    bamm_handle arr = bamm_alloc_in(a, 5 * sizeof(int32_t), 4);
+    int32_t init[5] = {1, 2, 3, 4, 5};
+    bamm_handle_write(arr, 0, init, sizeof init);
+    bamm_slice s;
+    bamm_slice_all(arr, sizeof(int32_t), &s);
+
+    int32_t next = 6;
+    bamm_slice six;
+    bamm_slice_append(&s, &next, sizeof next, 4, &six);
+    CHECK(bamm_slice_len(&six) == 6);
+    CHECK(six.storage != arr);
+    for (int i = 0; i < 6; i++) {
+        int32_t *v = bamm_slice_at(&six, sizeof(int32_t), (size_t)i);
+        CHECK(v && *v == i + 1);
+    }
+
+    int32_t seven_val = 7;
+    bamm_slice seven;
+    bamm_slice_append(&six, &seven_val, sizeof seven_val, 4, &seven);
+    CHECK(bamm_slice_len(&seven) == 7);
+    CHECK(seven.storage == six.storage);
+    int32_t *last = bamm_slice_at(&seven, sizeof(int32_t), 6);
+    CHECK(last && *last == 7);
+
+    bamm_slice mid;
+    bamm_slice_sub(&seven, 2, 4, &mid);
+    int32_t extra = 99;
+    bamm_slice moved;
+    bamm_slice_append(&mid, &extra, sizeof extra, 4, &moved);
+    CHECK(bamm_slice_len(&moved) == 3);
+    CHECK(moved.storage != seven.storage);
+    CHECK(moved.offset == 0);
+    CHECK(*(int32_t *)bamm_slice_at(&moved, sizeof(int32_t), 0) == 3);
+    CHECK(*(int32_t *)bamm_slice_at(&moved, sizeof(int32_t), 1) == 4);
+    CHECK(*(int32_t *)bamm_slice_at(&moved, sizeof(int32_t), 2) == 99);
+    CHECK(bamm_slice_len(&seven) == 7);
+    CHECK(*(int32_t *)bamm_slice_at(&seven, sizeof(int32_t), 2) == 3);
+
+    bamm_handle empty = bamm_alloc_in(a, 0, 4);
+    bamm_slice es;
+    bamm_slice_all(empty, sizeof(int32_t), &es);
+    int32_t one = 11;
+    bamm_slice first;
+    bamm_slice_append(&es, &one, sizeof one, 4, &first);
+    CHECK(bamm_slice_len(&first) == 1);
+    CHECK(*(int32_t *)bamm_slice_at(&first, sizeof(int32_t), 0) == 11);
+
+    bamm_arena_close(a);
+    CHECK(!bamm_handle_is_alive(first.storage));
+    CHECK(!bamm_handle_is_alive(seven.storage));
+    check_clean("slice_append");
+}
+
 static void test_escape_slice_storage(void) {
     bamm_handle before = bamm_alloc(8, 8);
     bamm_arena_id sub = bamm_subarena_open("slice-storage");
@@ -756,6 +811,7 @@ int main(int argc, char **argv) {
     test_owning_storage();
     test_movement();
     test_slices_and_bytes();
+    test_slice_append();
     test_escape_slice_storage();
     test_puts();
     test_leak_tools();

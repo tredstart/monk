@@ -23,6 +23,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 "ffi-copy" => return self.lower_ffi_copy(args),
                 "invalidate" => return self.lower_invalidate(args),
                 "escape" => return self.lower_escape(args),
+                "append" => return self.lower_append(args),
                 "as" => return self.lower_as(expr, args),
                 "len" => return self.lower_len(args),
                 "+" | "-" | "*" | "/" | "%" => return self.lower_arith(name, args),
@@ -795,6 +796,43 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.b.emit(format!("storel {target}, {target_ptr}"));
         }
         Ok(result)
+    }
+
+    fn lower_append(&mut self, args: &[Expr]) -> Result<Val, String> {
+        if args.len() != 2 {
+            return Err("`append` takes a slice and an element".to_string());
+        }
+        let slice_ty = self.expr_ty(args[0].span)?;
+        let Ty::Slice(item_ty) = slice_ty else {
+            return Err("`append` needs a slice".to_string());
+        };
+        let elem_ty = *item_ty;
+        let slice = self.lower_expr(&args[0])?;
+        let slice_ptr = match &slice {
+            Val::Slice(ptr) => self.ptr_reg(ptr),
+            _ => return Err("`append` needs a slice".to_string()),
+        };
+        let actual = self.expr_ty(args[1].span)?;
+        let value = self.lower_expr(&args[1])?;
+        let value = self.coerce_to(value, &actual, &elem_ty)?;
+        let layout = self.md.value_layout(&elem_ty);
+        let elem_size = layout.size.max(1);
+        let elem_align = layout.align.max(1);
+        let value_slot = self.alloc_slot(elem_size);
+        self.store_to_ptr(&value_slot, 0, &elem_ty, &value)?;
+        let value_ptr = self.ptr_reg(&value_slot);
+        let out = self.alloc_slot(24);
+        self.call_void(
+            "$bamm_slice_append",
+            &[
+                format!("l {slice_ptr}"),
+                format!("l {value_ptr}"),
+                format!("l {elem_size}"),
+                format!("l {elem_align}"),
+                format!("l {out}"),
+            ],
+        );
+        Ok(Val::Slice(out))
     }
 
     fn lower_as(&mut self, expr: &Expr, args: &[Expr]) -> Result<Val, String> {

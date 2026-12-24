@@ -43,18 +43,11 @@ extern c-rename from to = "rename"
 
 --@ []u8 []u8 []u8
 append-bytes left right =
-  left-len := (len left)
-  right-len := (len right)
-  mut out := (new []u8 (+ left-len right-len))
+  mut out := left
   mut i := 0
-  while (< i left-len)
-    out[i] = left[i]
+  while (< i (len right))
+    out = (append out right[i])
     i = (+ i 1)
-  end
-  mut j := 0
-  while (< j right-len)
-    out[(+ left-len j)] = right[j]
-    j = (+ j 1)
   end
   out
 end

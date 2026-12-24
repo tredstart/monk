@@ -2241,6 +2241,18 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
+                    "append" => {
+                        if let Some(arg) = args.first() {
+                            if let Some(info) = self.value_regions.get(&arg.span) {
+                                for region in &info.refs {
+                                    Self::push_region(&mut refs, *region);
+                                }
+                            }
+                        }
+                        if let Some(arg) = args.get(1) {
+                            self.append_expr_full(arg, &mut refs);
+                        }
+                    }
                     "transmute" | "transmute/deep" | "escape" => {
                         if let Some(arg) = args.first() {
                             if let Some(info) = self.value_regions.get(&arg.span) {
@@ -4067,6 +4079,7 @@ impl<'a> Checker<'a> {
             "copy" | "clone" | "transmute" | "transmute/deep" => {
                 Some(self.movement(name, args, span))
             }
+            "append" => Some(self.append_expr(args, span)),
             "invalidate" => Some(self.invalidate_expr(args, span)),
             "escape" => Some(self.escape_expr(args, span)),
             "as" => Some(self.cast_expr(args, span)),
@@ -4403,6 +4416,50 @@ impl<'a> Checker<'a> {
                 self.last_region = destination.unwrap_or(fallback_region);
                 ty
             }
+        }
+    }
+
+    fn append_expr(&mut self, args: &[Expr], span: Span) -> Ty {
+        if !self.check_arity("append", args, 2, span) {
+            self.last_region = self.current_region();
+            return Ty::Unknown;
+        }
+        let slice_ty = self.expr(&args[0], &Ty::Unknown);
+        let slice_region = self.last_region;
+        let slice_ty = self.resolved(&slice_ty);
+        let elem_ty = match &slice_ty {
+            Ty::Slice(item) => Some((**item).clone()),
+            Ty::Infer(_) => {
+                let item = self.fresh();
+                let slice = Ty::Slice(Box::new(item.clone()));
+                self.unify_types(&slice_ty, &slice);
+                Some(item)
+            }
+            Ty::Unknown => None,
+            other => {
+                self.error(
+                    args[0].span,
+                    format!("`append` needs a slice, found {other}"),
+                );
+                None
+            }
+        };
+        let value_expected = elem_ty.clone().unwrap_or(Ty::Unknown);
+        let value_ty = self.expr(&args[1], &value_expected);
+        let value_ty = self.resolved(&value_ty);
+        if has_ptr(&value_ty) {
+            self.error(args[1].span, "`ptr` cannot be stored in a slice element");
+        }
+        if let Some(elem_ty) = elem_ty {
+            self.mark_aliased(&args[0], &slice_ty);
+            self.mark_aliased(&args[1], &value_ty);
+            self.typed_handle_value(&args[1], &elem_ty);
+            self.ensure_store_outlives(&args[1], &value_ty, slice_region, None, "append");
+            self.last_region = slice_region;
+            Ty::Slice(Box::new(elem_ty))
+        } else {
+            self.last_region = slice_region;
+            Ty::Unknown
         }
     }
 

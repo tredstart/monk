@@ -2618,3 +2618,44 @@ end
         "use `transmute/deep`",
     );
 }
+
+#[test]
+fn checks_append_slices_and_lifetimes() {
+    assert_ok(
+        r#"
+--@ i32 []i32
+build n =
+    mut out := (new []i32 0)
+    mut i := 0
+    while (< i n)
+        out = (append out i)
+        i = (+ i 1)
+    end
+    out
+end
+"#,
+    );
+    assert_err(
+        r#"
+--@ i32 i32
+bad x =
+    (append x 1)
+end
+"#,
+        "`append` needs a slice",
+    );
+    assert_err(
+        r#"
+--@ []u8 []u8
+bad bytes =
+    mut out := (new [][]u8 0)
+    subregion scratch
+        inner := (new []u8 bytes)
+        out = (append out inner)
+    end
+    out
+end
+"#,
+        "`append` stores a handle from region",
+    );
+}

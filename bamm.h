@@ -151,6 +151,10 @@ void bamm_slice_sub(const bamm_slice *s, size_t start, size_t end, bamm_slice *o
 size_t bamm_slice_len(const bamm_slice *s);
 void *bamm_slice_at(const bamm_slice *s, size_t elem_size, size_t index);
 void bamm_slice_copy(const bamm_slice *dst, const bamm_slice *src, size_t elem_size);
+// Append one element, reusing the slice backing when possible and growing
+// in the backing storage's arena otherwise.
+void bamm_slice_append(const bamm_slice *s, const void *value, size_t elem_size,
+                       size_t elem_align, bamm_slice *out);
 
 // Print a byte slice followed by a newline to stdout.
 void bamm_puts(const bamm_slice *s);

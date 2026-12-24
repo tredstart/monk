@@ -339,6 +339,12 @@ middle-bytes bytes =
   bytes[1:3]
 end
 
+// append returns an updated slice, reusing spare capacity or growing it.
+--@ []i32 i32 []i32
+append-number numbers value =
+  (append numbers value)
+end
+
 // `puts` writes a []u8 slice plus a newline to stdout.
 --@ []u8 void
 print-bytes bytes =

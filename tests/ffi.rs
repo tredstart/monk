@@ -463,3 +463,56 @@ end
     assert_eq!(String::from_utf8_lossy(&output.stdout), "ffi ok\n");
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn runs_slice_append_end_to_end() {
+    let dir = temp_dir("append");
+    write(
+        &dir,
+        "main.mk",
+        r#"
+--@ i32 i32 []i32
+build n step =
+    mut out := (new []i32 0)
+    mut i := 0
+    while (< i n)
+        out = (append out (* i step))
+        i = (+ i 1)
+    end
+    out
+end
+
+main =
+    xs := (build 7 10)
+    mut rows := (new [][]u8 0)
+    rows = (append rows (new []u8 "abc"))
+    rows = (append rows (new []u8 "de"))
+    ok := (and
+        (= (len xs) 7)
+        (= xs[0] 0)
+        (= xs[3] 30)
+        (= xs[6] 60)
+        (= (len rows) 2)
+        (= (len rows[0]) 3)
+        (= rows[0][0] 97)
+        (= rows[0][2] 99)
+        (= (len rows[1]) 2)
+        (= rows[1][1] 101))
+    if ok
+        (puts "append ok")
+    else
+        (puts "append bad")
+    end
+end
+"#,
+    );
+    let exe = env!("CARGO_BIN_EXE_monk");
+    run_checked(Command::new(exe).current_dir(&dir).arg("main.mk"));
+    let output = Command::new(dir.join("build/main"))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "append ok\n");
+    fs::remove_dir_all(&dir).unwrap();
+}

@@ -1107,6 +1107,43 @@ void bamm_slice_copy(const bamm_slice *dst, const bamm_slice *src,
     memmove(dp, sp, checked_mul(dst->len, elem_size));
 }
 
+void bamm_slice_append(const bamm_slice *s, const void *value,
+                       size_t elem_size, size_t elem_align,
+                       bamm_slice *out) {
+    require_init();
+    if (!s || !value || !out || elem_size == 0)
+        bamm_panic("slice_append: invalid argument");
+    slice_validate(s, elem_size, "slice_append");
+    if (s->len == SIZE_MAX) bamm_panic("slice_append: length overflow");
+    size_t new_len = s->len + 1;
+    bamm_handle_entry *se = entry_required(s->storage, "slice_append");
+    bamm_arena *a = se->arena;
+    size_t capacity = se->size / elem_size;
+    if (s->offset == 0 && new_len <= capacity) {
+        memmove(se->base + checked_mul(s->len, elem_size), value, elem_size);
+        *out = *s;
+        out->len = new_len;
+        return;
+    }
+    size_t cap = new_len;
+    if (cap > 4) {
+        if (cap > SIZE_MAX / 2) bamm_panic("slice_append: size overflow");
+        cap *= 2;
+    }
+    size_t bytes = checked_mul(cap, elem_size);
+    bamm_handle out_handle = alloc_entry_in(a, bytes, elem_align, BAMM_KIND_RAW);
+    bamm_handle_entry *oe = entry_required(out_handle, "slice_append");
+    if (s->len != 0) {
+        se = entry_required(s->storage, "slice_append");
+        memmove(oe->base, se->base + checked_mul(s->offset, elem_size),
+                checked_mul(s->len, elem_size));
+    }
+    memmove(oe->base + checked_mul(s->len, elem_size), value, elem_size);
+    out->storage = out_handle;
+    out->offset = 0;
+    out->len = new_len;
+}
+
 void bamm_puts(const bamm_slice *s) {
     require_init();
     slice_validate(s, 1, "puts");
