@@ -133,6 +133,16 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         t
     }
 
+    pub(crate) fn zero_slot(&mut self, slot: &str, size: u64) {
+        let total = align_up(size.max(1), 8);
+        let mut off = 0;
+        while off < total {
+            let p = self.temp_ptr_offset(slot, off);
+            self.b.emit(format!("storel 0, {p}"));
+            off += 8;
+        }
+    }
+
     pub(crate) fn copy_slice_bytes(&mut self, dst: &str, dst_off: u64, src: &str, src_off: u64) {
         for i in 0..3u64 {
             let off = i * 8;
@@ -683,6 +693,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 index,
             } => {
                 let slice_ty = self.expr_ty(slice_expr.span)?;
+                if self.md.table_args(&slice_ty).is_some() {
+                    return self.lower_table_assign(slice_expr, index, value);
+                }
                 let elem_ty = match slice_ty {
                     Ty::Slice(item) => *item,
                     other => return Err(format!("cannot index {other}")),
@@ -699,6 +712,119 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
             _ => Err("unsupported assignment target".to_string()),
         }
+    }
+
+    fn lower_table_assign(
+        &mut self,
+        table_expr: &Expr,
+        index: &Expr,
+        value: &Expr,
+    ) -> Result<(), String> {
+        let table_ty = self.expr_ty(table_expr.span)?;
+        let (key_ty, val_ty) = self
+            .md
+            .table_args(&table_ty)
+            .ok_or_else(|| format!("{table_ty} is not a table"))?;
+        let (keys_off, keys_ty) = self
+            .md
+            .field_type_offset(&table_ty, "keys")
+            .ok_or_else(|| format!("missing keys field on {table_ty}"))?;
+        let (values_off, values_ty) = self
+            .md
+            .field_type_offset(&table_ty, "values")
+            .ok_or_else(|| format!("missing values field on {table_ty}"))?;
+        let table_val = self.lower_expr(table_expr)?;
+        let handle = self.ptr_reg(table_val.str());
+        let key_val = self.lower_expr(index)?;
+        let key_actual = self.expr_ty(index.span)?;
+        let key_val = self.coerce_to(key_val, &key_actual, &key_ty)?;
+        let val = self.lower_expr(value)?;
+        let val_actual = self.expr_ty(value.span)?;
+        let val = self.coerce_to(val, &val_actual, &val_ty)?;
+        let keys = self.read_from_handle(&handle, keys_off, &keys_ty)?;
+        let values = self.read_from_handle(&handle, values_off, &values_ty)?;
+        let keys_ptr = match &keys {
+            Val::Slice(p) => self.ptr_reg(p),
+            _ => return Err("table keys is not a slice".to_string()),
+        };
+        let values_ptr = match &values {
+            Val::Slice(p) => self.ptr_reg(p),
+            _ => return Err("table values is not a slice".to_string()),
+        };
+        let key_lay = self.md.value_layout(&key_ty);
+        let key_size = key_lay.size.max(1);
+        let key_align = key_lay.align.max(1);
+        let (key_ptr, key_kind) = if matches!(key_ty, Ty::Slice(_)) {
+            match &key_val {
+                Val::Slice(p) => (self.ptr_reg(p), 1),
+                _ => return Err("expected slice table key".to_string()),
+            }
+        } else {
+            let slot = self.alloc_slot(key_size);
+            self.store_to_ptr(&slot, 0, &key_ty, &key_val)?;
+            (self.ptr_reg(&slot), 0)
+        };
+        let val_lay = self.md.value_layout(&val_ty);
+        let val_size = val_lay.size.max(1);
+        let val_align = val_lay.align.max(1);
+        let val_slot = self.alloc_slot(val_size);
+        self.store_to_ptr(&val_slot, 0, &val_ty, &val)?;
+        let val_ptr = self.ptr_reg(&val_slot);
+        let idx = self.call_l(
+            "$bamm_table_find",
+            &[
+                format!("l {keys_ptr}"),
+                format!("l {key_size}"),
+                format!("w {key_kind}"),
+                format!("l {key_ptr}"),
+            ],
+        );
+        let keys_len = self.load_raw_l(&keys_ptr, 16);
+        let found = self.b.temp();
+        self.b.emit(format!("{found} =w csltl {idx}, {keys_len}"));
+        let update = self.b.label("table_update");
+        let insert = self.b.label("table_insert");
+        let done = self.b.label("table_assign_done");
+        self.b.branch(&found, &update, &insert);
+        self.b.start_label(&update);
+        let elem_ptr = self.call_l(
+            "$bamm_slice_at",
+            &[
+                format!("l {values_ptr}"),
+                format!("l {val_size}"),
+                format!("l {idx}"),
+            ],
+        );
+        self.store_to_ptr(&elem_ptr, 0, &val_ty, &val)?;
+        self.b.jump(&done);
+        self.b.start_label(&insert);
+        let out_keys = self.alloc_slot(24);
+        let out_vals = self.alloc_slot(24);
+        self.call_void(
+            "$bamm_slice_append",
+            &[
+                format!("l {keys_ptr}"),
+                format!("l {key_ptr}"),
+                format!("l {key_size}"),
+                format!("l {key_align}"),
+                format!("l {out_keys}"),
+            ],
+        );
+        self.call_void(
+            "$bamm_slice_append",
+            &[
+                format!("l {values_ptr}"),
+                format!("l {val_ptr}"),
+                format!("l {val_size}"),
+                format!("l {val_align}"),
+                format!("l {out_vals}"),
+            ],
+        );
+        self.write_to_handle(&handle, keys_off, &keys_ty, &Val::Slice(out_keys))?;
+        self.write_to_handle(&handle, values_off, &values_ty, &Val::Slice(out_vals))?;
+        self.b.jump(&done);
+        self.b.start_label(&done);
+        Ok(())
     }
 
     pub(crate) fn slice_at_pointer(

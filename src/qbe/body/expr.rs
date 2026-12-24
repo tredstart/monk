@@ -132,6 +132,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
 
     fn lower_index(&mut self, target: &Expr, index: &Expr) -> Result<Val, String> {
         let target_ty = self.expr_ty(target.span)?;
+        if self.md.table_args(&target_ty).is_some() {
+            return self.lower_table_index(target, index);
+        }
         let elem_ty = match target_ty {
             Ty::Slice(item) => *item,
             other => return Err(format!("cannot index {other}")),
@@ -142,6 +145,122 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let index_l = self.to_size_l(index_val, &index_ty)?;
         let ptr = self.slice_at_pointer(&slice_val, &elem_ty, &index_l)?;
         self.load_from_ptr(&ptr, 0, &elem_ty)
+    }
+
+    fn lower_table_index(&mut self, target: &Expr, index: &Expr) -> Result<Val, String> {
+        let table_ty = self.expr_ty(target.span)?;
+        let (key_ty, val_ty) = self
+            .md
+            .table_args(&table_ty)
+            .ok_or_else(|| format!("{table_ty} is not a table"))?;
+        let (keys_off, keys_ty) = self
+            .md
+            .field_type_offset(&table_ty, "keys")
+            .ok_or_else(|| format!("missing keys field on {table_ty}"))?;
+        let (values_off, values_ty) = self
+            .md
+            .field_type_offset(&table_ty, "values")
+            .ok_or_else(|| format!("missing values field on {table_ty}"))?;
+        let table_val = self.lower_expr(target)?;
+        let handle = self.ptr_reg(table_val.str());
+        let key_val = self.lower_expr(index)?;
+        let key_actual = self.expr_ty(index.span)?;
+        let key_val = self.coerce_to(key_val, &key_actual, &key_ty)?;
+        let keys = self.read_from_handle(&handle, keys_off, &keys_ty)?;
+        let values = self.read_from_handle(&handle, values_off, &values_ty)?;
+        let keys_ptr = match &keys {
+            Val::Slice(p) => self.ptr_reg(p),
+            _ => return Err("table keys is not a slice".to_string()),
+        };
+        let values_ptr = match &values {
+            Val::Slice(p) => self.ptr_reg(p),
+            _ => return Err("table values is not a slice".to_string()),
+        };
+        let key_lay = self.md.value_layout(&key_ty);
+        let key_size = key_lay.size.max(1);
+        let (key_ptr, key_kind) = if matches!(key_ty, Ty::Slice(_)) {
+            match &key_val {
+                Val::Slice(p) => (self.ptr_reg(p), 1),
+                _ => return Err("expected slice table key".to_string()),
+            }
+        } else {
+            let slot = self.alloc_slot(key_size);
+            self.store_to_ptr(&slot, 0, &key_ty, &key_val)?;
+            (self.ptr_reg(&slot), 0)
+        };
+        let idx = self.call_l(
+            "$bamm_table_find",
+            &[
+                format!("l {keys_ptr}"),
+                format!("l {key_size}"),
+                format!("w {key_kind}"),
+                format!("l {key_ptr}"),
+            ],
+        );
+        let keys_len = self.load_raw_l(&keys_ptr, 16);
+        let found = self.b.temp();
+        self.b.emit(format!("{found} =w csltl {idx}, {keys_len}"));
+        let option_ty = Ty::Option(Box::new(val_ty.clone()));
+        let info = self
+            .md
+            .agg_info(&option_ty)
+            .ok_or_else(|| format!("missing option layout for {option_ty}"))?;
+        let val_lay = self.md.value_layout(&val_ty);
+        let val_size = val_lay.size.max(1);
+        let some = self.b.label("table_some");
+        let done = self.b.label("table_read_done");
+        if self.md.is_unboxed_option(&option_ty) {
+            let out_slot = self.alloc_slot(8);
+            self.b.emit(format!("storel 0, {out_slot}"));
+            self.b.branch(&found, &some, &done);
+            self.b.start_label(&some);
+            let elem_ptr = self.call_l(
+                "$bamm_slice_at",
+                &[
+                    format!("l {values_ptr}"),
+                    format!("l {val_size}"),
+                    format!("l {idx}"),
+                ],
+            );
+            let v = self.load_from_ptr(&elem_ptr, 0, &val_ty)?;
+            self.store_to_ptr(&out_slot, 0, &option_ty, &v)?;
+            self.b.jump(&done);
+            self.b.start_label(&done);
+            return Ok(Val::Long(self.load_raw_l(&out_slot, 0)));
+        }
+        let target = self.target_id();
+        let out_handle = self.call_l(
+            "$bamm_alloc_in",
+            &[
+                format!("l {target}"),
+                format!("l {}", info.layout.size),
+                format!("l {}", info.layout.align),
+            ],
+        );
+        let buf = self.alloc_slot(info.layout.size);
+        self.zero_slot(&buf, info.layout.size);
+        self.b.branch(&found, &some, &done);
+        self.b.start_label(&some);
+        let elem_ptr = self.call_l(
+            "$bamm_slice_at",
+            &[
+                format!("l {values_ptr}"),
+                format!("l {val_size}"),
+                format!("l {idx}"),
+            ],
+        );
+        let v = self.load_from_ptr(&elem_ptr, 0, &val_ty)?;
+        self.store_to_ptr(
+            &buf,
+            info.tag_offset,
+            &Ty::Int(Int::U32),
+            &Val::Word("1".to_string()),
+        )?;
+        self.store_to_ptr(&buf, info.payload_offset, &val_ty, &v)?;
+        self.b.jump(&done);
+        self.b.start_label(&done);
+        self.write_bytes_to_handle(&out_handle, 0, &buf, info.layout.size);
+        Ok(Val::Long(out_handle))
     }
 
     fn lower_slice(
@@ -843,7 +962,22 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         if args.len() != 1 {
             return Err("`len` takes 1 argument".to_string());
         }
+        let arg_ty = self.expr_ty(args[0].span)?;
         let val = self.lower_expr(&args[0])?;
+        if self.md.table_args(&arg_ty).is_some() {
+            let handle = self.ptr_reg(val.str());
+            let (keys_off, keys_ty) = self
+                .md
+                .field_type_offset(&arg_ty, "keys")
+                .ok_or_else(|| format!("missing keys field on {arg_ty}"))?;
+            let keys = self.read_from_handle(&handle, keys_off, &keys_ty)?;
+            let ptr = match &keys {
+                Val::Slice(p) => self.ptr_reg(p),
+                _ => return Err("table keys is not a slice".to_string()),
+            };
+            let r = self.call_l("$bamm_slice_len", &[format!("l {ptr}")]);
+            return Ok(Val::Long(r));
+        }
         let ptr = match &val {
             Val::Slice(p) => self.ptr_reg(p),
             _ => return Err("`len` needs a slice".to_string()),

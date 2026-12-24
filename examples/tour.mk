@@ -358,6 +358,17 @@ double-all numbers =
   (map (fn x = (* x 2) end) numbers)
 end
 
+// (table k v) is an owning associative table. Keys are scalars or []u8
+// (compared by contents); values may be handle-bearing. `new` starts empty,
+// lookup yields (option v), assignment inserts or updates, and len counts keys.
+--@ []u8 i32
+count-word word =
+  mut counts := (new (table []u8 i32))
+  n := counts[word] or 0
+  counts[word] = (+ n 1)
+  counts[word] or 0
+end
+
 // `puts` writes a []u8 slice plus a newline to stdout.
 --@ []u8 void
 print-bytes bytes =

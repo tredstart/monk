@@ -762,6 +762,45 @@ static void test_escape_slice_storage(void) {
     check_clean("escape_slice_storage");
 }
 
+static void test_table_find(void) {
+    bamm_arena_id a = bamm_arena_open("table-find");
+    bamm_handle ints = bamm_alloc_in(a, 2 * sizeof(int32_t), 4);
+    int32_t init[2] = {10, 20};
+    bamm_handle_write(ints, 0, init, sizeof init);
+    bamm_slice keys;
+    bamm_slice_all(ints, sizeof(int32_t), &keys);
+    int32_t needle = 20;
+    CHECK(bamm_table_find(&keys, sizeof(int32_t), 0, &needle) == 1);
+    needle = 30;
+    CHECK(bamm_table_find(&keys, sizeof(int32_t), 0, &needle) == 2);
+
+    bamm_handle words = bamm_alloc_in(a, 3, 1);
+    bamm_handle_write(words, 0, "abc", 3);
+    bamm_handle words2 = bamm_alloc_in(a, 3, 1);
+    bamm_handle_write(words2, 0, "abd", 3);
+    bamm_handle empty_word = bamm_alloc_in(a, 0, 1);
+    bamm_slice sk[2];
+    bamm_slice_all(words, 1, &sk[0]);
+    bamm_slice_all(words2, 1, &sk[1]);
+    bamm_handle skey_store = bamm_alloc_in(a, 2 * sizeof(bamm_slice), 8);
+    bamm_handle_write(skey_store, 0, sk, sizeof sk);
+    bamm_slice skeys;
+    bamm_slice_all(skey_store, sizeof(bamm_slice), &skeys);
+    bamm_slice find_slice = sk[1];
+    CHECK(bamm_table_find(&skeys, sizeof(bamm_slice), 1, &find_slice) == 1);
+    bamm_slice empty_slice;
+    bamm_slice_all(empty_word, 1, &empty_slice);
+    CHECK(bamm_table_find(&skeys, sizeof(bamm_slice), 1, &empty_slice) == 2);
+    bamm_handle other = bamm_alloc_in(a, 3, 1);
+    bamm_handle_write(other, 0, "zzz", 3);
+    bamm_slice zslice;
+    bamm_slice_all(other, 1, &zslice);
+    CHECK(bamm_table_find(&skeys, sizeof(bamm_slice), 1, &zslice) == 2);
+
+    bamm_arena_close(a);
+    check_clean("table_find");
+}
+
 static void test_puts(void) {
     int fds[2];
     CHECK(pipe(fds) == 0);
@@ -848,6 +887,7 @@ int main(int argc, char **argv) {
     test_clone_map();
     test_slices_and_bytes();
     test_slice_append();
+    test_table_find();
     test_escape_slice_storage();
     test_puts();
     test_leak_tools();

@@ -1246,6 +1246,42 @@ void bamm_slice_append(const bamm_slice *s, const void *value,
     out->len = new_len;
 }
 
+size_t bamm_table_find(const bamm_slice *keys, size_t key_size, int key_kind,
+                       const void *key) {
+    require_init();
+    if (!keys || !key || key_size == 0)
+        bamm_panic("table_find: invalid argument");
+    slice_validate(keys, key_size, "table_find");
+    size_t len = keys->len;
+    if (key_kind == 1) {
+        if (key_size != sizeof(bamm_slice))
+            bamm_panic("table_find: invalid slice key size");
+        const bamm_slice *needle = key;
+        slice_validate(needle, 1, "table_find");
+        const unsigned char *np = NULL;
+        if (needle->len != 0) {
+            bamm_handle_entry *ne = entry_of(needle->storage);
+            np = ne->base + needle->offset;
+        }
+        for (size_t i = 0; i < len; i++) {
+            const bamm_slice *entry = bamm_slice_at(keys, key_size, i);
+            if (entry->len != needle->len) continue;
+            if (entry->len == 0) return i;
+            slice_validate(entry, 1, "table_find");
+            bamm_handle_entry *ee = entry_of(entry->storage);
+            const unsigned char *ep = ee->base + entry->offset;
+            if (memcmp(ep, np, entry->len) == 0) return i;
+        }
+        return len;
+    }
+    if (key_kind != 0) bamm_panic("table_find: unknown key kind");
+    for (size_t i = 0; i < len; i++) {
+        const void *entry = bamm_slice_at(keys, key_size, i);
+        if (memcmp(entry, key, key_size) == 0) return i;
+    }
+    return len;
+}
+
 void bamm_puts(const bamm_slice *s) {
     require_init();
     slice_validate(s, 1, "puts");

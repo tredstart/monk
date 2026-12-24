@@ -878,6 +878,16 @@ impl<'a> Lowerer<'a> {
             .map(|(_, off, t)| (off, t))
     }
 
+    pub(crate) fn table_args(&self, ty: &Ty) -> Option<(Ty, Ty)> {
+        let Ty::Named(name, args) = ty else {
+            return None;
+        };
+        if name != "table" || args.len() != 2 {
+            return None;
+        }
+        Some((args[0].clone(), args[1].clone()))
+    }
+
     fn fn_alias(&self, ty: &Ty) -> Option<(Vec<Ty>, Ty)> {
         match ty {
             Ty::Fn(ps, ret) | Ty::Closure(ps, ret) => Some((ps.clone(), (**ret).clone())),

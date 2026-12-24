@@ -3232,3 +3232,111 @@ end
         "does not outlive destination region",
     );
 }
+
+#[test]
+fn checks_tables_and_lifetimes() {
+    assert_ok(
+        r#"
+type holder =
+    entries (table i32 []u8)
+end
+
+lookup o fallback =
+    match o
+    .some v
+        v
+    .none
+        fallback
+    end
+end
+
+main =
+    mut t := (new (table i32 []u8))
+    t[1] = (new []u8 "one")
+    t[2] = (new []u8 "two")
+    t[1] = (new []u8 "uno")
+    mut names := (new (table []u8 i32))
+    names[(new []u8 "a")] = 10
+    mut h := (new holder)
+    h.entries[3] = (new []u8 "three")
+    mut rows := (new [](table bool i32) 1)
+    rows[0][true] = 7
+    a := (lookup t[1] (new []u8 ""))
+    b := (len names)
+    c := (lookup h.entries[3] (new []u8 ""))
+    d := (len rows[0])
+end
+"#,
+    );
+    assert_err(
+        r#"
+main =
+    mut t := (new (table []i32 i32))
+end
+"#,
+        "table key type must be a scalar or `[]u8`",
+    );
+    assert_err(
+        r#"
+main =
+    t := (new (table i32 i32))
+    _ := t.keys
+end
+"#,
+        "cannot access field `keys` on a table",
+    );
+    assert_err(
+        r#"
+main =
+    t := (new (table i32 i32) 1)
+end
+"#,
+        "`new` table initializer does not accept values",
+    );
+    assert_err(
+        r#"
+main =
+    mut t := (new (table i32 []i32))
+    (append t[1] 2)
+end
+"#,
+        "`append` cannot target a table entry",
+    );
+    assert_err(
+        r#"
+main =
+    region outer
+        mut t := (new (table i32 []u8))
+        subregion short
+            v := (new []u8 "x")
+            t[1] = v
+        end
+    end
+end
+"#,
+        "stores a handle from region `short`",
+    );
+    assert_err(
+        r#"
+main =
+    region outer
+        mut t := (new (table []u8 i32))
+        subregion short
+            k := (new []u8 "x")
+            t[k] = 1
+        end
+    end
+end
+"#,
+        "`table key` stores a handle from region `short`",
+    );
+    assert_err(
+        r#"
+main =
+    t := (new (table i32 i32))
+    c := (copy t main)
+end
+"#,
+        "`copy` cannot copy owning type",
+    );
+}

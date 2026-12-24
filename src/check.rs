@@ -315,6 +315,13 @@ struct Var {
 }
 
 #[derive(Clone)]
+struct LvalueInfo {
+    ty: Ty,
+    mutable: bool,
+    table: Option<(Ty, Ty)>,
+}
+
+#[derive(Clone)]
 struct RegionDeps {
     own: Option<RegionId>,
     refs: Vec<RegionId>,
@@ -419,10 +426,28 @@ struct Checker<'a> {
 
 impl<'a> Checker<'a> {
     fn new(program: &'a Program) -> Self {
+        let mut types = HashMap::new();
+        types.insert(
+            "table".to_string(),
+            TypeDef {
+                params: vec!["k".to_string(), "v".to_string()],
+                owning: true,
+                shape: TypeShape::Product(vec![
+                    (
+                        "keys".to_string(),
+                        Ty::Slice(Box::new(Ty::Param("k".to_string()))),
+                    ),
+                    (
+                        "values".to_string(),
+                        Ty::Slice(Box::new(Ty::Param("v".to_string()))),
+                    ),
+                ]),
+            },
+        );
         Self {
             program,
             infer: Infer::default(),
-            types: HashMap::new(),
+            types,
             values: HashMap::new(),
             externs: HashMap::new(),
             ffi_modules: HashSet::new(),
@@ -1031,6 +1056,22 @@ impl<'a> Checker<'a> {
                 let ok = args.next().unwrap();
                 let err = args.next().unwrap();
                 return Ty::Result(Box::new(ok), Box::new(err));
+            }
+            "table" => {
+                if args.len() != 2 {
+                    self.error(span, "`table` takes two type arguments");
+                    return Ty::Unknown;
+                }
+                let key = self.resolved(&args[0]);
+                if !self.valid_table_key(&key) {
+                    self.error(
+                        span,
+                        format!(
+                            "table key type must be a scalar or `[]u8`, found {key}"
+                        ),
+                    );
+                }
+                return Ty::Named("table".to_string(), args);
             }
             _ => {}
         }
@@ -1941,7 +1982,19 @@ impl<'a> Checker<'a> {
                         return Ty::Void;
                     }
                 }
-                let (ty, mutable) = self.lvalue(target);
+                let target_info = self.lvalue_info(target);
+                let ty = target_info.ty;
+                let mutable = target_info.mutable;
+                let table_target = target_info.table;
+                let key_expr = if table_target.is_some() {
+                    match &target.kind {
+                        ExprKind::Index { index, .. } => Some(index.as_ref()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let table_key_ty = table_target.as_ref().map(|(key_ty, _)| key_ty.clone());
                 if !mutable {
                     self.error(target.span, "cannot assign to an immutable binding");
                 }
@@ -1991,10 +2044,16 @@ impl<'a> Checker<'a> {
                             var.and_then(|var| var.storage),
                         )
                     }
-                    ExprKind::Index { target: base, .. } => (
-                        self.possible_places_at(base),
-                        None,
-                    ),
+                    ExprKind::Index { target: base, .. } => {
+                        let root = lvalue_root(target);
+                        let var = root.as_deref().and_then(|root| self.lookup_var(root));
+                        let owner_storage = if table_target.is_some() {
+                            var.and_then(|var| var.storage)
+                        } else {
+                            None
+                        };
+                        (self.possible_places_at(base), owner_storage)
+                    }
                     _ => (Vec::new(), None),
                 };
                 if !dest_regions.is_empty() {
@@ -2006,10 +2065,28 @@ impl<'a> Checker<'a> {
                         "assignment",
                     );
                 }
+                if let (Some(key_expr), Some(key_ty)) = (key_expr, table_key_ty.as_ref()) {
+                    self.mark_aliased(key_expr, key_ty);
+                    if !dest_regions.is_empty() {
+                        self.ensure_store_outlives_many(
+                            key_expr,
+                            key_ty,
+                            &dest_regions,
+                            owner_storage,
+                            "table key",
+                        );
+                    }
+                }
                 let value_handle_origin = if self.has_handle(&value_ty) {
                     self.expr_handle_origin(value)
                 } else {
                     None
+                };
+                let key_handle_origin = match (key_expr, table_key_ty.as_ref()) {
+                    (Some(key_expr), Some(key_ty)) if self.has_handle(key_ty) => {
+                        self.expr_handle_origin(key_expr)
+                    }
+                    _ => None,
                 };
                 let target_origin = match &target.kind {
                     ExprKind::Field { target: base, .. }
@@ -2020,6 +2097,13 @@ impl<'a> Checker<'a> {
                     self.check_closure_handle_store(
                         target_origin.as_deref(),
                         value_handle_origin.as_deref(),
+                        target.span,
+                    );
+                }
+                if key_handle_origin.is_some() {
+                    self.check_closure_handle_store(
+                        target_origin.as_deref(),
+                        key_handle_origin.as_deref(),
                         target.span,
                     );
                 }
@@ -2059,6 +2143,18 @@ impl<'a> Checker<'a> {
                 } else {
                     None
                 };
+                let key_handle_store = match (
+                    &target_origin,
+                    &key_handle_origin,
+                    &target.kind,
+                ) {
+                    (Some(dest), Some(source), ExprKind::Index { .. })
+                        if table_target.is_some() =>
+                    {
+                        Some((dest.clone(), source.clone()))
+                    }
+                    _ => None,
+                };
                 let value_deps = self.value_regions.get(&value.span).cloned();
                 if let ExprKind::Name(name) = &target.kind {
                     if let Some(var) = self.var_mut(name) {
@@ -2090,13 +2186,30 @@ impl<'a> Checker<'a> {
                         _ => None,
                     };
                     let is_index = matches!(target.kind, ExprKind::Index { .. });
-                    if let (Some(root), Some(info)) = (root.as_deref(), value_deps) {
-                        let mut places_to_store = Vec::new();
-                        if stores_handle {
+                    let mut places_to_store = Vec::new();
+                    let mut value_places_to_store = Vec::new();
+                    if stores_handle {
+                        if let Some(info) = &value_deps {
                             for place in info.places.iter().chain(info.stored.iter()) {
                                 Self::push_region(&mut places_to_store, *place);
+                                Self::push_region(&mut value_places_to_store, *place);
                             }
                         }
+                    }
+                    if table_target.is_some() {
+                        if let (Some(key_expr), Some(key_ty)) =
+                            (key_expr, table_key_ty.as_ref())
+                        {
+                            if self.region_value_ty(key_ty) {
+                                if let Some(info) = self.value_regions.get(&key_expr.span) {
+                                    for place in info.places.iter().chain(info.stored.iter()) {
+                                        Self::push_region(&mut places_to_store, *place);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(root) = root.as_deref() {
                         if let Some(var) = self.var_mut(root) {
                             for place in &places_to_store {
                                 Self::push_region(&mut var.stored, *place);
@@ -2108,7 +2221,12 @@ impl<'a> Checker<'a> {
                                 }
                             }
                             if is_index {
-                                for place in &places_to_store {
+                                let places = if table_target.is_some() {
+                                    &value_places_to_store
+                                } else {
+                                    &places_to_store
+                                };
+                                for place in places {
                                     Self::push_region(&mut var.elem_places, *place);
                                 }
                             }
@@ -2125,6 +2243,9 @@ impl<'a> Checker<'a> {
                     }
                 }
                 if let Some((dest, source)) = handle_store {
+                    self.record_store_effect(dest, source);
+                }
+                if let Some((dest, source)) = key_handle_store {
                     self.record_store_effect(dest, source);
                 }
                 self.last_region = self.current_region();
@@ -2251,15 +2372,20 @@ impl<'a> Checker<'a> {
     }
 
     fn lvalue(&mut self, expr: &Expr) -> (Ty, bool) {
-        let (ty, mutable) = self.lvalue_inner(expr);
-        if self.report {
-            let ty = self.resolved(&ty);
-            self.typed_exprs.insert(expr.span, ty);
-        }
-        (ty, mutable)
+        let info = self.lvalue_info(expr);
+        (info.ty, info.mutable)
     }
 
-    fn lvalue_inner(&mut self, expr: &Expr) -> (Ty, bool) {
+    fn lvalue_info(&mut self, expr: &Expr) -> LvalueInfo {
+        let info = self.lvalue_inner(expr);
+        if self.report {
+            let ty = self.resolved(&info.ty);
+            self.typed_exprs.insert(expr.span, ty);
+        }
+        info
+    }
+
+    fn lvalue_inner(&mut self, expr: &Expr) -> LvalueInfo {
         match &expr.kind {
             ExprKind::Name(name) => {
                 if let Some((index, var)) = self
@@ -2273,7 +2399,11 @@ impl<'a> Checker<'a> {
                             format!("binding `{name}` has already been moved"),
                         );
                     }
-                    return (self.instantiate(&var.ty), var.mutable);
+                    return LvalueInfo {
+                        ty: self.instantiate(&var.ty),
+                        mutable: var.mutable,
+                        table: None,
+                    };
                 }
                 if self.values.contains_key(name) {
                     self.error(
@@ -2283,22 +2413,49 @@ impl<'a> Checker<'a> {
                 } else {
                     self.error(expr.span, format!("unknown binding `{name}`"));
                 }
-                (Ty::Unknown, false)
+                LvalueInfo {
+                    ty: Ty::Unknown,
+                    mutable: false,
+                    table: None,
+                }
             }
             ExprKind::Field { target, name } => {
-                let (base, mutable) = self.lvalue(target);
-                let ty = self.field_type(&base, name, expr.span);
-                (ty, mutable)
+                let base = self.lvalue_info(target);
+                let ty = self.field_type(&base.ty, name, expr.span);
+                LvalueInfo {
+                    ty,
+                    mutable: base.mutable,
+                    table: None,
+                }
             }
             ExprKind::Index { target, index } => {
-                let (base, mutable) = self.lvalue(target);
+                let base = self.lvalue_info(target);
+                let base_ty = self.resolved(&base.ty);
+                if let Some((key_ty, val_ty)) = self.table_types(&base_ty) {
+                    let region = self.last_region;
+                    self.expr(index, &key_ty);
+                    self.last_region = region;
+                    return LvalueInfo {
+                        ty: val_ty.clone(),
+                        mutable: base.mutable,
+                        table: Some((key_ty, val_ty)),
+                    };
+                }
                 self.size_expr(index);
-                let ty = self.element_type(&base, expr.span);
-                (ty, mutable)
+                let ty = self.element_type(&base_ty, expr.span);
+                LvalueInfo {
+                    ty,
+                    mutable: base.mutable,
+                    table: None,
+                }
             }
             _ => {
                 self.error(expr.span, "this expression cannot be assigned");
-                (Ty::Unknown, false)
+                LvalueInfo {
+                    ty: Ty::Unknown,
+                    mutable: false,
+                    table: None,
+                }
             }
         }
     }
@@ -2982,8 +3139,19 @@ impl<'a> Checker<'a> {
             ExprKind::Index { target, index } => {
                 let ty = self.expr(target, &Ty::Unknown);
                 let region = self.last_region;
+                let resolved_ty = self.resolved(&ty);
+                if let Some((key_ty, val_ty)) = self.table_types(&resolved_ty) {
+                    self.expr(index, &key_ty);
+                    let result = Ty::Option(Box::new(val_ty));
+                    if self.is_unboxed_option(&result) {
+                        self.last_region = region;
+                    } else {
+                        self.last_region = self.current_region();
+                    }
+                    return result;
+                }
                 self.size_expr(index);
-                let result = self.element_type(&ty, expr.span);
+                let result = self.element_type(&resolved_ty, expr.span);
                 self.last_region = region;
                 result
             }
@@ -3160,8 +3328,32 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn table_types(&self, ty: &Ty) -> Option<(Ty, Ty)> {
+        let ty = self.resolved(ty);
+        let Ty::Named(name, args) = ty else {
+            return None;
+        };
+        if name != "table" || args.len() != 2 {
+            return None;
+        }
+        Some((args[0].clone(), args[1].clone()))
+    }
+
+    fn valid_table_key(&self, ty: &Ty) -> bool {
+        match self.resolved(ty) {
+            Ty::Bool | Ty::Int(_) | Ty::IntLit | Ty::Float(_) => true,
+            Ty::Slice(item) => matches!(self.resolved(&item), Ty::Int(Int::U8)),
+            Ty::Unknown | Ty::Infer(_) | Ty::Param(_) | Ty::Generic(_) => true,
+            _ => false,
+        }
+    }
+
     fn field_type(&mut self, ty: &Ty, name: &str, span: Span) -> Ty {
         let ty = self.resolved(ty);
+        if matches!(&ty, Ty::Named(type_name, _) if type_name == "table") {
+            self.error(span, format!("cannot access field `{name}` on a table"));
+            return Ty::Unknown;
+        }
         if matches!(ty, Ty::Option(_)) {
             self.error(
                 span,
@@ -3176,6 +3368,9 @@ impl<'a> Checker<'a> {
                 let mut names: Vec<_> = self.types.keys().cloned().collect();
                 names.sort();
                 for type_name in names {
+                    if type_name == "table" {
+                        continue;
+                    }
                     let Some(def) = self.types.get(&type_name) else {
                         continue;
                     };
@@ -4878,6 +5073,17 @@ impl<'a> Checker<'a> {
         if args.len() == 1 {
             return ty;
         }
+        if matches!(&ty, Ty::Named(name, _) if name == "table") {
+            self.error(
+                span,
+                "`new` table initializer does not accept values; tables start empty",
+            );
+            for arg in &args[1..] {
+                self.check_initializer_arg_unknown(arg);
+            }
+            self.last_region = self.current_region();
+            return ty;
+        }
         let named_count = args[1..]
             .iter()
             .filter(|arg| matches!(arg.kind, ExprKind::NamedFields(_)))
@@ -5123,7 +5329,14 @@ impl<'a> Checker<'a> {
         );
         let before = self.errors.len();
         let (slice_ty, mutable) = if is_lvalue {
-            self.lvalue(&args[0])
+            let info = self.lvalue_info(&args[0]);
+            if info.table.is_some() {
+                self.error(
+                    args[0].span,
+                    "`append` cannot target a table entry; assign a new value instead",
+                );
+            }
+            (info.ty, info.mutable)
         } else {
             let ty = self.expr(&args[0], &Ty::Unknown);
             self.error(args[0].span, "`append` needs a mutable slice lvalue");
@@ -5599,6 +5812,10 @@ impl<'a> Checker<'a> {
         if self.check_arity("len", args, 1, span) {
             let ty = self.expr(&args[0], &Ty::Unknown);
             let ty = self.resolved(&ty);
+            if self.table_types(&ty).is_some() {
+                self.last_region = self.current_region();
+                return Ty::Int(Int::U64);
+            }
             match &ty {
                 Ty::Slice(_) | Ty::Unknown => {}
                 Ty::Param(_) => {
@@ -6470,6 +6687,11 @@ impl<'a> Checker<'a> {
     }
 
     fn construct(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
+        if name == "table" {
+            self.error(span, "`table` is a type, not a function; use `new (table k v)`");
+            self.last_region = self.current_region();
+            return Ty::Unknown;
+        }
         let Some(def) = self.types.get(name).cloned() else {
             self.error(span, format!("unknown type `{name}`"));
             self.last_region = self.current_region();
@@ -6755,7 +6977,7 @@ fn format_variants(names: &[String]) -> String {
 }
 
 fn builtin_type_name(name: &str) -> bool {
-    primitive_type(name).is_some() || matches!(name, "option" | "result" | "type")
+    primitive_type(name).is_some() || matches!(name, "option" | "result" | "table" | "type")
 }
 
 fn primitive_type(name: &str) -> Option<Ty> {

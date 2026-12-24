@@ -398,7 +398,13 @@ impl Parser {
                     },
                     span: self.span_from(start),
                 };
-            } else if self.check(&TokenKind::LBracket) && !self.peek().starts_line {
+            } else if self.check(&TokenKind::LBracket)
+                && !self.peek().starts_line
+                && !matches!(
+                    self.tokens.get(self.pos + 1).map(|token| &token.kind),
+                    Some(TokenKind::RBracket)
+                )
+            {
                 let start = value.span;
                 self.bump();
                 let first = if self.check(&TokenKind::Colon) {

@@ -112,6 +112,19 @@ extern bad b = "bad"
 
     let errors = check_messages(
         r#"
+--@ (table i32 i32) void
+extern bad-table t = "bad"
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("not C ABI compatible")),
+        "expected table extern ABI error, got {errors:?}"
+    );
+
+    let errors = check_messages(
+        r#"
 --@ ptr
 extern c-make = "make"
 
@@ -711,5 +724,102 @@ end
         String::from_utf8_lossy(&output.stdout),
         "a\nb\nshared\nb\na\nb\ndeep-shared\n"
     );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn runs_tables_end_to_end() {
+    let dir = temp_dir("table");
+    write(
+        &dir,
+        "main.mk",
+        r#"
+get-num o fallback =
+    match o
+    .some v
+        v
+    .none
+        fallback
+    end
+end
+
+get-bytes o fallback =
+    match o
+    .some v
+        v
+    .none
+        fallback
+    end
+end
+
+type holder =
+    entries (table i32 i32)
+end
+
+main =
+    region r
+        mut nums := (new (table i32 i32))
+        nums[1] = 10
+        nums[2] = 20
+        nums[1] = 11
+        mut flags := (new (table bool i32))
+        flags[true] = 1
+        flags[false] = 2
+        mut weights := (new (table f64 i32))
+        weights[1.5] = 7
+        mut names := (new (table []u8 i32))
+        names[(new []u8 0)] = 3
+        names[(new []u8 "cat")] = 4
+        names[(new []u8 "cat")] = 5
+        mut h := (new holder)
+        h.entries[9] = 90
+        mut arr := (new [](table i32 i32) 1)
+        arr[0][5] = 50
+
+        mut base := (new (table i32 []u8))
+        base[7] = (new []u8 "seven")
+        mut copied := (clone base r)
+        copied[8] = (new []u8 "eight")
+        base[7] = (new []u8 "SEVEN")
+
+        ok := (and
+            (= (len nums) 2)
+            (= (get-num nums[1] 0) 11)
+            (= (get-num nums[2] 0) 20)
+            (= (get-num nums[3] -1) -1)
+            (= (len flags) 2)
+            (= (get-num flags[true] 0) 1)
+            (= (get-num flags[false] 0) 2)
+            (= (get-num weights[1.5] 0) 7)
+            (= (len names) 2)
+            (= (get-num names[(new []u8 0)] -1) 3)
+            (= (get-num names[(new []u8 "cat")] -1) 5)
+            (= (get-num names[(new []u8 "dog")] -1) -1)
+            (= (len h.entries) 1)
+            (= (get-num h.entries[9] 0) 90)
+            (= (len arr[0]) 1)
+            (= (get-num arr[0][5] 0) 50)
+            (= (len base) 1)
+            (= (len copied) 2)
+            (= (get-bytes base[7] (new []u8 ""))[0] 83)
+            (= (get-bytes copied[7] (new []u8 ""))[0] 115)
+            (= (get-bytes copied[8] (new []u8 ""))[0] 101))
+        if ok
+            (puts "table ok")
+        else
+            (puts "table bad")
+        end
+    end
+end
+"#,
+    );
+    let exe = env!("CARGO_BIN_EXE_monk");
+    run_checked(Command::new(exe).current_dir(&dir).arg("main.mk"));
+    let output = Command::new(dir.join("build/main"))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "table ok\n");
     fs::remove_dir_all(&dir).unwrap();
 }

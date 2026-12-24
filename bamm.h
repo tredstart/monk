@@ -166,6 +166,10 @@ void bamm_slice_copy(const bamm_slice *dst, const bamm_slice *src, size_t elem_s
 // in the backing storage's arena otherwise.
 void bamm_slice_append(const bamm_slice *s, const void *value, size_t elem_size,
                        size_t elem_align, bamm_slice *out);
+// Find a key in a table's key slice. key_kind 0 compares key_size raw bytes;
+// key_kind 1 compares []u8 slice contents. Returns the matching index or len.
+size_t bamm_table_find(const bamm_slice *keys, size_t key_size, int key_kind,
+                       const void *key);
 
 // Print a byte slice followed by a newline to stdout.
 void bamm_puts(const bamm_slice *s);
