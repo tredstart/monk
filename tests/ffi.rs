@@ -471,12 +471,16 @@ fn runs_slice_append_end_to_end() {
         &dir,
         "main.mk",
         r#"
+type holder =
+    items []i32
+end
+
 --@ i32 i32 []i32
 build n step =
     mut out := (new []i32 0)
     mut i := 0
     while (< i n)
-        out = (append out (* i step))
+        (append out (* i step))
         i = (+ i 1)
     end
     out
@@ -485,19 +489,28 @@ end
 main =
     xs := (build 7 10)
     mut rows := (new [][]u8 0)
-    rows = (append rows (new []u8 "abc"))
-    rows = (append rows (new []u8 "de"))
+    (append rows (new []u8 "abc"))
+    (append rows (new []u8 "de"))
+    (append rows[0] 'z')
+    mut h := (new holder)
+    h.items = (new []i32 0)
+    (append h.items 4)
+    (append h.items 5)
     ok := (and
         (= (len xs) 7)
         (= xs[0] 0)
         (= xs[3] 30)
         (= xs[6] 60)
         (= (len rows) 2)
-        (= (len rows[0]) 3)
+        (= (len rows[0]) 4)
         (= rows[0][0] 97)
         (= rows[0][2] 99)
+        (= rows[0][3] 122)
         (= (len rows[1]) 2)
-        (= rows[1][1] 101))
+        (= rows[1][1] 101)
+        (= (len h.items) 2)
+        (= h.items[0] 4)
+        (= h.items[1] 5))
     if ok
         (puts "append ok")
     else

@@ -987,16 +987,81 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         if args.len() != 2 {
             return Err("`append` takes a slice and an element".to_string());
         }
-        let slice_ty = self.expr_ty(args[0].span)?;
-        let Ty::Slice(item_ty) = slice_ty else {
+        let target = &args[0];
+        let slice_ty = self.expr_ty(target.span)?;
+        let Ty::Slice(item_ty) = slice_ty.clone() else {
             return Err("`append` needs a slice".to_string());
         };
         let elem_ty = *item_ty;
-        let slice = self.lower_expr(&args[0])?;
-        let slice_ptr = match &slice {
-            Val::Slice(ptr) => self.ptr_reg(ptr),
-            _ => return Err("`append` needs a slice".to_string()),
+
+        enum Place {
+            Local(String),
+            Capture { env: String, offset: u64 },
+            Field { base: String, offset: u64, ty: Ty },
+            Index {
+                outer: String,
+                elem_ty: Ty,
+                index: String,
+            },
+        }
+        let place = match &target.kind {
+            ExprKind::Name(name) => {
+                if let Some(local) = self.lookup_local(name) {
+                    let Some(slot) = self.local_slot(&local) else {
+                        return Err(format!("cannot append to immutable `{name}`"));
+                    };
+                    Place::Local(slot)
+                } else if let Some(cap) = self.lookup_capture(name) {
+                    let env = self.env_reg.clone().ok_or_else(|| {
+                        format!("capture `{name}` used without closure environment")
+                    })?;
+                    Place::Capture {
+                        env,
+                        offset: cap.offset,
+                    }
+                } else {
+                    return Err(format!("cannot append to `{name}`: not a local"));
+                }
+            }
+            ExprKind::Field { target: base, name } => {
+                let base_ty = self.expr_ty(base.span)?;
+                let base_val = self.lower_expr(base)?;
+                let base_handle = self.ptr_reg(base_val.str());
+                let (offset, field_ty) = self
+                    .md
+                    .field_type_offset(&base_ty, name)
+                    .ok_or_else(|| format!("no field `{name}` on {base_ty}"))?;
+                Place::Field {
+                    base: base_handle,
+                    offset,
+                    ty: field_ty,
+                }
+            }
+            ExprKind::Index { target: base, index } => {
+                let base_ty = self.expr_ty(base.span)?;
+                let Ty::Slice(outer_item) = base_ty else {
+                    return Err(format!("cannot index {base_ty}"));
+                };
+                let outer_elem = *outer_item;
+                let base_val = self.lower_expr(base)?;
+                let base_slice = match &base_val {
+                    Val::Slice(slot) => slot.clone(),
+                    _ => return Err("`append` needs a slice".to_string()),
+                };
+                let outer = self.alloc_slot(24);
+                self.copy_slice_bytes(&outer, 0, &base_slice, 0);
+                let index_val = self.lower_expr(index)?;
+                let index_ty = self.expr_ty(index.span)?;
+                let index_l = self.to_size_l(index_val, &index_ty)?;
+                Place::Index {
+                    outer,
+                    elem_ty: outer_elem,
+                    index: index_l,
+                }
+            }
+            _ => return Err("`append` needs a mutable slice lvalue".to_string()),
         };
+
         let actual = self.expr_ty(args[1].span)?;
         let value = self.lower_expr(&args[1])?;
         let value = self.coerce_to(value, &actual, &elem_ty)?;
@@ -1006,18 +1071,69 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let value_slot = self.alloc_slot(elem_size);
         self.store_to_ptr(&value_slot, 0, &elem_ty, &value)?;
         let value_ptr = self.ptr_reg(&value_slot);
-        let out = self.alloc_slot(24);
+
+        let current = match &place {
+            Place::Local(slot) => {
+                let current = self.alloc_slot(24);
+                self.copy_slice_bytes(&current, 0, slot, 0);
+                current
+            }
+            Place::Capture { env, offset } => {
+                let current = self.alloc_slot(24);
+                self.copy_slice_bytes(&current, 0, env, *offset);
+                current
+            }
+            Place::Field { base, offset, ty } => {
+                let val = self.read_from_handle(base, *offset, ty)?;
+                match val {
+                    Val::Slice(slot) => slot,
+                    _ => return Err("`append` needs a slice".to_string()),
+                }
+            }
+            Place::Index {
+                outer,
+                elem_ty,
+                index,
+            } => {
+                let ptr = self.slice_at_pointer(&Val::Slice(outer.clone()), elem_ty, index)?;
+                let current = self.alloc_slot(24);
+                self.copy_slice_bytes(&current, 0, &ptr, 0);
+                current
+            }
+        };
+        let updated = self.alloc_slot(24);
+        let current_ptr = self.ptr_reg(&current);
+        let updated_ptr = self.ptr_reg(&updated);
         self.call_void(
             "$bamm_slice_append",
             &[
-                format!("l {slice_ptr}"),
+                format!("l {current_ptr}"),
                 format!("l {value_ptr}"),
                 format!("l {elem_size}"),
                 format!("l {elem_align}"),
-                format!("l {out}"),
+                format!("l {updated_ptr}"),
             ],
         );
-        Ok(Val::Slice(out))
+        match &place {
+            Place::Local(slot) => {
+                self.copy_slice_bytes(slot, 0, &updated, 0);
+            }
+            Place::Capture { env, offset } => {
+                self.copy_slice_bytes(env, *offset, &updated, 0);
+            }
+            Place::Field { base, offset, ty } => {
+                self.write_to_handle(base, *offset, ty, &Val::Slice(updated.clone()))?;
+            }
+            Place::Index {
+                outer,
+                elem_ty,
+                index,
+            } => {
+                let ptr = self.slice_at_pointer(&Val::Slice(outer.clone()), elem_ty, index)?;
+                self.copy_slice_bytes(&ptr, 0, &updated, 0);
+            }
+        }
+        Ok(Val::Void)
     }
 
     fn lower_as(&mut self, expr: &Expr, args: &[Expr]) -> Result<Val, String> {

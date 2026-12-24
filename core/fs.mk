@@ -46,7 +46,7 @@ append-bytes left right =
   mut out := left
   mut i := 0
   while (< i (len right))
-    out = (append out right[i])
+    (append out right[i])
     i = (+ i 1)
   end
   out
@@ -68,7 +68,11 @@ read-all-fd fd =
         running = false
       else
         part := (ffi-copy input (as u64 n))
-        out = (append-bytes out part)
+        mut j := 0
+        while (< j (len part))
+          (append out part[j])
+          j = (+ j 1)
+        end
       end
     end
   end

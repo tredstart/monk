@@ -1582,17 +1582,13 @@ end
 fn rejects_returning_value_created_in_region() {
     assert_err(
         r#"
-type (owning box) =
-    items []i32
-end
-
---@ i32 box
-bad count =
-    mut b := (new box)
+--@ i32
+bad =
+    mut out := 0
     region local
-        b = (new box)
+        out = 1
     end
-    b
+    out
 end
 "#,
         "cannot return a value created in region",
@@ -1732,8 +1728,6 @@ end
 reset count =
     subregion scratch
         mut b := (new box)
-        b.items = (new []i32 count)
-        b = (new box)
         using b
             b.items = (new []i32 count)
         end
@@ -2628,10 +2622,34 @@ build n =
     mut out := (new []i32 0)
     mut i := 0
     while (< i n)
-        out = (append out i)
+        (append out i)
         i = (+ i 1)
     end
     out
+end
+"#,
+    );
+    assert_ok(
+        r#"
+type row =
+    cells []i32
+end
+
+--@ i32 row
+build-row n =
+    mut row := (new row)
+    row.cells = (new []i32 0)
+    (append row.cells n)
+    row
+end
+
+--@ i32 [][]i32
+build-rows n =
+    mut rows := (new [][]i32 2)
+    rows[0] = (new []i32 0)
+    rows[1] = (new []i32 0)
+    (append rows[0] n)
+    rows
 end
 "#,
     );
@@ -2646,17 +2664,96 @@ end
     );
     assert_err(
         r#"
+--@ i32 []i32
+bad v =
+    xs := (new []i32 0)
+    (append xs v)
+end
+"#,
+        "mutable slice",
+    );
+    assert_err(
+        r#"
+--@ i32 []i32
+bad v =
+    (append (new []i32 0) v)
+end
+"#,
+        "mutable slice lvalue",
+    );
+    assert_err(
+        r#"
 --@ []u8 []u8
 bad bytes =
     mut out := (new [][]u8 0)
     subregion scratch
-        inner := (new []u8 bytes)
-        out = (append out inner)
+        inner := (new []u8 1)
+        (append out inner)
     end
     out
 end
 "#,
         "`append` stores a handle from region",
+    );
+    assert_err(
+        r#"
+--@ i32 [][]i32
+bad =
+    subregion scratch
+        mut out := (new [][]i32 0)
+        inner := (new []i32 1)
+        (append out inner)
+        (escape out)
+    end
+end
+"#,
+        "handles into subregion",
+    );
+}
+
+#[test]
+fn rejects_handle_rebinding() {
+    assert_err(
+        r#"
+type student =
+    name []u8
+    age u8
+end
+
+--@ student
+bad =
+    mut s := (new student)
+    s = (new student)
+    s
+end
+"#,
+        "cannot be reassigned",
+    );
+    assert_err(
+        r#"
+--@ []i32
+bad =
+    mut xs := (new []i32 0)
+    xs = (new []i32 1)
+    xs
+end
+"#,
+        "cannot be reassigned",
+    );
+    assert_ok(
+        r#"
+type student =
+    name []u8
+    age u8
+end
+
+--@ student
+good =
+    mut s := (new student)
+    s.age = 25
+    s
+end
+"#,
     );
 }
 
@@ -2728,14 +2825,18 @@ end
     );
     assert_err(
         r#"
---@ []u8 [][]u8
+type (owning box) =
+    rows [][]u8
+end
+
+--@ []u8 box
 bad bytes =
-    mut out := (new [][]u8 0)
+    mut b := (new box)
     subregion scratch
         rows := (new [][]u8 [(new []u8 bytes)])
-        out = (map (fn row = row end) rows)
+        b.rows = (map (fn row = row end) rows)
     end
-    out
+    b
 end
 "#,
         "stores a handle from region",

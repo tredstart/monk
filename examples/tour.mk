@@ -339,10 +339,17 @@ middle-bytes bytes =
   bytes[1:3]
 end
 
-// append returns an updated slice, reusing spare capacity or growing it.
---@ []i32 i32 []i32
-append-number numbers value =
-  (append numbers value)
+// append mutates a mutable slice lvalue in place, reusing spare capacity or
+// growing it.
+--@ i32 []i32
+append-numbers count =
+  mut numbers := (new []i32 0)
+  mut i := 0
+  while (< i count)
+    (append numbers (* i 10))
+    i = (+ i 1)
+  end
+  numbers
 end
 
 // map applies a function to every element, returning a new slice.

@@ -1945,6 +1945,16 @@ impl<'a> Checker<'a> {
                 if !mutable {
                     self.error(target.span, "cannot assign to an immutable binding");
                 }
+                if let ExprKind::Name(name) = &target.kind {
+                    if mutable && self.region_value_ty(&ty) {
+                        self.error(
+                            target.span,
+                            format!(
+                                "handle binding `{name}` cannot be reassigned; mutate its fields or elements instead"
+                            ),
+                        );
+                    }
+                }
                 let value_ty = self.expr(value, &ty);
                 let value_ptr_ty = self.resolved(&value_ty);
                 if has_ptr(&value_ptr_ty) {
@@ -2566,37 +2576,6 @@ impl<'a> Checker<'a> {
                                     }
                                 }
                             }
-                        }
-                    }
-                    "append" => {
-                        explicit_places = true;
-                        if let Some(arg) = args.first() {
-                            if let Some(info) = self.value_regions.get(&arg.span).cloned() {
-                                for region in &info.refs {
-                                    Self::push_region(&mut refs, *region);
-                                }
-                                for region in &info.places {
-                                    Self::push_region(&mut places, *region);
-                                }
-                                for region in &info.stored {
-                                    Self::push_region(&mut stored, *region);
-                                }
-                                for region in &info.elem_places {
-                                    Self::push_region(&mut elem_places, *region);
-                                }
-                            }
-                        }
-                        if let Some(arg) = args.get(1) {
-                            self.append_expr_full(arg, &mut refs);
-                            if let Some(info) = self.value_regions.get(&arg.span).cloned() {
-                                for region in info.places.iter().chain(info.stored.iter()) {
-                                    Self::push_region(&mut stored, *region);
-                                    Self::push_region(&mut elem_places, *region);
-                                }
-                            }
-                        }
-                        if places.is_empty() {
-                            Self::push_region(&mut places, own_region);
                         }
                     }
                     "map" => {
@@ -5133,12 +5112,26 @@ impl<'a> Checker<'a> {
     }
 
     fn append_expr(&mut self, args: &[Expr], span: Span) -> Ty {
+        let fallback = self.current_region();
         if !self.check_arity("append", args, 2, span) {
-            self.last_region = self.current_region();
+            self.last_region = fallback;
             return Ty::Unknown;
         }
-        let slice_ty = self.expr(&args[0], &Ty::Unknown);
-        let slice_region = self.last_region;
+        let is_lvalue = matches!(
+            args[0].kind,
+            ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. }
+        );
+        let before = self.errors.len();
+        let (slice_ty, mutable) = if is_lvalue {
+            self.lvalue(&args[0])
+        } else {
+            let ty = self.expr(&args[0], &Ty::Unknown);
+            self.error(args[0].span, "`append` needs a mutable slice lvalue");
+            (ty, false)
+        };
+        if !mutable && self.errors.len() == before {
+            self.error(args[0].span, "`append` needs a mutable slice binding");
+        }
         let slice_ty = self.resolved(&slice_ty);
         let elem_ty = match &slice_ty {
             Ty::Slice(item) => Some((**item).clone()),
@@ -5164,16 +5157,92 @@ impl<'a> Checker<'a> {
             self.error(args[1].span, "`ptr` cannot be stored in a slice element");
         }
         if let Some(elem_ty) = elem_ty {
-            self.mark_aliased(&args[0], &slice_ty);
             self.mark_aliased(&args[1], &value_ty);
             self.typed_handle_value(&args[1], &elem_ty);
-            self.ensure_store_outlives(&args[1], &value_ty, slice_region, None, "append");
-            self.last_region = slice_region;
-            Ty::Slice(Box::new(elem_ty))
-        } else {
-            self.last_region = slice_region;
-            Ty::Unknown
+            let (dest_regions, owner_storage) = match &args[0].kind {
+                ExprKind::Name(name) => (
+                    self.lookup_var(name)
+                        .map(|var| vec![var.home])
+                        .unwrap_or_default(),
+                    None,
+                ),
+                ExprKind::Field { target: base, .. } => {
+                    let root = lvalue_root(&args[0]);
+                    let var = root.as_deref().and_then(|root| self.lookup_var(root));
+                    (
+                        self.possible_places_at(base),
+                        var.and_then(|var| var.storage),
+                    )
+                }
+                ExprKind::Index { target: base, .. } => {
+                    (self.possible_places_at(base), None)
+                }
+                _ => (Vec::new(), None),
+            };
+            if !dest_regions.is_empty() {
+                self.ensure_store_outlives_many(
+                    &args[1],
+                    &value_ty,
+                    &dest_regions,
+                    owner_storage,
+                    "append",
+                );
+            }
+            let value_info = self.value_regions.get(&args[1].span).cloned();
+            if let (Some(root), Some(info)) = (lvalue_root(&args[0]), value_info) {
+                let mut refs = Vec::new();
+                if let Some(own) = info.own {
+                    Self::push_region(&mut refs, own);
+                }
+                for region in &info.refs {
+                    Self::push_region(&mut refs, *region);
+                }
+                let mut places = Vec::new();
+                for region in info.places.iter().chain(info.stored.iter()) {
+                    Self::push_region(&mut places, *region);
+                }
+                if let Some(var) = self.var_mut(&root) {
+                    for region in refs {
+                        Self::push_region(&mut var.refs, region);
+                    }
+                    for region in &places {
+                        Self::push_region(&mut var.stored, *region);
+                    }
+                    match &args[0].kind {
+                        ExprKind::Field { name, .. } => {
+                            let entry = var.field_places.entry(name.clone()).or_default();
+                            for region in &places {
+                                Self::push_region(entry, *region);
+                            }
+                        }
+                        ExprKind::Index { .. } | ExprKind::Name(_) => {
+                            for region in &places {
+                                Self::push_region(&mut var.elem_places, *region);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let value_handle_origin = if self.has_handle(&value_ty) {
+                self.expr_handle_origin(&args[1])
+            } else {
+                None
+            };
+            let target_origin = self.expr_handle_origin(&args[0]);
+            if self.has_handle(&value_ty) {
+                self.check_closure_handle_store(
+                    target_origin.as_deref(),
+                    value_handle_origin.as_deref(),
+                    span,
+                );
+            }
+            if let (Some(dest), Some(source)) = (target_origin, value_handle_origin) {
+                self.record_store_effect(dest, source);
+            }
         }
+        self.last_region = fallback;
+        Ty::Void
     }
 
     fn map_expr(&mut self, args: &[Expr], span: Span) -> Ty {
