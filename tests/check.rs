@@ -371,8 +371,8 @@ type node =
 end
 
 union chain =
-    link chain
     stop
+    link chain
 end
 
 --@ box
@@ -2739,5 +2739,76 @@ bad bytes =
 end
 "#,
         "stores a handle from region",
+    );
+}
+
+#[test]
+fn rejects_types_with_no_finite_zero_value() {
+    assert_err(
+        r#"
+type ouro =
+    next ouro
+    name []u8
+end
+"#,
+        "no finite zero value",
+    );
+    assert_err(
+        r#"
+type left =
+    right right
+end
+
+type right =
+    left left
+end
+"#,
+        "no finite zero value",
+    );
+    assert_err(
+        r#"
+type (chain a) =
+    value a
+    next (chain a)
+end
+"#,
+        "no finite zero value",
+    );
+    assert_err(
+        r#"
+type (wrap a) =
+    value a
+end
+
+type bad =
+    w (wrap bad)
+end
+"#,
+        "no finite zero value",
+    );
+    assert_err(
+        r#"
+union loop =
+    recur loop
+    done
+end
+"#,
+        "no finite zero value",
+    );
+    assert_ok(
+        r#"
+type node =
+    name []u8
+    next (option node)
+end
+"#,
+    );
+    assert_ok(
+        r#"
+union open =
+    done
+    recur open
+end
+"#,
     );
 }

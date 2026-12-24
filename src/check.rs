@@ -804,12 +804,14 @@ impl<'a> Checker<'a> {
     }
 
     fn resolve_types(&mut self, pending: Vec<PendingType>) {
+        let mut declared = Vec::new();
         for pending in pending {
             let PendingType {
                 head,
                 shape: pending_shape,
                 span,
             } = pending;
+            declared.push((head.name.clone(), span));
             let mut params = Vec::new();
             for param in &head.params {
                 if params.contains(param) {
@@ -868,6 +870,61 @@ impl<'a> Checker<'a> {
             if let Some(def) = self.types.get_mut(&head.name) {
                 def.shape = shape;
             }
+        }
+        for (name, span) in declared {
+            let args = self
+                .types
+                .get(&name)
+                .map(|def| {
+                    def.params
+                        .iter()
+                        .map(|param| Ty::Param(param.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut active = Vec::new();
+            if self.zero_value_cycles(&Ty::Named(name.clone(), args), &mut active) {
+                self.error(span, format!("type `{name}` has no finite zero value"));
+            }
+        }
+    }
+
+    fn zero_value_cycles(&self, ty: &Ty, active: &mut Vec<String>) -> bool {
+        match ty {
+            Ty::Named(name, args) => {
+                if active.iter().any(|active| active == name) {
+                    return true;
+                }
+                let Some(def) = self.types.get(name) else {
+                    return false;
+                };
+                let subst = subst_for(&def.params, args);
+                match &def.shape {
+                    TypeShape::Product(fields) => {
+                        active.push(name.clone());
+                        let cycle = fields.iter().any(|(_, field)| {
+                            let field = substitute(field, &subst);
+                            self.zero_value_cycles(&field, active)
+                        });
+                        active.pop();
+                        cycle
+                    }
+                    TypeShape::Union(variants) => {
+                        let Some((_, Some(payload))) = variants.first() else {
+                            return false;
+                        };
+                        active.push(name.clone());
+                        let payload = substitute(payload, &subst);
+                        let cycle = self.zero_value_cycles(&payload, active);
+                        active.pop();
+                        cycle
+                    }
+                    TypeShape::Enum(_) | TypeShape::Fn(..) => false,
+                }
+            }
+            Ty::Result(ok, _) => self.zero_value_cycles(ok, active),
+            Ty::Option(_) | Ty::Slice(_) => false,
+            _ => false,
         }
     }
 
