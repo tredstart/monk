@@ -25,6 +25,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 "escape" => return self.lower_escape(args),
                 "append" => return self.lower_append(args),
                 "map" => return self.lower_map(expr, args),
+                "table-entries" => return self.lower_table_entries(args),
                 "as" => return self.lower_as(expr, args),
                 "len" => return self.lower_len(args),
                 "+" | "-" | "*" | "/" | "%" => return self.lower_arith(name, args),
@@ -974,6 +975,131 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let out_val = Val::Slice(out_slot.clone());
         let out_ptr = self.slice_at_pointer(&out_val, &out_elem, &i)?;
         self.store_to_ptr(&out_ptr, 0, &out_elem, &ret_val)?;
+        let next = self.b.temp();
+        self.b.emit(format!("{next} =l add {i}, 1"));
+        let i_ptr = self.ptr_reg(&i_slot);
+        self.b.emit(format!("storel {next}, {i_ptr}"));
+        self.b.jump(&loop_lbl);
+        self.b.start_label(&done_lbl);
+        Ok(out_val)
+    }
+
+    fn lower_table_entries(&mut self, args: &[Expr]) -> Result<Val, String> {
+        if args.len() != 1 {
+            return Err("`table-entries` takes 1 argument".to_string());
+        }
+        let table_ty = self.expr_ty(args[0].span)?;
+        let (key_ty, val_ty) = self
+            .md
+            .table_args(&table_ty)
+            .ok_or_else(|| format!("`table-entries` needs a table, found {table_ty}"))?;
+        let (keys_off, keys_ty) = self
+            .md
+            .field_type_offset(&table_ty, "keys")
+            .ok_or_else(|| format!("missing keys field on {table_ty}"))?;
+        let (values_off, values_ty) = self
+            .md
+            .field_type_offset(&table_ty, "values")
+            .ok_or_else(|| format!("missing values field on {table_ty}"))?;
+        let table_val = self.lower_expr(&args[0])?;
+        let handle = self.ptr_reg(table_val.str());
+        let keys = self.read_from_handle(&handle, keys_off, &keys_ty)?;
+        let values = self.read_from_handle(&handle, values_off, &values_ty)?;
+        let keys_ptr = match &keys {
+            Val::Slice(p) => self.ptr_reg(p),
+            _ => return Err("table keys is not a slice".to_string()),
+        };
+        let values_ptr = match &values {
+            Val::Slice(p) => self.ptr_reg(p),
+            _ => return Err("table values is not a slice".to_string()),
+        };
+        let len = self.call_l("$bamm_slice_len", &[format!("l {keys_ptr}")]);
+        let entry_ty = Ty::Named(
+            "table-entry".to_string(),
+            vec![key_ty.clone(), val_ty.clone()],
+        );
+        let entry_info = self
+            .md
+            .agg_info(&entry_ty)
+            .ok_or_else(|| format!("missing layout for {entry_ty}"))?;
+        let (key_off, key_field_ty) = self
+            .md
+            .field_type_offset(&entry_ty, "key")
+            .ok_or_else(|| format!("missing key field on {entry_ty}"))?;
+        let (value_off, value_field_ty) = self
+            .md
+            .field_type_offset(&entry_ty, "value")
+            .ok_or_else(|| format!("missing value field on {entry_ty}"))?;
+        let entry_lay = self.md.value_layout(&entry_ty);
+        let entry_size = entry_lay.size.max(1);
+        let entry_align = entry_lay.align.max(1);
+        let key_lay = self.md.value_layout(&key_ty);
+        let key_size = key_lay.size.max(1);
+        let val_lay = self.md.value_layout(&val_ty);
+        let val_size = val_lay.size.max(1);
+        let bytes = self.b.temp();
+        self.b.emit(format!("{bytes} =l mul {len}, {entry_size}"));
+        let target = self.target_id();
+        let storage = self.call_l(
+            "$bamm_alloc_in",
+            &[
+                format!("l {target}"),
+                format!("l {bytes}"),
+                format!("l {entry_align}"),
+            ],
+        );
+        let out_slot = self.alloc_slot(24);
+        self.call_void(
+            "$bamm_slice_all",
+            &[
+                format!("l {storage}"),
+                format!("l {entry_size}"),
+                format!("l {out_slot}"),
+            ],
+        );
+        let out_val = Val::Slice(out_slot);
+        let i_slot = self.alloc_slot(8);
+        self.b.emit(format!("storel 0, {i_slot}"));
+        let loop_lbl = self.b.label("table_entries_loop");
+        let body_lbl = self.b.label("table_entries_body");
+        let done_lbl = self.b.label("table_entries_done");
+        self.b.start_label(&loop_lbl);
+        let i = self.load_raw_l(&i_slot, 0);
+        let more = self.b.temp();
+        self.b.emit(format!("{more} =w csltl {i}, {len}"));
+        self.b.branch(&more, &body_lbl, &done_lbl);
+        self.b.start_label(&body_lbl);
+        let entry_target = self.target_id();
+        let entry_handle = self.call_l(
+            "$bamm_alloc_in",
+            &[
+                format!("l {entry_target}"),
+                format!("l {}", entry_info.layout.size),
+                format!("l {}", entry_info.layout.align),
+            ],
+        );
+        let key_ptr = self.call_l(
+            "$bamm_slice_at",
+            &[
+                format!("l {keys_ptr}"),
+                format!("l {key_size}"),
+                format!("l {i}"),
+            ],
+        );
+        let key_val = self.load_from_ptr(&key_ptr, 0, &key_ty)?;
+        self.write_to_handle(&entry_handle, key_off, &key_field_ty, &key_val)?;
+        let val_ptr = self.call_l(
+            "$bamm_slice_at",
+            &[
+                format!("l {values_ptr}"),
+                format!("l {val_size}"),
+                format!("l {i}"),
+            ],
+        );
+        let val_val = self.load_from_ptr(&val_ptr, 0, &val_ty)?;
+        self.write_to_handle(&entry_handle, value_off, &value_field_ty, &val_val)?;
+        let out_ptr = self.slice_at_pointer(&out_val, &entry_ty, &i)?;
+        self.store_to_ptr(&out_ptr, 0, &entry_ty, &Val::Long(entry_handle))?;
         let next = self.b.temp();
         self.b.emit(format!("{next} =l add {i}, 1"));
         let i_ptr = self.ptr_reg(&i_slot);

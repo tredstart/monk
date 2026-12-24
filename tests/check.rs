@@ -3340,3 +3340,99 @@ end
         "`copy` cannot copy owning type",
     );
 }
+
+#[test]
+fn checks_table_entries() {
+    assert_ok(
+        r#"
+type holder =
+    rows (table i32 []u8)
+end
+
+main =
+    mut t := (new (table i32 []u8))
+    t[2] = (new []u8 "two")
+    t[1] = (new []u8 "one")
+    es := (table-entries t)
+    a := es[0].key
+    b := es[0].value[0]
+    c := (len es)
+    mut names := (new (table []u8 bool))
+    names[(new []u8 "a")] = true
+    ne := (table-entries names)
+    k := ne[0].key[0]
+    v := ne[0].value
+    mut h := (new holder)
+    h.rows[4] = (new []u8 "x")
+    he := (table-entries h.rows)
+    d := he[0].value[0]
+    empty := (table-entries (new (table bool f64)))
+    n := (len empty)
+end
+"#,
+    );
+    assert_err(
+        r#"
+main =
+    x := 1
+    e := (table-entries x)
+end
+"#,
+        "`table-entries` needs a table",
+    );
+    assert_err(
+        r#"
+main =
+    e := (table-entries)
+end
+"#,
+        "`table-entries` takes 1 argument, not 0",
+    );
+    assert_err(
+        r#"
+main =
+    mut t := (new (table i32 i32))
+    e := (table-entries t)
+    (invalidate t)
+end
+"#,
+        "`invalidate` needs a unique handle; `t` is aliased",
+    );
+    assert_err(
+        r#"
+main =
+    e := (new (table-entry i32 i32))
+end
+"#,
+        "`new` cannot construct a table entry",
+    );
+    assert_err(
+        r#"
+main =
+    e := (table-entry 1 2)
+end
+"#,
+        "`table-entry` is a type, not a function",
+    );
+    assert_err(
+        r#"
+main =
+    subregion scratch
+        mut t := (new (table i32 i32))
+        t[1] = 2
+        e := (table-entries t)
+        (escape e)
+    end
+end
+"#,
+        "handles into subregion",
+    );
+    assert_err(
+        r#"
+type table-entry =
+    key i32
+end
+"#,
+        "is a built-in type and cannot be redeclared",
+    );
+}

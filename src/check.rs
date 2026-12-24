@@ -444,6 +444,17 @@ impl<'a> Checker<'a> {
                 ]),
             },
         );
+        types.insert(
+            "table-entry".to_string(),
+            TypeDef {
+                params: vec!["k".to_string(), "v".to_string()],
+                owning: false,
+                shape: TypeShape::Product(vec![
+                    ("key".to_string(), Ty::Param("k".to_string())),
+                    ("value".to_string(), Ty::Param("v".to_string())),
+                ]),
+            },
+        );
         Self {
             program,
             infer: Infer::default(),
@@ -2744,6 +2755,52 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
+                    "table-entries" => {
+                        Self::push_region(&mut refs, own_region);
+                        let entry_types = match self.resolved(ty) {
+                            Ty::Slice(item) => match &*item {
+                                Ty::Named(name, args) if name == "table-entry" && args.len() == 2 => {
+                                    Some((args[0].clone(), args[1].clone()))
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some((key_ty, val_ty)) = entry_types {
+                            if self.has_handle(&key_ty) || self.has_handle(&val_ty) {
+                                if let Some(arg) = args.first() {
+                                    if let Some(info) =
+                                        self.value_regions.get(&arg.span).cloned()
+                                    {
+                                        if let Some(own) = info.own {
+                                            Self::push_region(&mut refs, own);
+                                        }
+                                        for region in info
+                                            .refs
+                                            .iter()
+                                            .chain(info.places.iter())
+                                            .chain(info.stored.iter())
+                                            .chain(info.elem_places.iter())
+                                        {
+                                            Self::push_region(&mut refs, *region);
+                                        }
+                                        for regions in info.field_places.values() {
+                                            for region in regions {
+                                                Self::push_region(&mut refs, *region);
+                                            }
+                                        }
+                                    }
+                                    if let ExprKind::Name(name) = &arg.kind {
+                                        if let Some(var) = self.lookup_var(name) {
+                                            if let Some(storage) = var.storage {
+                                                Self::push_region(&mut refs, storage);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     "transmute" | "transmute/deep" | "escape" => {
                         explicit_places = true;
                         if let Some(arg) = args.first() {
@@ -3368,7 +3425,7 @@ impl<'a> Checker<'a> {
                 let mut names: Vec<_> = self.types.keys().cloned().collect();
                 names.sort();
                 for type_name in names {
-                    if type_name == "table" {
+                    if type_name == "table" || type_name == "table-entry" {
                         continue;
                     }
                     let Some(def) = self.types.get(&type_name) else {
@@ -5070,6 +5127,17 @@ impl<'a> Checker<'a> {
             );
         }
         self.last_region = self.current_region();
+        if matches!(&ty, Ty::Named(name, _) if name == "table-entry") {
+            self.error(
+                span,
+                "`new` cannot construct a table entry; use `(table-entries t)`",
+            );
+            for arg in &args[1..] {
+                self.check_initializer_arg_unknown(arg);
+            }
+            self.last_region = self.current_region();
+            return ty;
+        }
         if args.len() == 1 {
             return ty;
         }
@@ -5774,6 +5842,7 @@ impl<'a> Checker<'a> {
     fn builtin_call(&mut self, name: &str, args: &[Expr], span: Span) -> Option<Ty> {
         match name {
             "len" => Some(self.len_call(args, span)),
+            "table-entries" => Some(self.table_entries_call(args, span)),
             "+" | "-" | "*" | "/" | "%" => Some(self.arith_call(name, args, span)),
             "<" | "<=" | ">" | ">=" => Some(self.compare_call(name, args, span)),
             "=" | "not=" => Some(self.equality_call(name, args, span)),
@@ -5833,6 +5902,29 @@ impl<'a> Checker<'a> {
         }
         self.last_region = self.current_region();
         Ty::Int(Int::U64)
+    }
+
+    fn table_entries_call(&mut self, args: &[Expr], span: Span) -> Ty {
+        if !self.check_arity("table-entries", args, 1, span) {
+            self.last_region = self.current_region();
+            return Ty::Unknown;
+        }
+        let table_ty = self.expr(&args[0], &Ty::Unknown);
+        let table_ty = self.resolved(&table_ty);
+        if let Some((key_ty, val_ty)) = self.table_types(&table_ty) {
+            self.mark_aliased(&args[0], &table_ty);
+            self.last_region = self.current_region();
+            let entry = Ty::Named("table-entry".to_string(), vec![key_ty, val_ty]);
+            return Ty::Slice(Box::new(entry));
+        }
+        if !matches!(table_ty, Ty::Unknown) {
+            self.error(
+                span,
+                format!("`table-entries` needs a table, found {table_ty}"),
+            );
+        }
+        self.last_region = self.current_region();
+        Ty::Unknown
     }
 
     fn arith_call(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
@@ -6692,6 +6784,17 @@ impl<'a> Checker<'a> {
             self.last_region = self.current_region();
             return Ty::Unknown;
         }
+        if name == "table-entry" {
+            self.error(
+                span,
+                "`table-entry` is a type, not a function; use `(table-entries t)`",
+            );
+            for arg in args {
+                self.expr(arg, &Ty::Unknown);
+            }
+            self.last_region = self.current_region();
+            return Ty::Unknown;
+        }
         let Some(def) = self.types.get(name).cloned() else {
             self.error(span, format!("unknown type `{name}`"));
             self.last_region = self.current_region();
@@ -6977,7 +7080,8 @@ fn format_variants(names: &[String]) -> String {
 }
 
 fn builtin_type_name(name: &str) -> bool {
-    primitive_type(name).is_some() || matches!(name, "option" | "result" | "table" | "type")
+    primitive_type(name).is_some()
+        || matches!(name, "option" | "result" | "table" | "table-entry" | "type")
 }
 
 fn primitive_type(name: &str) -> Option<Ty> {

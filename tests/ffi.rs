@@ -823,3 +823,97 @@ end
     assert_eq!(String::from_utf8_lossy(&output.stdout), "table ok\n");
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn runs_table_entries_end_to_end() {
+    let dir = temp_dir("table_entries");
+    write(
+        &dir,
+        "main.mk",
+        r#"
+main =
+    region r
+        empty := (new (table i32 i32))
+        mut nums := (new (table i32 i32))
+        nums[2] = 20
+        nums[1] = 10
+        nums[3] = 30
+        nums[2] = 21
+        es := (table-entries nums)
+        order-ok := (and
+            (= (len es) 3)
+            (= es[0].key 2)
+            (= es[0].value 21)
+            (= es[1].key 1)
+            (= es[1].value 10)
+            (= es[2].key 3)
+            (= es[2].value 30))
+        nums[2] = 99
+        snapshot-ok := (= es[0].value 21)
+
+        mut flags := (new (table bool i32))
+        flags[false] = 1
+        flags[true] = 2
+        fs := (table-entries flags)
+        bool-ok := (and
+            (= fs[0].key false)
+            (= fs[0].value 1)
+            (= fs[1].key true)
+            (= fs[1].value 2))
+
+        mut weights := (new (table f64 i32))
+        weights[1.5] = 7
+        ws := (table-entries weights)
+        float-ok := (and (= ws[0].key 1.5) (= ws[0].value 7))
+
+        mut names := (new (table []u8 i32))
+        names[(new []u8 "cat")] = 4
+        names[(new []u8 "ant")] = 3
+        ns := (table-entries names)
+        key-ok := (and
+            (= (len ns) 2)
+            (= (len ns[0].key) 3)
+            (= ns[0].key[0] 99)
+            (= ns[0].value 4)
+            (= (len ns[1].key) 3)
+            (= ns[1].key[0] 97)
+            (= ns[1].value 3))
+
+        mut base := (new (table i32 []u8))
+        base[7] = (new []u8 "seven")
+        be := (table-entries base)
+        base[7] = (new []u8 "SEVEN")
+        handle-ok := (and
+            (= (len be) 1)
+            (= be[0].key 7)
+            (= (len be[0].value) 5)
+            (= be[0].value[0] 115))
+
+        empty-ok := (= (len (table-entries empty)) 0)
+        ok := (and
+            order-ok
+            snapshot-ok
+            bool-ok
+            float-ok
+            key-ok
+            handle-ok
+            empty-ok)
+        if ok
+            (puts "entries ok")
+        else
+            (puts "entries bad")
+        end
+    end
+end
+"#,
+    );
+    let exe = env!("CARGO_BIN_EXE_monk");
+    run_checked(Command::new(exe).current_dir(&dir).arg("main.mk"));
+    let output = Command::new(dir.join("build/main"))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "entries ok\n");
+    fs::remove_dir_all(&dir).unwrap();
+}

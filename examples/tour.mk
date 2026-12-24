@@ -369,6 +369,21 @@ count-word word =
   counts[word] or 0
 end
 
+// (table-entries t) snapshots a table into a slice of entries in insertion
+// order. Each entry exposes .key and .value and the slice borrows t.
+--@ i32 i32
+first-table-value n =
+  mut t := (new (table i32 i32))
+  t[1] = n
+  t[2] = (+ n 1)
+  entries := (table-entries t)
+  if (= (len entries) 2)
+    entries[0].value
+  else
+    0
+  end
+end
+
 // `puts` writes a []u8 slice plus a newline to stdout.
 --@ []u8 void
 print-bytes bytes =
