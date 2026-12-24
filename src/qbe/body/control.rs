@@ -475,7 +475,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             prev_target_slot: prev_target_slot.clone(),
         });
         self.subregion_escapes.push(escaped_slot.clone());
+        self.subregion_names.push(name.map(|s| s.to_string()));
         let result = self.lower_block(body, ty)?;
+        self.subregion_names.pop();
         self.subregion_escapes.pop();
         if self.b.open {
             let escaped = self.load_raw_l(&escaped_slot, 0);

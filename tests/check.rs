@@ -2579,3 +2579,42 @@ end
         "`invalidate` needs a unique handle; `bytes` is aliased",
     );
 }
+
+#[test]
+fn allows_cloning_and_transmuting_out_of_subregion() {
+    assert_ok(
+        r#"
+--@ []u8 [][]u8
+clone-out bytes =
+    subregion scratch
+        parts := (new [][]u8 [bytes])
+        (clone parts main)
+    end
+end
+
+--@ []u8
+transmute-out =
+    subregion scratch
+        bytes := (new []u8 "hi")
+        (transmute bytes main)
+    end
+end
+"#,
+    );
+    assert_err(
+        r#"
+type node =
+    next (option node)
+end
+
+--@ node
+bad =
+    subregion scratch
+        n := (new node .none)
+        (transmute n main)
+    end
+end
+"#,
+        "use `transmute/deep`",
+    );
+}

@@ -74,6 +74,11 @@ void bamm_arena_close(bamm_arena_id id);
 bamm_arena_id bamm_subarena_open(const char *name);
 void bamm_subarena_close(bamm_arena_id id);
 
+// Allocation target for values copied/cloned out of an active subarena.
+// Returns a side arena when `dest` is currently checkpointed by a subarena, so
+// those handles survive the subarena close; otherwise returns `dest`.
+bamm_arena_id bamm_outer_arena(bamm_arena_id dest);
+
 // Pops the innermost subarena, moves the value header to the subarena's
 // checkpoint, retracts the rest, and returns the value in the parent context.
 // Owning storage survives because it belongs to the header, not the subarena.

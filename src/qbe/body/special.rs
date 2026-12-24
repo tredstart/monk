@@ -580,13 +580,30 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
     }
 
+    fn movement_dest(&mut self, dest_expr: &Expr, dest: String) -> Result<String, String> {
+        let ExprKind::Name(name) = &dest_expr.kind else {
+            return Ok(dest);
+        };
+        let innermost = self
+            .subregion_names
+            .last()
+            .and_then(|name| name.as_deref());
+        let crossing = !self.subregion_names.is_empty() && innermost != Some(name.as_str());
+        if crossing {
+            Ok(self.call_l("$bamm_outer_arena", &[format!("l {dest}")]))
+        } else {
+            Ok(dest)
+        }
+    }
+
     fn lower_copy(&mut self, args: &[Expr]) -> Result<Val, String> {
         if args.len() != 2 {
             return Err("`copy` takes a value and a destination region".to_string());
         }
         let src_ty = self.expr_ty(args[0].span)?;
         let src = self.lower_expr(&args[0])?;
-        let dest = self.region_arg(&args[1])?;
+        let raw_dest = self.region_arg(&args[1])?;
+        let dest = self.movement_dest(&args[1], raw_dest)?;
         if matches!(src_ty, Ty::Slice(_)) {
             let slot = self.alloc_slot(24);
             match &src {
@@ -609,7 +626,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         let src_ty = self.expr_ty(args[0].span)?;
         let src = self.lower_expr(&args[0])?;
-        let dest = self.region_arg(&args[1])?;
+        let raw_dest = self.region_arg(&args[1])?;
+        let dest = self.movement_dest(&args[1], raw_dest)?;
         if matches!(src_ty, Ty::Slice(_)) {
             let symbol = self.md.ensure_clone_slice(&src_ty);
             let src_ptr = match &src {
@@ -642,7 +660,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         let src_ty = self.expr_ty(args[0].span)?;
         let src = self.lower_expr(&args[0])?;
-        let dest = self.region_arg(&args[1])?;
+        let raw_dest = self.region_arg(&args[1])?;
+        let dest = self.movement_dest(&args[1], raw_dest)?;
         if matches!(src_ty, Ty::Slice(_)) {
             let src_ptr = match &src {
                 Val::Slice(ptr) => self.ptr_reg(ptr),
@@ -676,7 +695,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         let src_ty = self.expr_ty(args[0].span)?;
         let src = self.lower_expr(&args[0])?;
-        let dest = self.region_arg(&args[1])?;
+        let raw_dest = self.region_arg(&args[1])?;
+        let dest = self.movement_dest(&args[1], raw_dest)?;
         if matches!(src_ty, Ty::Slice(_)) {
             let symbol = self.md.ensure_clone_slice(&src_ty);
             let src_ptr = match &src {

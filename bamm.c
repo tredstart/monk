@@ -19,7 +19,8 @@ enum {
 enum {
     BAMM_ARENA_MAIN = 0,
     BAMM_ARENA_NAMED = 1,
-    BAMM_ARENA_STORAGE = 2
+    BAMM_ARENA_STORAGE = 2,
+    BAMM_ARENA_SIDE = 3
 };
 
 enum {
@@ -42,6 +43,8 @@ typedef struct bamm_arena {
     size_t used;
     size_t max_align;
     bamm_handle owner;
+    struct bamm_arena *parent;
+    struct bamm_arena *side;
 } bamm_arena;
 
 typedef struct bamm_handle_entry {
@@ -456,6 +459,8 @@ static bamm_arena *arena_new(int kind, const char *name) {
                          : align_up_size(BAMM_ARENA_RESERVE, g.page_size);
     a->kind = kind;
     a->owner = BAMM_HANDLE_NONE;
+    a->parent = NULL;
+    a->side = NULL;
     copy_name(a->name, sizeof a->name, name);
     a->base = arena_map(reserve, g.page_size, 0);
     a->reserve = reserve;
@@ -546,6 +551,12 @@ static void arena_destroy(bamm_arena *a) {
     if (!a) return;
     if (a->destroying) return;
     a->destroying = 1;
+    if (a->side) {
+        bamm_arena *side = a->side;
+        a->side = NULL;
+        side->parent = NULL;
+        arena_destroy(side);
+    }
     uint32_t high = g.handle_high;
     for (uint32_t i = 1; i < high; i++) {
         if (g.handles[i].alive && g.handles[i].arena == a)
@@ -774,6 +785,26 @@ bamm_arena_id bamm_subarena_open(const char *name) {
     c->ckpt_used = ckpt_used;
     c->ckpt_order = g.next_order;
     return a->id;
+}
+
+
+bamm_arena_id bamm_outer_arena(bamm_arena_id dest) {
+    require_init();
+    bamm_arena *a = arena_required(dest, "outer_arena");
+    int checkpointed = 0;
+    for (size_t i = 0; i < g.context_len; i++) {
+        if (g.contexts[i].kind == BAMM_CTX_SUBARENA &&
+            g.contexts[i].arena == a) {
+            checkpointed = 1;
+            break;
+        }
+    }
+    if (!checkpointed) return dest;
+    if (!a->side) {
+        a->side = arena_new(BAMM_ARENA_SIDE, "outer");
+        a->side->parent = a;
+    }
+    return a->side->id;
 }
 
 void bamm_subarena_close(bamm_arena_id id) {

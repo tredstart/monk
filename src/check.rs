@@ -4386,8 +4386,8 @@ impl<'a> Checker<'a> {
             "transmute" => {
                 let ty = self.take_source(&args[0], name);
                 let source_region = self.last_region;
-                if self.has_handle(&ty)
-                    && !self.owns(&ty)
+                if !self.owns(&ty)
+                    && self.needs_deep_move(&ty)
                     && destination.map_or(false, |dest| !self.is_ancestor(source_region, dest))
                 {
                     self.error(
@@ -4420,6 +4420,44 @@ impl<'a> Checker<'a> {
             self.error(dest.span, format!("unknown region `{region}`"));
         }
         None
+    }
+
+    fn handle_storage_ty(&self, ty: &Ty) -> bool {
+        match self.resolved(ty) {
+            Ty::Slice(_) | Ty::Option(_) | Ty::Result(..) => true,
+            Ty::Named(name, _) => self.types.get(&name).map_or(false, |def| {
+                def.owning || matches!(def.shape, TypeShape::Product(_) | TypeShape::Union(_))
+            }),
+            _ => false,
+        }
+    }
+
+    fn needs_deep_move(&self, ty: &Ty) -> bool {
+        let ty = self.resolved(ty);
+        match &ty {
+            Ty::Slice(item) | Ty::Option(item) => self.handle_storage_ty(item),
+            Ty::Result(ok, err) => {
+                self.handle_storage_ty(ok) || self.handle_storage_ty(err)
+            }
+            Ty::Named(name, args) => {
+                let Some(def) = self.types.get(name) else {
+                    return false;
+                };
+                let subst = subst_for(&def.params, args);
+                match &def.shape {
+                    TypeShape::Product(fields) => fields.iter().any(|(_, field)| {
+                        self.handle_storage_ty(&substitute(field, &subst))
+                    }),
+                    TypeShape::Union(variants) => variants.iter().any(|(_, payload)| {
+                        payload.as_ref().map_or(false, |payload| {
+                            self.handle_storage_ty(&substitute(payload, &subst))
+                        })
+                    }),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 
     fn take_source(&mut self, expr: &Expr, form: &str) -> Ty {

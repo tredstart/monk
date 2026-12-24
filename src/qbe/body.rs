@@ -18,6 +18,7 @@ pub(crate) struct FnBuilder<'m, 'a> {
     pub(crate) main_arena_temp: Option<String>,
     pub(crate) slice_out_slot: Option<String>,
     pub(crate) subregion_escapes: Vec<String>,
+    pub(crate) subregion_names: Vec<Option<String>>,
 }
 
 impl<'m, 'a> FnBuilder<'m, 'a> {
@@ -38,6 +39,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             main_arena_temp: None,
             slice_out_slot: None,
             subregion_escapes: Vec::new(),
+            subregion_names: Vec::new(),
         }
     }
 
