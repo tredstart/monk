@@ -2851,6 +2851,257 @@ end
     );
 }
 
+const LINK_NODE: &str = r#"
+type node =
+    name []u8
+    next (option node)
+end
+
+--@ node node void
+link a b =
+    a.next = (.some b)
+end
+"#;
+
+#[test]
+fn function_handle_stores_alias_arguments() {
+    assert_err(
+        &format!(
+            r#"
+{LINK_NODE}
+
+bad =
+    mut a := (new node)
+    mut b := (new node)
+    (link a b)
+    (invalidate b)
+end
+"#
+        ),
+        "aliased",
+    );
+}
+
+#[test]
+fn function_handle_stores_require_outlives() {
+    assert_err(
+        &format!(
+            r#"
+{LINK_NODE}
+
+bad =
+    region long
+        mut a := (new node)
+        region short
+            mut b := (new node)
+            (link a b)
+        end
+    end
+end
+"#
+        ),
+        "does not outlive destination region",
+    );
+}
+
+#[test]
+fn function_handle_stores_keep_destination_refs() {
+    assert_err(
+        &format!(
+            r#"
+{LINK_NODE}
+
+bad =
+    subregion s
+        mut a := (new node)
+        mut b := (new node)
+        (link a b)
+        (escape a)
+    end
+end
+"#
+        ),
+        "handles into subregion",
+    );
+}
+
+#[test]
+fn function_handle_stores_propagate() {
+    assert_err(
+        &format!(
+            r#"
+{LINK_NODE}
+
+--@ node node void
+link-matched a b =
+    match a.next
+    .none
+        a.next = (.some b)
+    .some x
+        x.next = (.some b)
+    end
+end
+
+bad =
+    mut a := (new node)
+    mut b := (new node)
+    (link-matched a b)
+    (invalidate b)
+end
+"#
+        ),
+        "aliased",
+    );
+    assert_err(
+        &format!(
+            r#"
+{LINK_NODE}
+
+--@ node node void
+link-from-field a b =
+    a.next = b.next
+end
+
+bad =
+    mut a := (new node)
+    mut b := (new node)
+    (link-from-field a b)
+    (invalidate b)
+end
+"#
+        ),
+        "aliased",
+    );
+    assert_err(
+        &format!(
+            r#"
+{LINK_NODE}
+
+--@ node node void
+link-via a b =
+    (link a b)
+end
+
+bad =
+    mut a := (new node)
+    mut b := (new node)
+    (link-via a b)
+    (invalidate b)
+end
+"#
+        ),
+        "aliased",
+    );
+    assert_err(
+        &format!(
+            r#"
+{LINK_NODE}
+
+--@ node node i32 void
+link-rec a b n =
+    if (< n 0)
+        (link-base a b)
+    else
+        (link-rec a b (- n 1))
+    end
+end
+
+--@ node node void
+link-base a b =
+    a.next = (.some b)
+end
+
+bad =
+    mut a := (new node)
+    mut b := (new node)
+    (link-rec a b 2)
+    (invalidate b)
+end
+"#
+        ),
+        "aliased",
+    );
+    assert_ok(&format!(
+        r#"
+{LINK_NODE}
+
+main =
+    region scratch
+        mut a := (new node)
+        mut b := (new node)
+        (link a b)
+    end
+end
+"#
+    ));
+}
+
+#[test]
+fn closure_store_param_aliases() {
+    assert_err(
+        &format!(
+            r#"
+{LINK_NODE}
+
+bad =
+    mut a := (new node)
+    mut b := (new node)
+    link := (fn x = a.next = (.some x) end)
+    (link b)
+    (invalidate b)
+end
+"#
+        ),
+        "closure cannot store",
+    );
+}
+
+#[test]
+fn closure_store_param_outlives() {
+    assert_err(
+        &format!(
+            r#"
+{LINK_NODE}
+
+bad =
+    region long
+        mut a := (new node)
+        link := (fn x = a.next = (.some x) end)
+        region short
+            mut b := (new node)
+            (link b)
+        end
+    end
+end
+"#
+        ),
+        "closure cannot store",
+    );
+}
+
+#[test]
+fn closure_store_param_destination_outlives() {
+    assert_err(
+        &format!(
+            r#"
+{LINK_NODE}
+
+bad =
+    region long
+        mut b := (new node)
+        region short
+            mut a := (new node)
+            attach := (fn x = x.next = (.some a) end)
+            (attach b)
+        end
+    end
+end
+"#
+        ),
+        "closure cannot store",
+    );
+}
+
 #[test]
 fn tracks_loaded_handle_pointee_regions() {
     assert_err(
