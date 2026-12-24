@@ -2812,3 +2812,41 @@ end
 "#,
     );
 }
+
+
+#[test]
+fn unboxed_option_handles_take_payload_region() {
+    assert_ok(
+        r#"
+type node =
+    name []u8
+    next (option node)
+    prev (option node)
+end
+
+main =
+    mut o := (new node (.name "o"))
+    mut p := (new node (.name "p"))
+    region scratch
+        o.next = (.some p)
+        o.prev = .none
+    end
+end
+"#,
+    );
+    assert_err(
+        r#"
+type holder =
+    maybe (option i32)
+end
+
+main =
+    mut h := (new holder)
+    region scratch
+        h.maybe = (.some 1)
+    end
+end
+"#,
+        "does not outlive destination",
+    );
+}

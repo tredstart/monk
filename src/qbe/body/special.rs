@@ -488,6 +488,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         target: &str,
         active: &mut HashSet<String>,
     ) -> Result<Val, String> {
+        if self.md.is_unboxed_option(ty) {
+            return Ok(Val::Long("0".to_string()));
+        }
         if let Some(info) = self.md.agg_info(ty) {
             let alloc = if info.owning {
                 "$bamm_alloc_owner_in"
@@ -614,6 +617,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
             return Ok(Val::Slice(slot));
         }
+        if self.md.is_unboxed_option(&src_ty) {
+            return self.option_handle_result(&src_ty, &src, |this, handle| {
+                let out = this.call_l("$bamm_copy", &[format!("l {handle}"), format!("l {dest}")]);
+                Ok(Val::Long(out))
+            });
+        }
         if self.md.is_runtime_handle(&src_ty) {
             let handle = self.ptr_reg(src.str());
             let out = self.call_l("$bamm_copy", &[format!("l {handle}"), format!("l {dest}")]);
@@ -680,6 +689,15 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.b.emit(format!("storel {moved}, {p}"));
             return Ok(Val::Slice(out));
         }
+        if self.md.is_unboxed_option(&src_ty) {
+            return self.option_handle_result(&src_ty, &src, |this, handle| {
+                let out = this.call_l(
+                    "$bamm_transmute",
+                    &[format!("l {handle}"), format!("l {dest}")],
+                );
+                Ok(Val::Long(out))
+            });
+        }
         if self.md.is_runtime_handle(&src_ty) {
             let handle = self.ptr_reg(src.str());
             let out = self.call_l(
@@ -720,6 +738,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.call_void("$bamm_invalidate", &[format!("l {old}")]);
             return Ok(Val::Slice(out));
         }
+        if self.md.is_unboxed_option(&src_ty) {
+            let symbol = self.md.ensure_clone_handle(&src_ty);
+            return self.option_handle_result(&src_ty, &src, |this, handle| {
+                let out = this.call_l(&symbol, &[format!("l {handle}"), format!("l {dest}")]);
+                this.call_void("$bamm_invalidate", &[format!("l {handle}")]);
+                Ok(Val::Long(out))
+            });
+        }
         if self.md.is_runtime_handle(&src_ty) {
             let symbol = self.md.ensure_clone_handle(&src_ty);
             let old = self.ptr_reg(src.str());
@@ -743,6 +769,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             };
             let storage = self.load_raw_l(&ptr, 0);
             self.call_void("$bamm_invalidate", &[format!("l {storage}")]);
+        } else if self.md.is_unboxed_option(&src_ty) {
+            self.if_option_handle_some(&src, |this, handle| {
+                this.call_void("$bamm_invalidate", &[format!("l {handle}")]);
+                Ok(())
+            })?;
         } else if self.md.is_runtime_handle(&src_ty) {
             let handle = self.ptr_reg(src.str());
             self.call_void("$bamm_invalidate", &[format!("l {handle}")]);
@@ -768,6 +799,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let storage_ptr = self.temp_ptr_offset(&out, 0);
             self.b.emit(format!("storel {moved}, {storage_ptr}"));
             Val::Slice(out)
+        } else if self.md.is_unboxed_option(&src_ty) {
+            self.option_handle_result(&src_ty, &src, |this, handle| {
+                let out = this.call_l("$bamm_escape", &[format!("l {handle}")]);
+                Ok(Val::Long(out))
+            })?
         } else {
             let handle = self.ptr_reg(src.str());
             let out = self.call_l("$bamm_escape", &[format!("l {handle}")]);

@@ -568,3 +568,54 @@ end
     assert_eq!(String::from_utf8_lossy(&output.stdout), "map ok\n");
     fs::remove_dir_all(&dir).unwrap();
 }
+
+
+#[test]
+fn runs_unboxed_option_handle_end_to_end() {
+    let dir = temp_dir("option-handle");
+    write(
+        &dir,
+        "main.mk",
+        r#"
+type node =
+    name []u8
+    next (option node)
+    prev (option node)
+end
+
+link x y =
+    x.next = (.some y)
+    y.prev = (.some x)
+end
+
+main =
+    mut a := (new node (.name "a"))
+    mut b := (new node (.name "b"))
+    region tmp
+        (link a b)
+    end
+    match a.next
+    .some n
+        (puts n.name)
+    .none
+        (puts "none")
+    end
+    match b.prev
+    .some p
+        (puts p.name)
+    .none
+        (puts "none")
+    end
+end
+"#,
+    );
+    let exe = env!("CARGO_BIN_EXE_monk");
+    run_checked(Command::new(exe).current_dir(&dir).arg("main.mk"));
+    let output = Command::new(dir.join("build/main"))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "b\na\n");
+    fs::remove_dir_all(&dir).unwrap();
+}

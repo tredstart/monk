@@ -309,7 +309,7 @@ struct Var {
 
 #[derive(Clone)]
 struct RegionDeps {
-    own: RegionId,
+    own: Option<RegionId>,
     refs: Vec<RegionId>,
 }
 
@@ -1956,7 +1956,10 @@ impl<'a> Checker<'a> {
                         .map_or(false, |var| self.region_value_ty(&var.ty))
                 }) && self.region_value_ty(&value_ty);
                 let stored_refs = if let Some(info) = self.value_regions.get(&value.span) {
-                    let mut regions = vec![info.own];
+                    let mut regions = Vec::new();
+                    if let Some(own) = info.own {
+                        Self::push_region(&mut regions, own);
+                    }
                     for region in &info.refs {
                         Self::push_region(&mut regions, *region);
                     }
@@ -2218,6 +2221,21 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn is_unboxed_option(&self, ty: &Ty) -> bool {
+        let resolved = self.resolved(ty);
+        let Ty::Option(item) = resolved else {
+            return false;
+        };
+        match self.resolved(&item) {
+            Ty::Result(..) => true,
+            Ty::Named(name, _) => matches!(
+                self.types.get(&name).map(|def| &def.shape),
+                Some(TypeShape::Product(_) | TypeShape::Union(_) | TypeShape::Enum(_))
+            ),
+            _ => false,
+        }
+    }
+
     fn push_region(out: &mut Vec<RegionId>, region: RegionId) {
         if !out.contains(&region) {
             out.push(region);
@@ -2226,7 +2244,9 @@ impl<'a> Checker<'a> {
 
     fn append_expr_full(&self, expr: &Expr, out: &mut Vec<RegionId>) {
         if let Some(info) = self.value_regions.get(&expr.span) {
-            Self::push_region(out, info.own);
+            if let Some(own) = info.own {
+                Self::push_region(out, own);
+            }
             for region in &info.refs {
                 Self::push_region(out, *region);
             }
@@ -2342,12 +2362,16 @@ impl<'a> Checker<'a> {
             }
             _ => {}
         }
+        let own = if self.is_unboxed_option(ty)
+            && matches!(&expr.kind, ExprKind::Variant { name, .. } if name == "none")
+        {
+            None
+        } else {
+            Some(own_region)
+        };
         self.value_regions.insert(
             expr.span,
-            RegionDeps {
-                own: own_region,
-                refs,
-            },
+            RegionDeps { own, refs },
         );
     }
 
@@ -2369,7 +2393,10 @@ impl<'a> Checker<'a> {
             ExprKind::Name(name) => self.lookup_var(name).and_then(|var| var.storage),
             _ => None,
         };
-        let mut deps = vec![info.own];
+        let mut deps = Vec::new();
+        if let Some(own) = info.own {
+            Self::push_region(&mut deps, own);
+        }
         for region in info.refs {
             Self::push_region(&mut deps, region);
         }
@@ -2470,9 +2497,7 @@ impl<'a> Checker<'a> {
                 result
             }
             ExprKind::Variant { name, payload } => {
-                let ty = self.variant_expr(name, payload, expected, expr.span);
-                self.last_region = self.current_region();
-                ty
+                self.variant_expr(name, payload, expected, expr.span)
             }
             ExprKind::Call { callee, args } => self.call(callee, args, expected, expr.span),
             ExprKind::ExternCall { name, args } => {
@@ -5631,33 +5656,41 @@ impl<'a> Checker<'a> {
                 self.resolved(&inferred)
             } else if owners.is_empty() {
                 self.error(span, format!("unknown variant `.{name}`"));
+                self.last_region = self.current_region();
                 return Ty::Unknown;
             } else {
                 self.error(
                     span,
                     format!("variant `.{name}` is ambiguous; annotate the value"),
                 );
+                self.last_region = self.current_region();
                 return Ty::Unknown;
             }
         } else if self.variants_of(&expected).is_some() {
             expected.clone()
         } else {
             self.error(span, format!("variant `.{name}` does not fit {expected}"));
+            self.last_region = self.current_region();
             return Ty::Unknown;
         };
         let Some(variants) = self.variants_of(&data_ty) else {
             self.error(span, format!("type {data_ty} has no variants"));
+            self.last_region = self.current_region();
             return Ty::Unknown;
         };
         let Some((_, payload_ty)) = variants.iter().find(|(variant, _)| variant == name) else {
             self.error(span, format!("type {data_ty} has no variant `.{name}`"));
+            self.last_region = self.current_region();
             return Ty::Unknown;
         };
+        let unboxed = self.is_unboxed_option(&data_ty);
+        let mut result_region = self.current_region();
         match (payload_ty.as_ref(), payload.len()) {
             (None, 0) => {}
             (None, _) => self.error(span, format!("variant `.{name}` has no payload")),
             (Some(ty), 1) => {
                 let actual = self.expr(&payload[0], ty);
+                let payload_region = self.last_region;
                 if has_ptr(&self.resolved(&actual)) {
                     self.error(
                         payload[0].span,
@@ -5665,18 +5698,23 @@ impl<'a> Checker<'a> {
                     );
                 }
                 self.mark_aliased(&payload[0], &actual);
-                let dest = self.current_region();
-                self.ensure_store_outlives(
-                    &payload[0],
-                    &actual,
-                    dest,
-                    None,
-                    "variant payload",
-                );
+                if unboxed {
+                    result_region = payload_region;
+                } else {
+                    let dest = self.current_region();
+                    self.ensure_store_outlives(
+                        &payload[0],
+                        &actual,
+                        dest,
+                        None,
+                        "variant payload",
+                    );
+                }
             }
             (Some(_), 0) => self.error(span, format!("variant `.{name}` needs a payload")),
             (Some(_), _) => self.error(span, format!("variant `.{name}` takes one payload")),
         }
+        self.last_region = result_region;
         self.resolved(&data_ty)
     }
 

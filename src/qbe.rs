@@ -902,6 +902,17 @@ impl<'a> Lowerer<'a> {
             || matches!(ty, Ty::Named(..) if self.agg_info(ty).is_some())
     }
 
+    fn is_unboxed_option(&self, ty: &Ty) -> bool {
+        let Ty::Option(item) = ty else {
+            return false;
+        };
+        match &**item {
+            Ty::Result(..) => true,
+            Ty::Named(..) => self.agg_info(item).is_some(),
+            _ => false,
+        }
+    }
+
     fn is_owning(&self, ty: &Ty) -> bool {
         if let Ty::Named(name, _) = ty {
             self.checked.types.get(name).map_or(false, |def| def.owning)

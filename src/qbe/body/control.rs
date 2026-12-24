@@ -77,20 +77,27 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         ty: &Ty,
     ) -> Result<Val, String> {
         let value_ty = self.expr_ty(value.span)?;
-        let info = self
-            .md
-            .agg_info(&value_ty)
-            .ok_or_else(|| format!("cannot match on non-sum type {value_ty}"))?;
         let value_val = self.lower_expr(value)?;
-        let handle = self.ptr_reg(value_val.str());
-        let val_slot = self.alloc_slot(info.layout.size);
-        let args = vec![
-            format!("l {handle}"),
-            "l 0".to_string(),
-            format!("l {val_slot}"),
-            format!("l {}", info.layout.size.max(1)),
-        ];
-        self.call_void("$bamm_handle_read", &args);
+        let val_slot = if self.md.is_unboxed_option(&value_ty) {
+            let slot = self.alloc_slot(8);
+            self.store_to_ptr(&slot, 0, &value_ty, &value_val)?;
+            slot
+        } else {
+            let info = self
+                .md
+                .agg_info(&value_ty)
+                .ok_or_else(|| format!("cannot match on non-sum type {value_ty}"))?;
+            let handle = self.ptr_reg(value_val.str());
+            let slot = self.alloc_slot(info.layout.size);
+            let args = vec![
+                format!("l {handle}"),
+                "l 0".to_string(),
+                format!("l {slot}"),
+                format!("l {}", info.layout.size.max(1)),
+            ];
+            self.call_void("$bamm_handle_read", &args);
+            slot
+        };
         let is_void = matches!(ty, Ty::Void);
         let result_slot = if is_void {
             None
@@ -122,6 +129,50 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
     }
 
+    fn lower_pattern_value(
+        &mut self,
+        pattern: &Pattern,
+        val: Val,
+        ty: &Ty,
+        fail: &str,
+    ) -> Result<(), String> {
+        match &pattern.kind {
+            PatternKind::Wildcard => Ok(()),
+            PatternKind::Bind(name) => {
+                self.bind_local(
+                    name,
+                    Local {
+                        slot: String::new(),
+                        value: Some(val),
+                        ty: ty.clone(),
+                    },
+                );
+                Ok(())
+            }
+            PatternKind::Variant { name, .. } => {
+                if self.md.is_unboxed_option(ty) {
+                    let slot = self.alloc_slot(8);
+                    self.store_to_ptr(&slot, 0, ty, &val)?;
+                    return self.lower_pattern(pattern, &slot, 0, ty, fail);
+                }
+                let info = self
+                    .md
+                    .agg_info(ty)
+                    .ok_or_else(|| format!("cannot match `.{}` on non-variant type {ty}", name))?;
+                let handle = self.ptr_reg(val.str());
+                let slot = self.alloc_slot(info.layout.size);
+                let args = vec![
+                    format!("l {handle}"),
+                    "l 0".to_string(),
+                    format!("l {slot}"),
+                    format!("l {}", info.layout.size.max(1)),
+                ];
+                self.call_void("$bamm_handle_read", &args);
+                self.lower_pattern(pattern, &slot, 0, ty, fail)
+            }
+        }
+    }
+
     fn lower_pattern(
         &mut self,
         pattern: &Pattern,
@@ -145,6 +196,41 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 Ok(())
             }
             PatternKind::Variant { name, fields } => {
+                if self.md.is_unboxed_option(ty) {
+                    let Ty::Option(item) = ty else {
+                        unreachable!();
+                    };
+                    let item = (**item).clone();
+                    let raw = self.load_raw_l(base, offset);
+                    let is_none = self.b.temp();
+                    self.b.emit(format!("{is_none} =w ceql {raw}, 0"));
+                    let hit = self.b.label("match_hit");
+                    match name.as_str() {
+                        "none" => {
+                            self.b.branch(&is_none, &hit, fail);
+                            self.b.start_label(&hit);
+                            return Ok(());
+                        }
+                        "some" => {
+                            self.b.branch(&is_none, fail, &hit);
+                            self.b.start_label(&hit);
+                            if let Some(field) = fields.first() {
+                                self.lower_pattern_value(
+                                    field,
+                                    Val::Long(raw),
+                                    &item,
+                                    fail,
+                                )?;
+                            }
+                            return Ok(());
+                        }
+                        other => {
+                            return Err(format!(
+                                "type {ty} has no variant `.{other}`"
+                            ));
+                        }
+                    }
+                }
                 let info = self
                     .md
                     .agg_info(ty)
@@ -165,19 +251,30 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 self.b.start_label(&hit);
                 if let (Some(payload_ty), Some(field)) = (payload_ty, fields.first()) {
                     if matches!(field.kind, PatternKind::Variant { .. }) {
-                        let inner_info = self.md.agg_info(&payload_ty).ok_or_else(|| {
-                            format!("cannot match nested `.{}` on {payload_ty}", name)
-                        })?;
-                        let inner_handle = self.load_raw_l(base, offset + info.payload_offset);
-                        let inner_slot = self.alloc_slot(inner_info.layout.size);
-                        let args = vec![
-                            format!("l {inner_handle}"),
-                            "l 0".to_string(),
-                            format!("l {inner_slot}"),
-                            format!("l {}", inner_info.layout.size.max(1)),
-                        ];
-                        self.call_void("$bamm_handle_read", &args);
-                        self.lower_pattern(field, &inner_slot, 0, &payload_ty, fail)?;
+                        if self.md.is_unboxed_option(&payload_ty) {
+                            self.lower_pattern(
+                                field,
+                                base,
+                                offset + info.payload_offset,
+                                &payload_ty,
+                                fail,
+                            )?;
+                        } else {
+                            let inner_info = self.md.agg_info(&payload_ty).ok_or_else(|| {
+                                format!("cannot match nested `.{}` on {payload_ty}", name)
+                            })?;
+                            let inner_handle =
+                                self.load_raw_l(base, offset + info.payload_offset);
+                            let inner_slot = self.alloc_slot(inner_info.layout.size);
+                            let args = vec![
+                                format!("l {inner_handle}"),
+                                "l 0".to_string(),
+                                format!("l {inner_slot}"),
+                                format!("l {}", inner_info.layout.size.max(1)),
+                            ];
+                            self.call_void("$bamm_handle_read", &args);
+                            self.lower_pattern(field, &inner_slot, 0, &payload_ty, fail)?;
+                        }
                     } else {
                         self.lower_pattern(
                             field,
@@ -209,6 +306,35 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             Some(self.result_slot_for(ty))
         };
         let end = self.b.label("or_end");
+        if self.md.is_unboxed_option(&value_ty) {
+            let handle = self.ptr_reg(value_val.str());
+            let some_lbl = self.b.label("or_some");
+            let none_lbl = self.b.label("or_none");
+            let is_none = self.b.temp();
+            self.b.emit(format!("{is_none} =w ceql {handle}, 0"));
+            self.b.branch(&is_none, &none_lbl, &some_lbl);
+            self.b.start_label(&some_lbl);
+            let payload = Val::Long(handle);
+            if let Some(slot) = &result_slot {
+                self.store_result(slot, ty, &payload)?;
+            }
+            self.b.jump(&end);
+            self.b.start_label(&none_lbl);
+            let fallback_val = self.lower_expr(fallback)?;
+            let fallback_ty = self.expr_ty(fallback.span)?;
+            let fallback_val = self.coerce_to(fallback_val, &fallback_ty, ty)?;
+            if let Some(slot) = &result_slot {
+                if !matches!(fallback_val, Val::Void) {
+                    self.store_result(slot, ty, &fallback_val)?;
+                }
+            }
+            self.b.jump(&end);
+            self.b.start_label(&end);
+            return match result_slot {
+                Some(slot) => self.load_result(&slot, ty),
+                None => Ok(Val::Void),
+            };
+        }
         match &value_ty {
             Ty::Option(item) => {
                 let info = self

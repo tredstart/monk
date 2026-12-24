@@ -181,6 +181,23 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     }
 
     fn lower_variant(&mut self, name: &str, payload: &[Expr], ty: &Ty) -> Result<Val, String> {
+        if self.md.is_unboxed_option(ty) {
+            let Ty::Option(item) = ty else {
+                unreachable!();
+            };
+            return match name {
+                "none" => Ok(Val::Long("0".to_string())),
+                "some" => {
+                    let expr = payload
+                        .first()
+                        .ok_or_else(|| "`.some` needs a payload".to_string())?;
+                    let val = self.lower_expr(expr)?;
+                    let vt = self.expr_ty(expr.span)?;
+                    self.coerce_to(val, &vt, item)
+                }
+                other => Err(format!("type {ty} has no variant `.{other}`")),
+            };
+        }
         let info = self
             .md
             .agg_info(ty)
@@ -225,6 +242,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         if from == to {
             return Ok(val);
+        }
+        if self.md.is_unboxed_option(to) {
+            if let Ty::Option(inner) = to {
+                if !matches!(from, Ty::Option(_)) {
+                    return self.coerce_to(val, from, inner);
+                }
+            }
         }
         if let Ty::Option(inner) = to {
             if !matches!(from, Ty::Option(_)) {

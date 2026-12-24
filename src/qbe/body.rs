@@ -281,6 +281,54 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.emit_call_raw(func, args, Some(QTy::L)).unwrap()
     }
 
+    pub(crate) fn if_option_handle_some<F>(
+        &mut self,
+        src: &Val,
+        on_some: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&mut Self, &str) -> Result<(), String>,
+    {
+        let handle = self.ptr_reg(src.str());
+        let is_none = self.b.temp();
+        self.b.emit(format!("{is_none} =w ceql {handle}, 0"));
+        let done = self.b.label("opt_none_done");
+        let some = self.b.label("opt_some");
+        self.b.branch(&is_none, &done, &some);
+        self.b.start_label(&some);
+        on_some(self, &handle)?;
+        if self.b.open {
+            self.b.jump(&done);
+        }
+        self.b.start_label(&done);
+        Ok(())
+    }
+
+    pub(crate) fn option_handle_result<F>(
+        &mut self,
+        ty: &Ty,
+        src: &Val,
+        on_some: F,
+    ) -> Result<Val, String>
+    where
+        F: FnOnce(&mut Self, &str) -> Result<Val, String>,
+    {
+        let handle = self.ptr_reg(src.str());
+        let slot = self.alloc_slot(8);
+        self.store_to_ptr(&slot, 0, ty, &Val::Long("0".to_string()))?;
+        let is_none = self.b.temp();
+        self.b.emit(format!("{is_none} =w ceql {handle}, 0"));
+        let done = self.b.label("opt_result_done");
+        let some = self.b.label("opt_result_some");
+        self.b.branch(&is_none, &done, &some);
+        self.b.start_label(&some);
+        let out = on_some(self, &handle)?;
+        self.store_to_ptr(&slot, 0, ty, &out)?;
+        self.b.jump(&done);
+        self.b.start_label(&done);
+        self.load_from_ptr(&slot, 0, ty)
+    }
+
     pub(crate) fn ensure_target_slot(&mut self) -> String {
         if self.target_slot.is_none() {
             let slot = self.alloc_slot(8);

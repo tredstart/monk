@@ -189,6 +189,7 @@ static void test_growth(void) {
 }
 
 static void test_handles(void) {
+    CHECK(BAMM_HANDLE_NONE == 0);
     CHECK(!bamm_handle_is_alive(BAMM_HANDLE_NONE));
     bamm_handle h = bamm_alloc(16, 8);
     CHECK(h != BAMM_HANDLE_NONE);

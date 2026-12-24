@@ -187,6 +187,12 @@ impl<'a> Lowerer<'a> {
                     self.register_clone_type(item, seen);
                 }
             }
+            Ty::Option(item) if self.is_unboxed_option(ty) => {
+                self.ensure_clone_handle(ty);
+                if clone_kind(self, item) != CloneKind::Shallow {
+                    self.register_clone_type(item, seen);
+                }
+            }
             Ty::Option(_) | Ty::Result(..) | Ty::Named(..) => {
                 let Some(info) = self.agg_info(ty) else {
                     return;
@@ -212,6 +218,36 @@ impl<'a> Lowerer<'a> {
     pub(crate) fn emit_clone_handle(&mut self, ty: &Ty, symbol: &str) -> Result<String, String> {
         let mut seen = HashSet::new();
         self.register_clone_type(ty, &mut seen);
+        if self.is_unboxed_option(ty) {
+            let Ty::Option(item) = ty else {
+                unreachable!();
+            };
+            let inner = self
+                .clone_handles
+                .get(&type_key(item))
+                .cloned()
+                .ok_or_else(|| format!("missing clone helper for {item}"))?;
+            let mut b = Builder::new();
+            let none_lbl = b.label("clone_none");
+            let some_lbl = b.label("clone_some");
+            let is_none = b.temp();
+            b.emit(format!("{is_none} =w ceql %src, 0"));
+            b.branch(&is_none, &none_lbl, &some_lbl);
+            b.start_label(&some_lbl);
+            let out = call_l(
+                &mut b,
+                &inner,
+                &["l %src".to_string(), "l %dest".to_string()],
+            );
+            b.ret(Some(&out));
+            b.start_label(&none_lbl);
+            b.ret(Some("0"));
+            let mut text = String::new();
+            text.push_str(&format!("function l {symbol}(l %src, l %dest) {{\n"));
+            text.push_str(&b.finish());
+            text.push_str("}\n");
+            return Ok(text);
+        }
         let info = self
             .agg_info(ty)
             .ok_or_else(|| format!("cannot clone {ty} as a handle"))?;
