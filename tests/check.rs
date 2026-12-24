@@ -536,12 +536,12 @@ end
 
 --@ []u8
 literal-bytes =
-    (new []u8 ['m', 'o', 'n', 'k',])
+    (new []u8 ['m' 'o' 'n' 'k'])
 end
 
 --@ []i32
 literal-ints =
-    (new []i32 [1, 2, 3])
+    (new []i32 [1 2 3])
 end
 
 --@ point []point
@@ -604,13 +604,17 @@ end
 "#,
         "expected i32",
     );
+    assert_ok(
+        r#"
+ints = [1 2 3]
+bytes = ['a' 'b']
+"#,
+    );
     assert_err(
         r#"
-bad =
-    [1, 2]
-end
+bad = [1 true]
 "#,
-        "only valid as a `new` slice initializer",
+        "slice elements must have the same type",
     );
     assert_err(
         r#"
@@ -2567,7 +2571,7 @@ main =
     bytes := (new []u8 "Alpha")
     get := (fn i = bytes[i] end)
     (invalidate bytes)
-    (puts (new []u8 [(get 0), (get 1), (get 2), (get 3), (get 4)]))
+    (puts (new []u8 [(get 0) (get 1) (get 2) (get 3) (get 4)]))
 end
 "#,
         "`invalidate` needs a unique handle; `bytes` is aliased",

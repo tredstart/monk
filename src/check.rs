@@ -2854,6 +2854,17 @@ impl<'a> Checker<'a> {
                     _ => {}
                 }
             }
+            ExprKind::List(values) => {
+                for value in values {
+                    self.append_expr_full(value, &mut refs);
+                    if let Some(info) = self.value_regions.get(&value.span).cloned() {
+                        for region in info.places.iter().chain(info.stored.iter()) {
+                            Self::push_region(&mut elem_places, *region);
+                            Self::push_region(&mut stored, *region);
+                        }
+                    }
+                }
+            }
             ExprKind::Or { value, fallback } => {
                 explicit_places = true;
                 self.append_expr_full(value, &mut refs);
@@ -3256,18 +3267,65 @@ impl<'a> Checker<'a> {
                 self.last_region = self.current_region();
                 Ty::Unknown
             }
-            ExprKind::List(values) => {
-                self.error(
-                    expr.span,
-                    "a list literal is only valid as a `new` slice initializer",
-                );
-                for value in values {
-                    self.expr(value, &Ty::Unknown);
+            ExprKind::List(values) => self.list_expr(values, expected),
+        }
+    }
+
+    fn list_expr(&mut self, values: &[Expr], expected: &Ty) -> Ty {
+        let expected = self.resolved(expected);
+        let explicit_elem = match &self.whnf(&expected) {
+            Ty::Slice(item) => Some((**item).clone()),
+            _ => None,
+        };
+        let mut elem_ty = explicit_elem.clone();
+        for value in values {
+            let actual = match &explicit_elem {
+                Some(elem) => self.expr(value, elem),
+                None => self.expr(value, &Ty::Unknown),
+            };
+            let actual = self.resolved(&actual);
+            if has_ptr(&actual) {
+                self.error(value.span, "`ptr` cannot be stored in a slice element");
+            }
+            self.mark_aliased(value, &actual);
+            if let Some(elem) = &explicit_elem {
+                self.typed_handle_value(value, elem);
+            }
+            let dest = self.current_region();
+            self.ensure_store_outlives(value, &actual, dest, None, "slice literal");
+            if explicit_elem.is_none() {
+                match &elem_ty {
+                    None => elem_ty = Some(actual.clone()),
+                    Some(existing) => {
+                        elem_ty = Some(self.merge_list_elem(existing, &actual, value.span));
+                    }
                 }
-                self.last_region = self.current_region();
-                Ty::Unknown
             }
         }
+        let elem_ty = elem_ty.unwrap_or(Ty::Unknown);
+        self.last_region = self.current_region();
+        Ty::Slice(Box::new(elem_ty))
+    }
+
+    fn merge_list_elem(&mut self, elem_ty: &Ty, actual: &Ty, span: Span) -> Ty {
+        let elem_ty = self.resolved(elem_ty);
+        let actual = self.resolved(actual);
+        match (&elem_ty, &actual) {
+            (Ty::Unknown, _) => return actual,
+            (Ty::IntLit, Ty::Int(_) | Ty::Float(_)) => return actual,
+            (Ty::Float(_) | Ty::Int(_), Ty::IntLit) => return elem_ty,
+            _ => {}
+        }
+        let mark = self.infer.checkpoint();
+        if self.unify_types(&elem_ty, &actual) {
+            return self.resolved(&elem_ty);
+        }
+        self.infer.rollback(mark);
+        self.error(
+            span,
+            format!("slice elements must have the same type; expected {elem_ty}, found {actual}"),
+        );
+        elem_ty
     }
 
     fn name_expr(&mut self, name: &str, span: Span) -> Ty {

@@ -544,6 +544,51 @@ end
 }
 
 #[test]
+fn runs_slice_literals_end_to_end() {
+    let dir = temp_dir("slice-literals");
+    write(
+        &dir,
+        "main.mk",
+        r#"
+power = [100 10 1]
+bytes = ['a' 'b' 'c']
+
+main =
+    mut xs := [1 2 3]
+    xs[1] = 9
+    (append xs 4)
+    ok := (and
+        (= power[0] 100)
+        (= power[1] 10)
+        (= power[2] 1)
+        (= bytes[0] 'a')
+        (= bytes[2] 'c')
+        (= (len xs) 4)
+        (= xs[1] 9)
+        (= xs[3] 4))
+    if ok
+        (puts "slice literals ok")
+    else
+        (puts "slice literals bad")
+    end
+end
+"#,
+    );
+    let exe = env!("CARGO_BIN_EXE_monk");
+    run_checked(Command::new(exe).current_dir(&dir).arg("main.mk"));
+    let output = Command::new(dir.join("build/main"))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "slice literals ok\n"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn runs_map_builtin_end_to_end() {
     let dir = temp_dir("map");
     write(
@@ -556,7 +601,7 @@ add-five x =
 end
 
 main =
-    xs := (new []i32 [1, 2, 3])
+    xs := (new []i32 [1 2 3])
     factor := 3
     doubled := (map (fn x = (* x factor) end) xs)
     shifted := (map add-five xs)

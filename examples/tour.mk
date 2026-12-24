@@ -310,12 +310,12 @@ end
 
 --@ []u8
 literal-bytes =
-  (new []u8 ['m', 'o', 'n', 'k'])
+  (new []u8 ['m' 'o' 'n' 'k'])
 end
 
 --@ []i32
 literal-numbers =
-  (new []i32 [1, 2, 3])
+  (new []i32 [1 2 3])
 end
 
 --@ []u8

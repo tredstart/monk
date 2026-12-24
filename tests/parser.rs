@@ -312,7 +312,7 @@ fn named_fields_and_equals_bindings() {
 #[test]
 fn slice_types_and_lists_in_expressions() {
     let program = parse(
-        "f =\n    a := (new []u8)\n    b := (new [][]u8 2)\n    c := (new []i32 [1, 2, 3,])\n    d := [1, 2,]\nend\n",
+        "f =\n    a := (new []u8)\n    b := (new [][]u8 2)\n    c := (new []i32 [1 2 3])\n    d := [1 2]\nend\n",
     )
     .unwrap();
     let ItemKind::Fn { body, .. } = &program.items[0].kind else {
@@ -374,7 +374,8 @@ fn slice_types_and_lists_in_expressions() {
 #[test]
 fn rejects_malformed_slice_and_list_syntax() {
     assert!(parse("f =\n    x := (new []u8 [])\nend\n").is_err());
-    assert!(parse("f =\n    x := [1 2]\nend\n").is_err());
+    assert!(parse("f =\n    x := [1, 2]\nend\n").is_err());
+    assert!(parse("f =\n    x := [1 2,]\nend\n").is_err());
 }
 
 #[test]

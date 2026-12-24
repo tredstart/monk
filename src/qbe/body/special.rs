@@ -285,47 +285,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let actual = self.expr_ty(args[1].span)?;
             return self.coerce_to(val, &actual, &ty);
         }
+        if let ExprKind::List(values) = &args[1].kind {
+            return self.lower_slice_literal(values, &elem_ty, &target);
+        }
         let elem_size = self.md.value_layout(&elem_ty).size.max(1);
         let align = self.md.value_layout(&elem_ty).align.max(1);
-        if let ExprKind::List(values) = &args[1].kind {
-            let bytes = (values.len() as u64).saturating_mul(elem_size);
-            let storage = self.call_l(
-                "$bamm_alloc_in",
-                &[
-                    format!("l {target}"),
-                    format!("l {bytes}"),
-                    format!("l {align}"),
-                ],
-            );
-            let buf = if bytes > 0 {
-                Some(self.alloc_slot(bytes))
-            } else {
-                None
-            };
-            for (index, value) in values.iter().enumerate() {
-                let actual = self.expr_ty(value.span)?;
-                let val = self.lower_expr(value)?;
-                let val = self.coerce_to(val, &actual, &elem_ty)?;
-                if let Some(buf) = &buf {
-                    let offset = (index as u64) * elem_size;
-                    self.store_to_ptr(buf, offset, &elem_ty, &val)?;
-                }
-            }
-            if let Some(buf) = &buf {
-                let buf = buf.clone();
-                self.write_bytes_to_handle(&storage, 0, &buf, bytes);
-            }
-            let out = self.alloc_slot(24);
-            self.call_void(
-                "$bamm_slice_all",
-                &[
-                    format!("l {storage}"),
-                    format!("l {elem_size}"),
-                    format!("l {out}"),
-                ],
-            );
-            return Ok(Val::Slice(out));
-        }
         let count_val = self.lower_expr(&args[1])?;
         let count_ty = self.expr_ty(args[1].span)?;
         let count = self.to_size_l(count_val, &count_ty)?;
@@ -372,6 +336,53 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.b.jump(&loop_lbl);
             self.b.start_label(&done_lbl);
         }
+        Ok(Val::Slice(out))
+    }
+
+    pub(super) fn lower_slice_literal(
+        &mut self,
+        values: &[Expr],
+        elem_ty: &Ty,
+        target: &str,
+    ) -> Result<Val, String> {
+        let elem_size = self.md.value_layout(elem_ty).size.max(1);
+        let align = self.md.value_layout(elem_ty).align.max(1);
+        let bytes = (values.len() as u64).saturating_mul(elem_size);
+        let storage = self.call_l(
+            "$bamm_alloc_in",
+            &[
+                format!("l {target}"),
+                format!("l {bytes}"),
+                format!("l {align}"),
+            ],
+        );
+        let buf = if bytes > 0 {
+            Some(self.alloc_slot(bytes))
+        } else {
+            None
+        };
+        for (index, value) in values.iter().enumerate() {
+            let actual = self.expr_ty(value.span)?;
+            let val = self.lower_expr(value)?;
+            let val = self.coerce_to(val, &actual, elem_ty)?;
+            if let Some(buf) = &buf {
+                let offset = (index as u64) * elem_size;
+                self.store_to_ptr(buf, offset, elem_ty, &val)?;
+            }
+        }
+        if let Some(buf) = &buf {
+            let buf = buf.clone();
+            self.write_bytes_to_handle(&storage, 0, &buf, bytes);
+        }
+        let out = self.alloc_slot(24);
+        self.call_void(
+            "$bamm_slice_all",
+            &[
+                format!("l {storage}"),
+                format!("l {elem_size}"),
+                format!("l {out}"),
+            ],
+        );
         Ok(Val::Slice(out))
     }
 

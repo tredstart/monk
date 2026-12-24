@@ -35,8 +35,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             ExprKind::NamedFields(_) => {
                 Err("named fields are only valid as a `new` initializer".to_string())
             }
-            ExprKind::List(_) => {
-                Err("a list literal is only valid as a `new` initializer".to_string())
+            ExprKind::List(values) => {
+                let Ty::Slice(item) = &ty else {
+                    return Err("slice literal needs a slice type".to_string());
+                };
+                let target = self.target_id();
+                self.lower_slice_literal(values, item.as_ref(), &target)
             }
         }
     }

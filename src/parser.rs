@@ -519,14 +519,10 @@ impl Parser {
             if self.at_eof() {
                 return Err(self.error("list is missing `]`"));
             }
+            if self.check(&TokenKind::Comma) {
+                return Err(self.error("list elements are separated by spaces, not commas"));
+            }
             values.push(self.expr(true)?);
-            if self.eat(&TokenKind::Comma) {
-                continue;
-            }
-            if self.check(&TokenKind::RBracket) {
-                break;
-            }
-            return Err(self.error("expected `,` or `]` in list"));
         }
         self.expect(&TokenKind::RBracket, "`]`")?;
         if values.is_empty() {
