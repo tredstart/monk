@@ -962,3 +962,39 @@ end
     assert_eq!(String::from_utf8_lossy(&output.stdout), "entries ok\n");
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn runs_main_arena_lookup_after_branch_end_to_end() {
+    let dir = temp_dir("main-arena");
+    write(
+        &dir,
+        "main.mk",
+        r#"
+type node =
+    name []u8
+    next (option node)
+    prev (option node)
+end
+
+main =
+  mut v := (new node)
+  match v.next
+  .some x
+    a := (clone v main)
+  .none
+    (puts "-")
+  end
+  b := (clone v main)
+end
+"#,
+    );
+    let exe = env!("CARGO_BIN_EXE_monk");
+    run_checked(Command::new(exe).current_dir(&dir).arg("main.mk"));
+    let output = Command::new(dir.join("build/main"))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "-\n");
+    fs::remove_dir_all(&dir).unwrap();
+}
