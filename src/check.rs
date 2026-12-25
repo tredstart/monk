@@ -327,6 +327,7 @@ struct Var {
     origins: Vec<String>,
     origin_exact: bool,
     invalidated: bool,
+    self_ref: bool,
 }
 
 #[derive(Clone)]
@@ -1762,6 +1763,7 @@ impl<'a> Checker<'a> {
                     origins: vec![param.name.clone()],
                     origin_exact: true,
                     invalidated: false,
+                    self_ref: false,
                 },
             );
         }
@@ -1997,6 +1999,7 @@ impl<'a> Checker<'a> {
             (None, false)
         };
         let (origins, origin_exact) = self.value_origins(value);
+        let self_ref = self.expr_self_ref(value);
         let callee_alloc = self.callee_alloc_expr(value, &ty);
         let (ty, generalized) = if mutable {
             (ty, Vec::new())
@@ -2018,7 +2021,7 @@ impl<'a> Checker<'a> {
             creator,
             alive: true,
             dead: false,
-            unique: creator,
+            unique: creator && !self_ref,
             home,
             region,
             storage,
@@ -2034,6 +2037,7 @@ impl<'a> Checker<'a> {
             origins,
             origin_exact,
             invalidated: false,
+            self_ref,
         };
         self.bind(name, var, stmt_span);
         self.last_region = self.current_region();
@@ -2266,6 +2270,17 @@ impl<'a> Checker<'a> {
                     _ => None,
                 };
                 let value_deps = self.value_regions.get(&value.span).cloned();
+                let value_self_ref = self.expr_self_ref(value);
+                if matches!(target.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) {
+                    if let Some(root) = lvalue_root(target) {
+                        if expr_references_name(value, &root) {
+                            if let Some(var) = self.var_mut(&root) {
+                                var.self_ref = true;
+                                var.unique = false;
+                            }
+                        }
+                    }
+                }
                 if let ExprKind::Name(name) = &target.kind {
                     if let Some(var) = self.var_mut(name) {
                         var.region = region;
@@ -2290,6 +2305,7 @@ impl<'a> Checker<'a> {
                             var.origins.clear();
                             var.origin_exact = false;
                         }
+                        var.self_ref = value_self_ref;
                         if !var.handle_param {
                             var.handle_origin = value_handle_origin;
                             var.handle_loaded = value_handle_loaded;
@@ -2517,6 +2533,35 @@ impl<'a> Checker<'a> {
             .iter_mut()
             .rev()
             .find_map(|scope| scope.get_mut(name))
+    }
+
+    fn expr_self_ref(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Name(name) => self
+                .lookup_var(name)
+                .map_or(false, |var| var.self_ref),
+            ExprKind::Field { target, .. }
+            | ExprKind::Index { target, .. } => self.expr_self_ref(target),
+            ExprKind::Slice { target, .. } => self.expr_self_ref(target),
+            ExprKind::Variant { payload, .. } => payload.iter().any(|arg| self.expr_self_ref(arg)),
+            ExprKind::Call { callee, args } => {
+                let name = match &callee.kind {
+                    ExprKind::Name(name) => name.as_str(),
+                    _ => return false,
+                };
+                match name {
+                    "clone" | "transmute/deep" => args
+                        .first()
+                        .map_or(false, |arg| self.expr_self_ref(arg)),
+                    _ => false,
+                }
+            }
+            ExprKind::List(values) => values.iter().any(|value| self.expr_self_ref(value)),
+            ExprKind::Or { value, fallback } => {
+                self.expr_self_ref(value) || self.expr_self_ref(fallback)
+            }
+            _ => false,
+        }
     }
 
     fn moved_message(name: &str, var: &Var) -> String {
@@ -4040,6 +4085,7 @@ impl<'a> Checker<'a> {
                 let mut origins = Vec::new();
                 let mut origin_exact = true;
                 let mut invalidated = false;
+                let mut self_ref = false;
                 let mut ty = merged[si][&name].ty.clone();
                 let mut storage = merged[si][&name].storage;
                 let mut first_storage = true;
@@ -4082,6 +4128,7 @@ impl<'a> Checker<'a> {
                             Self::extend_origins(&mut origins, &var.origins);
                             origin_exact &= var.origin_exact;
                             invalidated |= var.invalidated;
+                            self_ref |= var.self_ref;
                             if first_storage {
                                 storage = var.storage;
                                 first_storage = false;
@@ -4126,6 +4173,7 @@ impl<'a> Checker<'a> {
                     var.origins = origins;
                     var.origin_exact = origin_exact;
                     var.invalidated = invalidated;
+                    var.self_ref = self_ref;
                 }
             }
         }
@@ -4362,6 +4410,7 @@ impl<'a> Checker<'a> {
                     None
                 };
                 let (origins, origin_exact) = self.value_origins(value);
+                let self_ref = self.expr_self_ref(value);
                 self.bind(
                     &name,
                     Var {
@@ -4388,6 +4437,7 @@ impl<'a> Checker<'a> {
                         origins,
                         origin_exact,
                         invalidated: false,
+                        self_ref,
                     },
                     span,
                 );
@@ -5226,6 +5276,7 @@ impl<'a> Checker<'a> {
                     origins: Vec::new(),
                     origin_exact: false,
                     invalidated: false,
+                    self_ref: false,
                 },
             );
             tys.push(ty);
@@ -6137,10 +6188,19 @@ impl<'a> Checker<'a> {
                 format!("`{form}` needs creator rights; `{name}` is not uniquely owned"),
             );
         } else if !var.unique {
-            self.error(
-                expr.span,
-                format!("`{form}` needs a unique handle; `{name}` is aliased"),
-            );
+            if var.self_ref {
+                self.error(
+                    expr.span,
+                    format!(
+                        "`{form}` needs a unique handle; `{name}` is aliased by a self-referential cycle"
+                    ),
+                );
+            } else {
+                self.error(
+                    expr.span,
+                    format!("`{form}` needs a unique handle; `{name}` is aliased"),
+                );
+            }
         }
         if let Some(var) = self.var_mut(name) {
             var.alive = false;
@@ -7469,6 +7529,27 @@ fn positional_field_indexes(fields: &[(String, Ty)], provided: &[Expr]) -> Optio
         indexes.push(index);
     }
     Some(indexes)
+}
+
+fn expr_references_name(expr: &Expr, name: &str) -> bool {
+    match &expr.kind {
+        ExprKind::Name(found) => found == name,
+        ExprKind::Field { target, .. }
+        | ExprKind::Index { target, .. }
+        | ExprKind::Slice { target, .. } => expr_references_name(target, name),
+        ExprKind::Variant { payload, .. } => {
+            payload.iter().any(|arg| expr_references_name(arg, name))
+        }
+        ExprKind::Call { callee, args } => {
+            expr_references_name(callee, name)
+                || args.iter().any(|arg| expr_references_name(arg, name))
+        }
+        ExprKind::List(values) => values.iter().any(|value| expr_references_name(value, name)),
+        ExprKind::Or { value, fallback } => {
+            expr_references_name(value, name) || expr_references_name(fallback, name)
+        }
+        _ => false,
+    }
 }
 
 fn lvalue_root(expr: &Expr) -> Option<String> {

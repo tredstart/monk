@@ -3751,3 +3751,39 @@ end
     assert_err(&base.replace("%s", "    (puts n.name)"), "storage");
     assert_ok(&base.replace("%s", ""));
 }
+
+#[test]
+fn clone_preserves_self_reference_aliasing() {
+    assert_err(
+        r#"
+type node =
+    name []u8
+    next (option node)
+    prev (option node)
+end
+
+main =
+    mut a := (new node (.name "a"))
+    a.next = (.some a)
+    b := (clone a main)
+    (invalidate b)
+end
+"#,
+        "aliased",
+    );
+    assert_ok(
+        r#"
+type node =
+    name []u8
+    next (option node)
+    prev (option node)
+end
+
+main =
+    mut a := (new node (.name "a"))
+    b := (clone a main)
+    (invalidate b)
+end
+"#,
+    );
+}
