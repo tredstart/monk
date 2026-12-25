@@ -291,11 +291,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.emit_call_raw(func, args, Some(QTy::L)).unwrap()
     }
 
-    pub(crate) fn if_option_handle_some<F>(
-        &mut self,
-        src: &Val,
-        on_some: F,
-    ) -> Result<(), String>
+    pub(crate) fn if_option_handle_some<F>(&mut self, src: &Val, on_some: F) -> Result<(), String>
     where
         F: FnOnce(&mut Self, &str) -> Result<(), String>,
     {
@@ -357,12 +353,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     }
 
     pub(crate) fn main_arena_id(&mut self) -> String {
-        if let Some(t) = &self.main_arena_temp {
-            return t.clone();
-        }
-        let t = self.call_l("$bamm_main_arena", &[]);
-        self.main_arena_temp = Some(t.clone());
-        t
+        self.call_l("$bamm_main_arena", &[])
     }
 
     pub(crate) fn region_id(&mut self, name: &str) -> Result<String, String> {
@@ -863,8 +854,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         };
         let mut b = self.b;
         if let Some(slot) = self.target_slot {
-            b.lines
-                .insert(0, format!("  storel %target, {slot}"));
+            b.lines.insert(0, format!("  storel %target, {slot}"));
         }
         let mut out = String::new();
         out.push_str(&format!(
