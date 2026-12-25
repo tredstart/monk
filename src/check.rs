@@ -268,6 +268,14 @@ impl Infer {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandleStore {
+    pub dest: String,
+    pub source: String,
+    pub source_loaded: bool,
+    pub source_aliases: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct FnSig {
     pub params: Vec<ParamTy>,
@@ -278,7 +286,7 @@ pub struct FnSig {
     pub consume_marks: Vec<bool>,
     pub required_regions: BTreeSet<String>,
     pub param_names: Vec<String>,
-    pub handle_stores: Vec<(String, String)>,
+    pub handle_stores: Vec<HandleStore>,
 }
 
 #[derive(Clone, Debug)]
@@ -312,6 +320,7 @@ struct Var {
     elem_places: Vec<RegionId>,
     handle_param: bool,
     handle_origin: Option<String>,
+    handle_loaded: bool,
 }
 
 #[derive(Clone)]
@@ -410,7 +419,7 @@ struct Checker<'a> {
     required_nodes: HashMap<String, RegionId>,
     current_fn: Option<String>,
     current_fn_params: HashSet<String>,
-    func_handle_stores: HashMap<String, Vec<(String, String)>>,
+    func_handle_stores: HashMap<String, Vec<HandleStore>>,
     fn_requirements: BTreeSet<String>,
     local_types: Vec<(Span, String, Ty)>,
     generalized: Vec<u32>,
@@ -750,7 +759,7 @@ impl<'a> Checker<'a> {
         Vec<String>,
         Vec<Ty>,
         Option<Ty>,
-        Vec<(String, String)>,
+        Vec<HandleStore>,
     )> {
         let mut names: Vec<_> = self.values.keys().cloned().collect();
         names.sort();
@@ -1671,7 +1680,7 @@ impl<'a> Checker<'a> {
         params: &[Param],
         body: &Block,
         sig: &FnSig,
-    ) -> (Ty, ReturnRegion, BTreeSet<String>, Vec<(String, String)>) {
+    ) -> (Ty, ReturnRegion, BTreeSet<String>, Vec<HandleStore>) {
         self.reset_regions(CALL_REGION);
         let saved_early = std::mem::take(&mut self.early_returns);
         let saved_fn = self.current_fn.replace(name.to_string());
@@ -1711,6 +1720,7 @@ impl<'a> Checker<'a> {
                     elem_places: Vec::new(),
                     handle_param,
                     handle_origin,
+                    handle_loaded: false,
                 },
             );
         }
@@ -1914,10 +1924,13 @@ impl<'a> Checker<'a> {
         } else {
             (Vec::new(), Vec::new(), HashMap::new(), Vec::new())
         };
-        let handle_origin = if self.has_handle(&ty) {
-            self.expr_handle_origin(value)
+        let (handle_origin, handle_loaded) = if self.has_handle(&ty) {
+            match self.expr_handle_origin_info(value) {
+                Some((origin, loaded)) => (Some(origin), loaded),
+                None => (None, false),
+            }
         } else {
-            None
+            (None, false)
         };
         let (ty, generalized) = if mutable {
             (ty, Vec::new())
@@ -1950,6 +1963,7 @@ impl<'a> Checker<'a> {
             elem_places,
             handle_param: false,
             handle_origin,
+            handle_loaded,
         };
         self.bind(name, var, stmt_span);
         self.last_region = self.current_region();
@@ -2088,17 +2102,25 @@ impl<'a> Checker<'a> {
                         );
                     }
                 }
-                let value_handle_origin = if self.has_handle(&value_ty) {
-                    self.expr_handle_origin(value)
-                } else {
-                    None
-                };
-                let key_handle_origin = match (key_expr, table_key_ty.as_ref()) {
-                    (Some(key_expr), Some(key_ty)) if self.has_handle(key_ty) => {
-                        self.expr_handle_origin(key_expr)
-                    }
-                    _ => None,
-                };
+                let (value_handle_origin, value_handle_loaded) =
+                    if self.has_handle(&value_ty) {
+                        match self.expr_handle_origin_info(value) {
+                            Some((origin, loaded)) => (Some(origin), loaded),
+                            None => (None, false),
+                        }
+                    } else {
+                        (None, false)
+                    };
+                let (key_handle_origin, key_handle_loaded) =
+                    match (key_expr, table_key_ty.as_ref()) {
+                        (Some(key_expr), Some(key_ty)) if self.has_handle(key_ty) => {
+                            match self.expr_handle_origin_info(key_expr) {
+                                Some((origin, loaded)) => (Some(origin), loaded),
+                                None => (None, false),
+                            }
+                        }
+                        _ => (None, false),
+                    };
                 let target_origin = match &target.kind {
                     ExprKind::Field { target: base, .. }
                     | ExprKind::Index { target: base, .. } => self.expr_handle_origin(base),
@@ -2149,7 +2171,9 @@ impl<'a> Checker<'a> {
                         _ => None,
                     };
                     dest_origin.and_then(|dest| {
-                        value_handle_origin.clone().map(|source| (dest, source))
+                        value_handle_origin
+                            .clone()
+                            .map(|source| (dest, source, value_handle_loaded))
                     })
                 } else {
                     None
@@ -2162,7 +2186,7 @@ impl<'a> Checker<'a> {
                     (Some(dest), Some(source), ExprKind::Index { .. })
                         if table_target.is_some() =>
                     {
-                        Some((dest.clone(), source.clone()))
+                        Some((dest.clone(), source.clone(), key_handle_loaded))
                     }
                     _ => None,
                 };
@@ -2188,6 +2212,7 @@ impl<'a> Checker<'a> {
                         }
                         if !var.handle_param {
                             var.handle_origin = value_handle_origin;
+                            var.handle_loaded = value_handle_loaded;
                         }
                     }
                 } else if matches!(target.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) {
@@ -2253,11 +2278,27 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                if let Some((dest, source)) = handle_store {
-                    self.record_store_effect(dest, source);
+                if let Some((dest, source, loaded)) = handle_store {
+                    let aliases = if loaded {
+                        self.loaded_value_aliases(value, &value_ty)
+                    } else {
+                        true
+                    };
+                    self.record_store_effect(dest, source, loaded, aliases);
                 }
-                if let Some((dest, source)) = key_handle_store {
-                    self.record_store_effect(dest, source);
+                if let Some((dest, source, loaded)) = key_handle_store {
+                    let aliases = if loaded {
+                        match key_expr {
+                            Some(key_expr) => {
+                                let key_ty = table_key_ty.clone().unwrap_or(Ty::Unknown);
+                                self.loaded_value_aliases(key_expr, &key_ty)
+                            }
+                            None => false,
+                        }
+                    } else {
+                        true
+                    };
+                    self.record_store_effect(dest, source, loaded, aliases);
                 }
                 self.last_region = self.current_region();
                 Ty::Void
@@ -2337,28 +2378,34 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn expr_handle_origin(&self, expr: &Expr) -> Option<String> {
+    fn expr_handle_origin_info(&self, expr: &Expr) -> Option<(String, bool)> {
         match &expr.kind {
             ExprKind::Name(name) => self
                 .lookup_var(name)
-                .and_then(|var| var.handle_origin.clone()),
-            ExprKind::Field { target, .. } => self.expr_handle_origin(target),
-            ExprKind::Index { target, .. } => self.expr_handle_origin(target),
-            ExprKind::Slice { target, .. } => self.expr_handle_origin(target),
+                .and_then(|var| var.handle_origin.clone().map(|origin| (origin, var.handle_loaded))),
+            ExprKind::Field { target, .. }
+            | ExprKind::Index { target, .. }
+            | ExprKind::Slice { target, .. } => self
+                .expr_handle_origin_info(target)
+                .map(|(origin, _)| (origin, true)),
             ExprKind::Variant { payload, .. } => {
-                payload.iter().find_map(|arg| self.expr_handle_origin(arg))
+                payload.iter().find_map(|arg| self.expr_handle_origin_info(arg))
             }
             ExprKind::Call { callee, args } => self
-                .expr_handle_origin(callee)
-                .or_else(|| args.iter().find_map(|arg| self.expr_handle_origin(arg))),
+                .expr_handle_origin_info(callee)
+                .or_else(|| args.iter().find_map(|arg| self.expr_handle_origin_info(arg))),
             ExprKind::List(values) => values
                 .iter()
-                .find_map(|value| self.expr_handle_origin(value)),
+                .find_map(|value| self.expr_handle_origin_info(value)),
             ExprKind::Or { value, fallback } => self
-                .expr_handle_origin(value)
-                .or_else(|| self.expr_handle_origin(fallback)),
+                .expr_handle_origin_info(value)
+                .or_else(|| self.expr_handle_origin_info(fallback)),
             _ => None,
         }
+    }
+
+    fn expr_handle_origin(&self, expr: &Expr) -> Option<String> {
+        self.expr_handle_origin_info(expr).map(|(origin, _)| origin)
     }
 
     fn mark_aliased(&mut self, expr: &Expr, ty: &Ty) {
@@ -2952,7 +2999,20 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn record_store_effect(&mut self, dest: String, source: String) {
+    fn loaded_value_aliases(&self, expr: &Expr, ty: &Ty) -> bool {
+        if !self.has_handle(ty) && !self.owns(ty) {
+            return false;
+        }
+        !(matches!(expr.kind, ExprKind::Field { .. }) && !self.has_owning(ty))
+    }
+
+    fn record_store_effect(
+        &mut self,
+        dest: String,
+        source: String,
+        source_loaded: bool,
+        source_aliases: bool,
+    ) {
         let Some(function) = self.current_fn.clone() else {
             return;
         };
@@ -2960,11 +3020,20 @@ impl<'a> Checker<'a> {
             return;
         }
         let stores = self.func_handle_stores.entry(function).or_default();
-        if !stores.iter().any(|(existing_dest, existing_source)| {
-            existing_dest == &dest && existing_source == &source
-        }) {
-            stores.push((dest, source));
+        if let Some(existing) = stores
+            .iter_mut()
+            .find(|store| store.dest == dest && store.source == source)
+        {
+            existing.source_loaded &= source_loaded;
+            existing.source_aliases |= source_aliases;
+            return;
         }
+        stores.push(HandleStore {
+            dest,
+            source,
+            source_loaded,
+            source_aliases,
+        });
     }
 
     fn stored_into_regions(&self, expr: &Expr) -> Vec<RegionId> {
@@ -3433,11 +3502,12 @@ impl<'a> Checker<'a> {
         let Some(stores) = self.func_handle_stores.get(&fn_name).cloned() else {
             return;
         };
-        for (dest, source) in stores {
+        for store in stores {
             self.error(
                 span,
                 format!(
-                    "`{fn_name}` stores handle parameter `{source}` into handle parameter `{dest}`; it cannot be used as a typed function handle"
+                    "`{fn_name}` stores handle parameter `{}` into handle parameter `{}`; it cannot be used as a typed function handle",
+                    store.source, store.dest
                 ),
             );
         }
@@ -4049,6 +4119,7 @@ impl<'a> Checker<'a> {
                         elem_places,
                         handle_param: false,
                         handle_origin,
+                        handle_loaded: true,
                     },
                     span,
                 );
@@ -4871,6 +4942,7 @@ impl<'a> Checker<'a> {
                     elem_places: Vec::new(),
                     handle_param: false,
                     handle_origin,
+                    handle_loaded: false,
                 },
             );
             tys.push(ty);
@@ -5563,11 +5635,15 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            let value_handle_origin = if self.has_handle(&value_ty) {
-                self.expr_handle_origin(&args[1])
-            } else {
-                None
-            };
+            let (value_handle_origin, value_handle_loaded) =
+                if self.has_handle(&value_ty) {
+                    match self.expr_handle_origin_info(&args[1]) {
+                        Some((origin, loaded)) => (Some(origin), loaded),
+                        None => (None, false),
+                    }
+                } else {
+                    (None, false)
+                };
             let target_origin = self.expr_handle_origin(&args[0]);
             if self.has_handle(&value_ty) {
                 self.check_closure_handle_store(
@@ -5577,7 +5653,12 @@ impl<'a> Checker<'a> {
                 );
             }
             if let (Some(dest), Some(source)) = (target_origin, value_handle_origin) {
-                self.record_store_effect(dest, source);
+                let aliases = if value_handle_loaded {
+                    self.loaded_value_aliases(&args[1], &value_ty)
+                } else {
+                    true
+                };
+                self.record_store_effect(dest, source, value_handle_loaded, aliases);
             }
         }
         self.last_region = fallback;
@@ -6525,18 +6606,18 @@ impl<'a> Checker<'a> {
         arg_tys: &[Option<Ty>],
         span: Span,
     ) {
-        for (dest_param, source_param) in &sig.handle_stores {
+        for store in &sig.handle_stores {
             let Some(dest_index) = sig
                 .param_names
                 .iter()
-                .position(|param| param == dest_param)
+                .position(|param| param == &store.dest)
             else {
                 continue;
             };
             let Some(source_index) = sig
                 .param_names
                 .iter()
-                .position(|param| param == source_param)
+                .position(|param| param == &store.source)
             else {
                 continue;
             };
@@ -6549,7 +6630,11 @@ impl<'a> Checker<'a> {
                 .and_then(|ty| ty.clone())
                 .unwrap_or(Ty::Unknown);
             let dest_origin = self.expr_handle_origin(dest_arg);
-            let source_origin = self.expr_handle_origin(source_arg);
+            let source_origin_info = self.expr_handle_origin_info(source_arg);
+            let source_arg_loaded = source_origin_info
+                .as_ref()
+                .map_or(false, |(_, loaded)| *loaded);
+            let source_origin = source_origin_info.map(|(origin, _)| origin);
             self.check_closure_handle_store(
                 dest_origin.as_deref(),
                 source_origin.as_deref(),
@@ -6567,9 +6652,19 @@ impl<'a> Checker<'a> {
             }
             let stored_regions = self.argument_stored_regions(source_arg);
             self.add_expr_refs(dest_arg, &stored_regions);
-            self.mark_aliased(source_arg, &source_ty);
+            if store.source_aliases {
+                self.mark_aliased(source_arg, &source_ty);
+            }
             if let (Some(dest_origin), Some(source_origin)) = (dest_origin, source_origin) {
-                self.record_store_effect(dest_origin, source_origin);
+                let loaded = store.source_loaded || source_arg_loaded;
+                let aliases = if source_arg_loaded {
+                    self.loaded_value_aliases(source_arg, &source_ty) || store.source_aliases
+                } else if store.source_loaded {
+                    store.source_aliases
+                } else {
+                    true
+                };
+                self.record_store_effect(dest_origin, source_origin, loaded, aliases);
             }
         }
     }

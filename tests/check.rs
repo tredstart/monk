@@ -3057,9 +3057,8 @@ end
         ),
         "aliased",
     );
-    assert_err(
-        &format!(
-            r#"
+    assert_ok(&format!(
+        r#"
 {LINK_NODE}
 
 --@ node node void
@@ -3067,16 +3066,14 @@ link-from-field a b =
     a.next = b.next
 end
 
-bad =
+main =
     mut a := (new node)
     mut b := (new node)
     (link-from-field a b)
     (invalidate b)
 end
 "#
-        ),
-        "aliased",
-    );
+    ));
     assert_err(
         &format!(
             r#"
@@ -3438,5 +3435,61 @@ type table-entry =
 end
 "#,
         "is a built-in type and cannot be redeclared",
+    );
+}
+
+#[test]
+fn checks_tour_example() {
+    assert_ok(include_str!("../examples/tour.mk"));
+}
+
+#[test]
+fn function_handle_stores_bidirectional_aliases_arguments() {
+    assert_err(
+        r#"
+type node =
+    name []u8
+    next (option node)
+    prev (option node)
+end
+
+--@ node node void
+link a b =
+    a.next = (.some b)
+    b.prev = (.some a)
+end
+
+bad =
+    mut a := (new node)
+    mut b := (new node)
+    (link a b)
+    (invalidate b)
+end
+"#,
+        "aliased",
+    );
+}
+
+#[test]
+fn loaded_field_store_uses_inline_aliasing() {
+    assert_ok(
+        r#"
+type node =
+    name []u8
+    next (option node)
+end
+
+--@ node node void
+link-from-field a b =
+    a.next = b.next
+end
+
+main =
+    mut a := (new node)
+    mut b := (new node)
+    (link-from-field a b)
+    (invalidate b)
+end
+"#,
     );
 }
