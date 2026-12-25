@@ -287,6 +287,7 @@ pub struct FnSig {
     pub required_regions: BTreeSet<String>,
     pub param_names: Vec<String>,
     pub handle_stores: Vec<HandleStore>,
+    pub alloc_params: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -321,6 +322,7 @@ struct Var {
     handle_param: bool,
     handle_origin: Option<String>,
     handle_loaded: bool,
+    callee_alloc: bool,
 }
 
 #[derive(Clone)]
@@ -420,6 +422,7 @@ struct Checker<'a> {
     current_fn: Option<String>,
     current_fn_params: HashSet<String>,
     func_handle_stores: HashMap<String, Vec<HandleStore>>,
+    func_alloc_params: HashMap<String, Vec<String>>,
     fn_requirements: BTreeSet<String>,
     local_types: Vec<(Span, String, Ty)>,
     generalized: Vec<u32>,
@@ -504,6 +507,7 @@ impl<'a> Checker<'a> {
             current_fn: None,
             current_fn_params: HashSet::new(),
             func_handle_stores: HashMap::new(),
+            func_alloc_params: HashMap::new(),
             fn_requirements: BTreeSet::new(),
             local_types: Vec::new(),
             generalized: Vec::new(),
@@ -760,6 +764,7 @@ impl<'a> Checker<'a> {
         Vec<Ty>,
         Option<Ty>,
         Vec<HandleStore>,
+        Vec<String>,
     )> {
         let mut names: Vec<_> = self.values.keys().cloned().collect();
         names.sort();
@@ -784,6 +789,10 @@ impl<'a> Checker<'a> {
                     .sig
                     .as_ref()
                     .map_or_else(Vec::new, |sig| sig.handle_stores.clone());
+                let allocs = def
+                    .sig
+                    .as_ref()
+                    .map_or_else(Vec::new, |sig| sig.alloc_params.clone());
                 (
                     name,
                     def.ty.clone(),
@@ -792,6 +801,7 @@ impl<'a> Checker<'a> {
                     params,
                     ret,
                     stores,
+                    allocs,
                 )
             })
             .collect()
@@ -1468,6 +1478,7 @@ impl<'a> Checker<'a> {
             required_regions: BTreeSet::new(),
             param_names: params.iter().map(|param| param.name.clone()).collect(),
             handle_stores: Vec::new(),
+            alloc_params: Vec::new(),
         }
     }
 
@@ -1528,7 +1539,7 @@ impl<'a> Checker<'a> {
             }
             self.instantiate_sig_for_body(&mut sig);
             self.declared_regions = self.item_declared.get(index).cloned().unwrap_or_default();
-            let (ret, ret_region, required, handle_stores) =
+            let (ret, ret_region, required, handle_stores, alloc_params) =
                 self.check_fn(&name, &params, &body, &sig);
             let mark = self.infer.checkpoint();
             if !self.unify_types(&sig.ret, &ret) {
@@ -1584,6 +1595,7 @@ impl<'a> Checker<'a> {
             sig.ret_region = ret_region;
             sig.required_regions = required;
             sig.handle_stores = handle_stores;
+            sig.alloc_params = alloc_params;
             let ty = sig_value_ty(&sig);
             if let Some(def) = self.values.get_mut(&name) {
                 def.ty = ty;
@@ -1680,7 +1692,7 @@ impl<'a> Checker<'a> {
         params: &[Param],
         body: &Block,
         sig: &FnSig,
-    ) -> (Ty, ReturnRegion, BTreeSet<String>, Vec<HandleStore>) {
+    ) -> (Ty, ReturnRegion, BTreeSet<String>, Vec<HandleStore>, Vec<String>) {
         self.reset_regions(CALL_REGION);
         let saved_early = std::mem::take(&mut self.early_returns);
         let saved_fn = self.current_fn.replace(name.to_string());
@@ -1721,6 +1733,7 @@ impl<'a> Checker<'a> {
                     handle_param,
                     handle_origin,
                     handle_loaded: false,
+                    callee_alloc: false,
                 },
             );
         }
@@ -1788,13 +1801,14 @@ impl<'a> Checker<'a> {
         }
         let requirements = std::mem::replace(&mut self.fn_requirements, saved_reqs);
         let handle_stores = self.func_handle_stores.get(name).cloned().unwrap_or_default();
+        let alloc_params = self.func_alloc_params.get(name).cloned().unwrap_or_default();
         self.current_fn = saved_fn;
         self.current_fn_params = saved_params;
         self.type_params = saved_type_params;
         self.ret = saved_ret;
         self.error_ty = saved_error;
         self.scopes.pop();
-        (ty, ret_region, requirements, handle_stores)
+        (ty, ret_region, requirements, handle_stores, alloc_params)
     }
 
     fn block(&mut self, block: &Block, expected: &Ty) -> Ty {
@@ -1932,6 +1946,7 @@ impl<'a> Checker<'a> {
         } else {
             (None, false)
         };
+        let callee_alloc = self.callee_alloc_expr(value, &ty);
         let (ty, generalized) = if mutable {
             (ty, Vec::new())
         } else {
@@ -1964,6 +1979,7 @@ impl<'a> Checker<'a> {
             handle_param: false,
             handle_origin,
             handle_loaded,
+            callee_alloc,
         };
         self.bind(name, var, stmt_span);
         self.last_region = self.current_region();
@@ -2111,6 +2127,7 @@ impl<'a> Checker<'a> {
                     } else {
                         (None, false)
                     };
+                let value_callee_alloc = self.callee_alloc_expr(value, &value_ty);
                 let (key_handle_origin, key_handle_loaded) =
                     match (key_expr, table_key_ty.as_ref()) {
                         (Some(key_expr), Some(key_ty)) if self.has_handle(key_ty) => {
@@ -2214,6 +2231,7 @@ impl<'a> Checker<'a> {
                             var.handle_origin = value_handle_origin;
                             var.handle_loaded = value_handle_loaded;
                         }
+                        var.callee_alloc = value_callee_alloc;
                     }
                 } else if matches!(target.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) {
                     let stores_handle = self.region_value_ty(&value_ty);
@@ -2276,6 +2294,13 @@ impl<'a> Checker<'a> {
                                 Self::push_region(&mut var.refs, stored);
                             }
                         }
+                    }
+                }
+                if matches!(target.kind, ExprKind::Field { .. } | ExprKind::Index { .. })
+                    && value_callee_alloc
+                {
+                    if let Some(origin) = target_origin.as_deref() {
+                        self.record_alloc_param(origin);
                     }
                 }
                 if let Some((dest, source, loaded)) = handle_store {
@@ -3004,6 +3029,57 @@ impl<'a> Checker<'a> {
             return false;
         }
         !(matches!(expr.kind, ExprKind::Field { .. }) && !self.has_owning(ty))
+    }
+
+    fn callee_alloc_expr(&self, expr: &Expr, ty: &Ty) -> bool {
+        let resolved = self.resolved(ty);
+        if !self.region_value_ty(&resolved) {
+            return false;
+        }
+        match &expr.kind {
+            ExprKind::Name(name) => self
+                .lookup_var(name)
+                .map_or(false, |var| var.callee_alloc),
+            ExprKind::Str(_) | ExprKind::List(_) => self.current_region() == CALL_REGION,
+            ExprKind::Call { callee, .. } => {
+                matches!(&callee.kind, ExprKind::Name(name) if name == "new")
+                    && self.current_region() == CALL_REGION
+            }
+            ExprKind::Variant { name, payload } => {
+                if !self.is_unboxed_option(&resolved)
+                    && name != "none"
+                    && self.current_region() == CALL_REGION
+                {
+                    return true;
+                }
+                payload
+                    .iter()
+                    .any(|arg| self.callee_alloc_expr(arg, &Ty::Unknown))
+            }
+            ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Slice { .. } => {
+                lvalue_root(expr)
+                    .and_then(|root| self.lookup_var(&root))
+                    .map_or(false, |var| var.callee_alloc)
+            }
+            ExprKind::Or { value, fallback } => {
+                self.callee_alloc_expr(value, &resolved)
+                    || self.callee_alloc_expr(fallback, &resolved)
+            }
+            _ => false,
+        }
+    }
+
+    fn record_alloc_param(&mut self, param: &str) {
+        let Some(function) = self.current_fn.clone() else {
+            return;
+        };
+        if !self.current_fn_params.contains(param) {
+            return;
+        }
+        let params = self.func_alloc_params.entry(function).or_default();
+        if !params.iter().any(|existing| existing == param) {
+            params.push(param.to_string());
+        }
     }
 
     fn record_store_effect(
@@ -4120,6 +4196,7 @@ impl<'a> Checker<'a> {
                         handle_param: false,
                         handle_origin,
                         handle_loaded: true,
+                        callee_alloc: self.callee_alloc_expr(value, &ty),
                     },
                     span,
                 );
@@ -4943,6 +5020,7 @@ impl<'a> Checker<'a> {
                     handle_param: false,
                     handle_origin,
                     handle_loaded: false,
+                    callee_alloc: false,
                 },
             );
             tys.push(ty);
@@ -5651,6 +5729,11 @@ impl<'a> Checker<'a> {
                     value_handle_origin.as_deref(),
                     span,
                 );
+            }
+            if self.callee_alloc_expr(&args[1], &value_ty) {
+                if let Some(origin) = target_origin.as_deref() {
+                    self.record_alloc_param(origin);
+                }
             }
             if let (Some(dest), Some(source)) = (target_origin, value_handle_origin) {
                 let aliases = if value_handle_loaded {
@@ -6575,6 +6658,7 @@ impl<'a> Checker<'a> {
             }
         }
         self.apply_handle_stores(name, sig, args, &arg_tys, span);
+        self.apply_alloc_params(name, sig, args, span);
         self.last_region = self.return_region_id(&sig.ret_region, caller_region);
         let ret = substitute(&sig.ret, &subst);
         let ret = self.instantiate_generic(&ret, &mut generics);
@@ -6596,6 +6680,34 @@ impl<'a> Checker<'a> {
             self.typed_calls.insert(span, info);
         }
         ret
+    }
+
+    fn apply_alloc_params(&mut self, name: &str, sig: &FnSig, args: &[Expr], span: Span) {
+        let caller_region = self.current_region();
+        for param in &sig.alloc_params {
+            let Some(index) = sig.param_names.iter().position(|name| name == param) else {
+                continue;
+            };
+            let Some(arg) = args.get(index) else {
+                continue;
+            };
+            for region in self.argument_stored_regions(arg) {
+                if !self.is_ancestor(caller_region, region) {
+                    self.error(
+                        span,
+                        format!(
+                            "call to `{name}` allocates in region `{}` that does not outlive argument region `{}`",
+                            self.region_label(caller_region),
+                            self.region_label(region)
+                        ),
+                    );
+                    break;
+                }
+            }
+            if let Some(origin) = self.expr_handle_origin(arg) {
+                self.record_alloc_param(&origin);
+            }
+        }
     }
 
     fn apply_handle_stores(

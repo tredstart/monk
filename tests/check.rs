@@ -3493,3 +3493,83 @@ end
 "#,
     );
 }
+
+#[test]
+fn rejects_callee_allocation_stored_into_parameter_in_nested_region() {
+    assert_err(
+        r#"
+type node =
+    name []u8
+    next (option node)
+    prev (option node)
+end
+
+--@ node void
+rename x =
+    x.name = (new []u8 "zz")
+end
+
+main =
+    mut a := (new node)
+    region tmp
+        (rename a)
+    end
+    (puts a.name)
+end
+"#,
+        "outlive",
+    );
+    assert_ok(
+        r#"
+type node =
+    name []u8
+    next (option node)
+    prev (option node)
+end
+
+--@ node void
+rename x =
+    x.name = (new []u8 "zz")
+end
+
+main =
+    mut a := (new node)
+    (rename a)
+    (puts a.name)
+end
+"#,
+    );
+    assert_ok(
+        r#"
+type node =
+    name []u8
+    next (option node)
+    prev (option node)
+end
+
+type (owning list) =
+    head (option node)
+end
+
+--@ list void
+fill l =
+    using l
+        l.head = (.some (new node))
+    end
+end
+
+main =
+    mut l := (list .none)
+    region tmp
+        (fill l)
+    end
+    match l.head
+    .some n
+        (puts n.name)
+    .none
+        (puts "-")
+    end
+end
+"#,
+    );
+}
