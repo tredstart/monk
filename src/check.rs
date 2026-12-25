@@ -288,6 +288,7 @@ pub struct FnSig {
     pub param_names: Vec<String>,
     pub handle_stores: Vec<HandleStore>,
     pub alloc_params: Vec<String>,
+    pub ret_params: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -323,6 +324,8 @@ struct Var {
     handle_origin: Option<String>,
     handle_loaded: bool,
     callee_alloc: bool,
+    origins: Vec<String>,
+    origin_exact: bool,
 }
 
 #[derive(Clone)]
@@ -340,6 +343,8 @@ struct RegionDeps {
     stored: Vec<RegionId>,
     field_places: HashMap<String, Vec<RegionId>>,
     elem_places: Vec<RegionId>,
+    origins: Vec<String>,
+    origin_exact: bool,
 }
 
 struct PatternBinding {
@@ -427,6 +432,8 @@ struct Checker<'a> {
     local_types: Vec<(Span, String, Ty)>,
     generalized: Vec<u32>,
     last_region: RegionId,
+    last_origins: Vec<String>,
+    last_origins_exact: bool,
     report: bool,
     typed_exprs: HashMap<Span, Ty>,
     typed_bindings: HashMap<Span, Ty>,
@@ -512,6 +519,8 @@ impl<'a> Checker<'a> {
             local_types: Vec::new(),
             generalized: Vec::new(),
             last_region: MAIN_REGION,
+            last_origins: Vec::new(),
+            last_origins_exact: false,
             report: true,
             typed_exprs: HashMap::new(),
             typed_bindings: HashMap::new(),
@@ -765,6 +774,7 @@ impl<'a> Checker<'a> {
         Option<Ty>,
         Vec<HandleStore>,
         Vec<String>,
+        Vec<String>,
     )> {
         let mut names: Vec<_> = self.values.keys().cloned().collect();
         names.sort();
@@ -793,6 +803,10 @@ impl<'a> Checker<'a> {
                     .sig
                     .as_ref()
                     .map_or_else(Vec::new, |sig| sig.alloc_params.clone());
+                let ret_params = def
+                    .sig
+                    .as_ref()
+                    .map_or_else(Vec::new, |sig| sig.ret_params.clone());
                 (
                     name,
                     def.ty.clone(),
@@ -802,6 +816,7 @@ impl<'a> Checker<'a> {
                     ret,
                     stores,
                     allocs,
+                    ret_params,
                 )
             })
             .collect()
@@ -1479,6 +1494,7 @@ impl<'a> Checker<'a> {
             param_names: params.iter().map(|param| param.name.clone()).collect(),
             handle_stores: Vec::new(),
             alloc_params: Vec::new(),
+            ret_params: Vec::new(),
         }
     }
 
@@ -1539,7 +1555,7 @@ impl<'a> Checker<'a> {
             }
             self.instantiate_sig_for_body(&mut sig);
             self.declared_regions = self.item_declared.get(index).cloned().unwrap_or_default();
-            let (ret, ret_region, required, handle_stores, alloc_params) =
+            let (ret, ret_region, required, handle_stores, alloc_params, ret_params) =
                 self.check_fn(&name, &params, &body, &sig);
             let mark = self.infer.checkpoint();
             if !self.unify_types(&sig.ret, &ret) {
@@ -1596,6 +1612,7 @@ impl<'a> Checker<'a> {
             sig.required_regions = required;
             sig.handle_stores = handle_stores;
             sig.alloc_params = alloc_params;
+            sig.ret_params = ret_params;
             let ty = sig_value_ty(&sig);
             if let Some(def) = self.values.get_mut(&name) {
                 def.ty = ty;
@@ -1692,7 +1709,14 @@ impl<'a> Checker<'a> {
         params: &[Param],
         body: &Block,
         sig: &FnSig,
-    ) -> (Ty, ReturnRegion, BTreeSet<String>, Vec<HandleStore>, Vec<String>) {
+    ) -> (
+        Ty,
+        ReturnRegion,
+        BTreeSet<String>,
+        Vec<HandleStore>,
+        Vec<String>,
+        Vec<String>,
+    ) {
         self.reset_regions(CALL_REGION);
         let saved_early = std::mem::take(&mut self.early_returns);
         let saved_fn = self.current_fn.replace(name.to_string());
@@ -1734,6 +1758,8 @@ impl<'a> Checker<'a> {
                     handle_origin,
                     handle_loaded: false,
                     callee_alloc: false,
+                    origins: vec![param.name.clone()],
+                    origin_exact: true,
                 },
             );
         }
@@ -1748,6 +1774,19 @@ impl<'a> Checker<'a> {
         let ty = self.block(body, &sig.ret);
         let ty = self.resolved(&ty);
         let result_region = self.last_region;
+        let result_origins = self.last_origins.clone();
+        let result_origins_exact = self.last_origins_exact;
+        let ret_params: Vec<String> = if result_origins_exact
+            && !is_void(&ty)
+            && self.region_value_ty(&ty)
+        {
+            result_origins
+                .into_iter()
+                .filter(|origin| self.current_fn_params.contains(origin))
+                .collect()
+        } else {
+            Vec::new()
+        };
         if matches!(&ty, Ty::Closure(..)) && self.fn_ty(&sig.ret).is_none() {
             self.error(
                 body.span,
@@ -1808,7 +1847,14 @@ impl<'a> Checker<'a> {
         self.ret = saved_ret;
         self.error_ty = saved_error;
         self.scopes.pop();
-        (ty, ret_region, requirements, handle_stores, alloc_params)
+        (
+            ty,
+            ret_region,
+            requirements,
+            handle_stores,
+            alloc_params,
+            ret_params,
+        )
     }
 
     fn block(&mut self, block: &Block, expected: &Ty) -> Ty {
@@ -1824,6 +1870,8 @@ impl<'a> Checker<'a> {
 
     fn block_contents(&mut self, block: &Block, expected: &Ty) -> Ty {
         self.last_region = self.current_region();
+        self.last_origins.clear();
+        self.last_origins_exact = false;
         let expected = self.resolved(expected);
         let mut ty = Ty::Void;
         for (index, stmt) in block.stmts.iter().enumerate() {
@@ -1946,6 +1994,7 @@ impl<'a> Checker<'a> {
         } else {
             (None, false)
         };
+        let (origins, origin_exact) = self.value_origins(value);
         let callee_alloc = self.callee_alloc_expr(value, &ty);
         let (ty, generalized) = if mutable {
             (ty, Vec::new())
@@ -1980,6 +2029,8 @@ impl<'a> Checker<'a> {
             handle_origin,
             handle_loaded,
             callee_alloc,
+            origins,
+            origin_exact,
         };
         self.bind(name, var, stmt_span);
         self.last_region = self.current_region();
@@ -2009,6 +2060,8 @@ impl<'a> Checker<'a> {
             } => {
                 let expected_ty = self.binding_annotation(stmt);
                 self.check_binding(stmt.span, name, *mutable, value, expected_ty);
+                self.last_origins.clear();
+                self.last_origins_exact = false;
                 Ty::Void
             }
             StmtKind::Assign { target, value } => {
@@ -2020,6 +2073,8 @@ impl<'a> Checker<'a> {
                     {
                         let expected_ty = self.binding_annotation(stmt);
                         self.check_binding(stmt.span, name, false, value, expected_ty);
+                        self.last_origins.clear();
+                        self.last_origins_exact = false;
                         return Ty::Void;
                     }
                 }
@@ -2221,11 +2276,15 @@ impl<'a> Checker<'a> {
                             var.stored = info.stored.clone();
                             var.field_places = info.field_places.clone();
                             var.elem_places = info.elem_places.clone();
+                            var.origins = info.origins.clone();
+                            var.origin_exact = info.origin_exact;
                         } else {
                             var.places.clear();
                             var.stored.clear();
                             var.field_places.clear();
                             var.elem_places.clear();
+                            var.origins.clear();
+                            var.origin_exact = false;
                         }
                         if !var.handle_param {
                             var.handle_origin = value_handle_origin;
@@ -2326,6 +2385,8 @@ impl<'a> Checker<'a> {
                     self.record_store_effect(dest, source, loaded, aliases);
                 }
                 self.last_region = self.current_region();
+                self.last_origins.clear();
+                self.last_origins_exact = false;
                 Ty::Void
             }
             StmtKind::Expr(expr) => {
@@ -2566,6 +2627,13 @@ impl<'a> Checker<'a> {
             }
         }
         self.record_value_regions(expr, &ty, own_region);
+        if let Some(info) = self.value_regions.get(&expr.span) {
+            self.last_origins = info.origins.clone();
+            self.last_origins_exact = info.origin_exact;
+        } else {
+            self.last_origins.clear();
+            self.last_origins_exact = false;
+        }
         ty
     }
 
@@ -2601,6 +2669,25 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn push_origin(out: &mut Vec<String>, origin: &str) {
+        if !out.iter().any(|existing| existing == origin) {
+            out.push(origin.to_string());
+        }
+    }
+
+    fn extend_origins(out: &mut Vec<String>, origins: &[String]) {
+        for origin in origins {
+            Self::push_origin(out, origin);
+        }
+    }
+
+    fn value_origins(&self, expr: &Expr) -> (Vec<String>, bool) {
+        self.value_regions.get(&expr.span).map_or_else(
+            || (Vec::new(), false),
+            |info| (info.origins.clone(), info.origin_exact),
+        )
+    }
+
     fn append_expr_full(&self, expr: &Expr, out: &mut Vec<RegionId>) {
         if let Some(info) = self.value_regions.get(&expr.span) {
             if let Some(own) = info.own {
@@ -2621,6 +2708,8 @@ impl<'a> Checker<'a> {
         let mut stored = Vec::new();
         let mut field_places: HashMap<String, Vec<RegionId>> = HashMap::new();
         let mut elem_places = Vec::new();
+        let mut origins = Vec::new();
+        let mut origin_exact = false;
         let mut explicit_places = false;
         match &expr.kind {
             ExprKind::Name(name) => {
@@ -2637,12 +2726,16 @@ impl<'a> Checker<'a> {
                     }
                     field_places = var.field_places.clone();
                     elem_places = var.elem_places.clone();
+                    origins = var.origins.clone();
+                    origin_exact = var.origin_exact;
                 }
             }
             ExprKind::Field { target, name } => {
                 explicit_places = true;
                 self.append_expr_full(target, &mut refs);
                 if let Some(info) = self.value_regions.get(&target.span).cloned() {
+                    origins = info.origins.clone();
+                    origin_exact = info.origin_exact;
                     if let Some(field_regions) = info.field_places.get(name) {
                         for region in field_regions {
                             Self::push_region(&mut places, *region);
@@ -2665,6 +2758,8 @@ impl<'a> Checker<'a> {
                 explicit_places = true;
                 self.append_expr_full(target, &mut refs);
                 if let Some(info) = self.value_regions.get(&target.span).cloned() {
+                    origins = info.origins.clone();
+                    origin_exact = info.origin_exact;
                     if !info.elem_places.is_empty() {
                         for region in &info.elem_places {
                             Self::push_region(&mut places, *region);
@@ -2686,6 +2781,8 @@ impl<'a> Checker<'a> {
             ExprKind::Slice { target, .. } => {
                 explicit_places = true;
                 if let Some(info) = self.value_regions.get(&target.span).cloned() {
+                    origins = info.origins.clone();
+                    origin_exact = info.origin_exact;
                     for region in &info.refs {
                         Self::push_region(&mut refs, *region);
                     }
@@ -2716,6 +2813,8 @@ impl<'a> Checker<'a> {
                             for region in &info.stored {
                                 Self::push_region(&mut stored, *region);
                             }
+                            origins = info.origins;
+                            origin_exact = info.origin_exact;
                             field_places = info.field_places;
                             elem_places = info.elem_places;
                         }
@@ -2923,7 +3022,38 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if let Some(sig) = self
+                            .values
+                            .get(name)
+                            .and_then(|def| def.sig.as_ref())
+                        {
+                            if !sig.ret_params.is_empty() {
+                                let mut exact = true;
+                                for param in &sig.ret_params {
+                                    let Some(index) = sig
+                                        .param_names
+                                        .iter()
+                                        .position(|existing| existing == param)
+                                    else {
+                                        exact = false;
+                                        continue;
+                                    };
+                                    let Some(arg) = args.get(index) else {
+                                        exact = false;
+                                        continue;
+                                    };
+                                    if let Some(info) = self.value_regions.get(&arg.span) {
+                                        Self::extend_origins(&mut origins, &info.origins);
+                                        exact &= info.origin_exact;
+                                    } else {
+                                        exact = false;
+                                    }
+                                }
+                                origin_exact = exact;
+                            }
+                        }
+                    }
                 }
             }
             ExprKind::List(values) => {
@@ -2958,6 +3088,25 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
+                let mut exact = true;
+                let mut found = false;
+                for part in [value.as_ref(), fallback] {
+                    if matches!(part.kind, ExprKind::Fail) {
+                        continue;
+                    }
+                    if let Some(info) = self.value_regions.get(&part.span) {
+                        found = true;
+                        Self::extend_origins(&mut origins, &info.origins);
+                        exact &= info.origin_exact;
+                    } else {
+                        exact = false;
+                    }
+                }
+                origin_exact = found && exact;
+            }
+            ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Using { .. } => {
+                origins = self.last_origins.clone();
+                origin_exact = self.last_origins_exact;
             }
             _ => {}
         }
@@ -2984,6 +3133,8 @@ impl<'a> Checker<'a> {
                 stored,
                 field_places,
                 elem_places,
+                origins,
+                origin_exact,
             },
         );
     }
@@ -3875,6 +4026,8 @@ impl<'a> Checker<'a> {
                 let mut stored = Vec::new();
                 let mut field_places: HashMap<String, Vec<RegionId>> = HashMap::new();
                 let mut elem_places = Vec::new();
+                let mut origins = Vec::new();
+                let mut origin_exact = true;
                 let mut ty = merged[si][&name].ty.clone();
                 let mut storage = merged[si][&name].storage;
                 let mut first_storage = true;
@@ -3914,6 +4067,8 @@ impl<'a> Checker<'a> {
                                     elem_places.push(*region);
                                 }
                             }
+                            Self::extend_origins(&mut origins, &var.origins);
+                            origin_exact &= var.origin_exact;
                             if first_storage {
                                 storage = var.storage;
                                 first_storage = false;
@@ -3929,6 +4084,7 @@ impl<'a> Checker<'a> {
                             dead = false;
                             unique = false;
                             storage_matches = false;
+                            origin_exact = false;
                         }
                     }
                 }
@@ -3954,6 +4110,8 @@ impl<'a> Checker<'a> {
                     var.stored = stored;
                     var.field_places = field_places;
                     var.elem_places = elem_places;
+                    var.origins = origins;
+                    var.origin_exact = origin_exact;
                 }
             }
         }
@@ -3965,6 +4123,8 @@ impl<'a> Checker<'a> {
         let mut states = Vec::new();
         let mut result = None;
         let mut result_regions = Vec::new();
+        let mut result_origins = Vec::new();
+        let mut result_origins_exact = true;
         let expected = self.resolved(expected);
         let branch_expected = if matches!(self.whnf(&expected), Ty::Infer(_)) {
             Ty::Unknown
@@ -3979,6 +4139,8 @@ impl<'a> Checker<'a> {
             let ty = self.block(&branch.body, &branch_expected);
             failed |= self.errors.len() > before;
             result_regions.push(self.last_region);
+            result_origins.push(self.last_origins.clone());
+            result_origins_exact &= self.last_origins_exact;
             states.push(self.capture_state());
             result = Some(self.join(result, ty, branch.body.span, !failed));
         }
@@ -3988,6 +4150,8 @@ impl<'a> Checker<'a> {
             let ty = self.block(otherwise, &branch_expected);
             failed |= self.errors.len() > before;
             result_regions.push(self.last_region);
+            result_origins.push(self.last_origins.clone());
+            result_origins_exact &= self.last_origins_exact;
             states.push(self.capture_state());
             result = Some(self.join(result, ty, otherwise.span, !failed));
         } else {
@@ -4001,6 +4165,8 @@ impl<'a> Checker<'a> {
                 );
             }
             states.push(base.clone());
+            result_origins.push(Vec::new());
+            result_origins_exact = false;
         }
         self.merge_states(&base, &states);
         let expected_ty = self.resolved(&expected);
@@ -4018,6 +4184,11 @@ impl<'a> Checker<'a> {
             }
             region
         };
+        self.last_origins.clear();
+        for origins in result_origins {
+            Self::extend_origins(&mut self.last_origins, &origins);
+        }
+        self.last_origins_exact = result_origins_exact && !self.last_origins.is_empty();
         ty
     }
 
@@ -4126,6 +4297,8 @@ impl<'a> Checker<'a> {
         let mut states = Vec::new();
         let mut result = None;
         let mut result_regions = Vec::new();
+        let mut result_origins = Vec::new();
+        let mut result_origins_exact = true;
         let mut failed = false;
         for arm in arms {
             self.restore_state(&base);
@@ -4174,6 +4347,7 @@ impl<'a> Checker<'a> {
                 } else {
                     None
                 };
+                let (origins, origin_exact) = self.value_origins(value);
                 self.bind(
                     &name,
                     Var {
@@ -4197,6 +4371,8 @@ impl<'a> Checker<'a> {
                         handle_origin,
                         handle_loaded: true,
                         callee_alloc: self.callee_alloc_expr(value, &ty),
+                        origins,
+                        origin_exact,
                     },
                     span,
                 );
@@ -4205,6 +4381,8 @@ impl<'a> Checker<'a> {
             let arm_ty = self.block(&arm.body, expected);
             failed |= self.errors.len() > before;
             result_regions.push(self.last_region);
+            result_origins.push(self.last_origins.clone());
+            result_origins_exact &= self.last_origins_exact;
             result = Some(self.join(result, arm_ty, arm.body.span, !failed));
             self.scopes.pop();
             states.push(self.capture_state());
@@ -4231,6 +4409,13 @@ impl<'a> Checker<'a> {
             }
             region
         };
+        self.last_origins.clear();
+        for origins in result_origins {
+            Self::extend_origins(&mut self.last_origins, &origins);
+        }
+        self.last_origins_exact = result_origins_exact
+            && !self.last_origins.is_empty()
+            && !arms.is_empty();
         ty
     }
 
@@ -4909,6 +5094,8 @@ impl<'a> Checker<'a> {
         if is_void(&ty) {
             self.last_region = self.current_region();
         }
+        self.last_origins.clear();
+        self.last_origins_exact = false;
         ty
     }
 
@@ -5021,6 +5208,8 @@ impl<'a> Checker<'a> {
                     handle_origin,
                     handle_loaded: false,
                     callee_alloc: false,
+                    origins: Vec::new(),
+                    origin_exact: false,
                 },
             );
             tys.push(ty);
@@ -6588,6 +6777,55 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn argument_own_region(&self, expr: &Expr) -> Option<RegionId> {
+        if let Some(info) = self.value_regions.get(&expr.span) {
+            if let Some(own) = info.own {
+                return Some(own);
+            }
+        }
+        if let Some(root) = lvalue_root(expr) {
+            if let Some(var) = self.lookup_var(&root) {
+                return Some(var.region);
+            }
+        }
+        None
+    }
+
+    fn call_result_region(
+        &mut self,
+        sig: &FnSig,
+        args: &[Expr],
+        caller_region: RegionId,
+    ) -> RegionId {
+        if sig.ret_params.is_empty() {
+            return self.return_region_id(&sig.ret_region, caller_region);
+        }
+        let mut regions = Vec::new();
+        for param in &sig.ret_params {
+            let Some(index) = sig
+                .param_names
+                .iter()
+                .position(|name| name == param)
+            else {
+                continue;
+            };
+            let Some(arg) = args.get(index) else {
+                continue;
+            };
+            if let Some(region) = self.argument_own_region(arg) {
+                Self::push_region(&mut regions, region);
+            }
+        }
+        let Some(first) = regions.first().copied() else {
+            return self.return_region_id(&sig.ret_region, caller_region);
+        };
+        let mut region = first;
+        for other in regions.iter().skip(1) {
+            region = self.merge_regions(region, *other);
+        }
+        region
+    }
+
     fn return_region_id(&mut self, region: &ReturnRegion, caller_region: RegionId) -> RegionId {
         match region {
             ReturnRegion::Main => MAIN_REGION,
@@ -6659,7 +6897,7 @@ impl<'a> Checker<'a> {
         }
         self.apply_handle_stores(name, sig, args, &arg_tys, span);
         self.apply_alloc_params(name, sig, args, span);
-        self.last_region = self.return_region_id(&sig.ret_region, caller_region);
+        self.last_region = self.call_result_region(sig, args, caller_region);
         let ret = substitute(&sig.ret, &subst);
         let ret = self.instantiate_generic(&ret, &mut generics);
         let ret = self.resolved(&ret);

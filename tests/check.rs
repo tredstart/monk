@@ -3573,3 +3573,62 @@ end
 "#,
     );
 }
+
+#[test]
+fn return_values_keep_parameter_regions() {
+    assert_err(
+        r#"
+type node =
+    name []u8
+    next (option node)
+    prev (option node)
+end
+
+--@ node (option node)
+next-of x =
+    x.next
+end
+
+main =
+    mut v := (new node)
+    v.next = (.some v)
+    region r
+        match (next-of v)
+        .some a
+            a.name = (new []u8 "zz")
+        .none
+            (puts "-")
+        end
+    end
+    (puts v.name)
+end
+"#,
+        "outlive",
+    );
+    assert_ok(
+        r#"
+type node =
+    name []u8
+    next (option node)
+    prev (option node)
+end
+
+--@ node (option node)
+next-of x =
+    x.next
+end
+
+main =
+    mut v := (new node)
+    v.next = (.some v)
+    match (next-of v)
+    .some a
+        a.name = (new []u8 "zz")
+    .none
+        (puts "-")
+    end
+    (puts v.name)
+end
+"#,
+    );
+}
