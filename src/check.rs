@@ -326,6 +326,7 @@ struct Var {
     callee_alloc: bool,
     origins: Vec<String>,
     origin_exact: bool,
+    invalidated: bool,
 }
 
 #[derive(Clone)]
@@ -1760,6 +1761,7 @@ impl<'a> Checker<'a> {
                     callee_alloc: false,
                     origins: vec![param.name.clone()],
                     origin_exact: true,
+                    invalidated: false,
                 },
             );
         }
@@ -2031,6 +2033,7 @@ impl<'a> Checker<'a> {
             callee_alloc,
             origins,
             origin_exact,
+            invalidated: false,
         };
         self.bind(name, var, stmt_span);
         self.last_region = self.current_region();
@@ -2268,6 +2271,7 @@ impl<'a> Checker<'a> {
                         var.region = region;
                         var.alive = true;
                         var.dead = false;
+                        var.invalidated = false;
                         var.unique = creator;
                         var.storage = storage;
                         var.refs = refs;
@@ -2515,6 +2519,16 @@ impl<'a> Checker<'a> {
             .find_map(|scope| scope.get_mut(name))
     }
 
+    fn moved_message(name: &str, var: &Var) -> String {
+        if var.invalidated {
+            format!(
+                "binding `{name}` has already been moved: its storage was invalidated"
+            )
+        } else {
+            format!("binding `{name}` has already been moved")
+        }
+    }
+
     fn lvalue(&mut self, expr: &Expr) -> (Ty, bool) {
         let info = self.lvalue_info(expr);
         (info.ty, info.mutable)
@@ -2538,10 +2552,7 @@ impl<'a> Checker<'a> {
                 {
                     self.note_capture(index, name);
                     if !var.alive {
-                        self.error(
-                            expr.span,
-                            format!("binding `{name}` has already been moved"),
-                        );
+                        self.error(expr.span, Self::moved_message(name, &var));
                     }
                     return LvalueInfo {
                         ty: self.instantiate(&var.ty),
@@ -3631,7 +3642,7 @@ impl<'a> Checker<'a> {
         {
             self.note_capture(index, name);
             if !var.alive {
-                self.error(span, format!("binding `{name}` has already been moved"));
+                self.error(span, Self::moved_message(name, &var));
             }
             self.last_region = var.region;
             return self.instantiate(&var.ty);
@@ -4028,6 +4039,7 @@ impl<'a> Checker<'a> {
                 let mut elem_places = Vec::new();
                 let mut origins = Vec::new();
                 let mut origin_exact = true;
+                let mut invalidated = false;
                 let mut ty = merged[si][&name].ty.clone();
                 let mut storage = merged[si][&name].storage;
                 let mut first_storage = true;
@@ -4069,6 +4081,7 @@ impl<'a> Checker<'a> {
                             }
                             Self::extend_origins(&mut origins, &var.origins);
                             origin_exact &= var.origin_exact;
+                            invalidated |= var.invalidated;
                             if first_storage {
                                 storage = var.storage;
                                 first_storage = false;
@@ -4112,6 +4125,7 @@ impl<'a> Checker<'a> {
                     var.elem_places = elem_places;
                     var.origins = origins;
                     var.origin_exact = origin_exact;
+                    var.invalidated = invalidated;
                 }
             }
         }
@@ -4373,6 +4387,7 @@ impl<'a> Checker<'a> {
                         callee_alloc: self.callee_alloc_expr(value, &ty),
                         origins,
                         origin_exact,
+                        invalidated: false,
                     },
                     span,
                 );
@@ -5210,6 +5225,7 @@ impl<'a> Checker<'a> {
                     callee_alloc: false,
                     origins: Vec::new(),
                     origin_exact: false,
+                    invalidated: false,
                 },
             );
             tys.push(ty);
@@ -6111,10 +6127,7 @@ impl<'a> Checker<'a> {
         }
         self.note_capture(scope_index, name);
         if !var.alive {
-            self.error(
-                expr.span,
-                format!("binding `{name}` has already been moved"),
-            );
+            self.error(expr.span, Self::moved_message(name, &var));
             self.last_region = var.region;
             return var.ty;
         }
@@ -6137,15 +6150,85 @@ impl<'a> Checker<'a> {
         var.ty
     }
 
+    fn var_points_into_storage(&self, var: &Var, storage: RegionId) -> bool {
+        self.is_ancestor(storage, var.region)
+            || var
+                .places
+                .iter()
+                .chain(var.elem_places.iter())
+                .any(|region| self.is_ancestor(storage, *region))
+    }
+
+    fn var_stores_into_storage(&self, var: &Var, storage: RegionId) -> bool {
+        var.refs
+            .iter()
+            .chain(var.stored.iter())
+            .any(|region| self.is_ancestor(storage, *region))
+            || var
+                .field_places
+                .values()
+                .flatten()
+                .any(|region| self.is_ancestor(storage, *region))
+            || var
+                .storage
+                .map_or(false, |nested| nested != storage && self.is_ancestor(storage, nested))
+    }
+
+    fn invalidate_storage(
+        &mut self,
+        storage: RegionId,
+        owner: Option<&str>,
+        span: Span,
+        reject_escaped: bool,
+    ) {
+        let mut direct = Vec::new();
+        let mut escaped = Vec::new();
+        for (scope_index, scope) in self.scopes.iter().enumerate() {
+            for (name, var) in scope {
+                if owner == Some(name.as_str()) {
+                    continue;
+                }
+                if self.var_points_into_storage(var, storage) {
+                    direct.push((scope_index, name.clone()));
+                } else if self.var_stores_into_storage(var, storage) {
+                    if reject_escaped {
+                        escaped.push(name.clone());
+                    } else {
+                        direct.push((scope_index, name.clone()));
+                    }
+                }
+            }
+        }
+        if let Some(owner) = owner {
+            if let Some(escaped) = escaped.first() {
+                self.error(
+                    span,
+                    format!(
+                        "cannot invalidate `{owner}` while a handle into its storage is stored in `{escaped}`"
+                    ),
+                );
+                return;
+            }
+        }
+        for (scope_index, name) in direct {
+            if let Some(var) = self
+                .scopes
+                .get_mut(scope_index)
+                .and_then(|scope| scope.get_mut(&name))
+            {
+                var.alive = false;
+                var.dead = true;
+                var.invalidated = true;
+            }
+        }
+    }
+
     fn invalidate_source(&mut self, expr: &Expr) -> Ty {
         if matches!(expr.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) {
             if let Some(root) = lvalue_root(expr) {
                 if let Some(var) = self.lookup_var(&root).cloned() {
                     if !var.alive {
-                        self.error(
-                            expr.span,
-                            format!("binding `{root}` has already been moved"),
-                        );
+                        self.error(expr.span, Self::moved_message(&root, &var));
                         self.last_region = var.region;
                         return Ty::Unknown;
                     }
@@ -6179,7 +6262,19 @@ impl<'a> Checker<'a> {
             self.last_region = self.current_region();
             return Ty::Void;
         }
+        let before = self.errors.len();
+        let owner = match &args[0].kind {
+            ExprKind::Name(name) => self
+                .lookup_var(name)
+                .and_then(|var| var.storage.map(|storage| (name.clone(), storage))),
+            _ => None,
+        };
         let ty = self.invalidate_source(&args[0]);
+        if self.errors.len() == before {
+            if let Some((name, storage)) = owner {
+                self.invalidate_storage(storage, Some(&name), span, true);
+            }
+        }
         if !matches!(ty, Ty::Unknown | Ty::Void) && !self.owns(&ty) && !self.has_handle(&ty) {
             self.error(
                 span,
@@ -7044,6 +7139,9 @@ impl<'a> Checker<'a> {
                 if let Some(var) = self.var_mut(name) {
                     var.alive = false;
                     var.dead = true;
+                }
+                if let Some(storage) = var.storage {
+                    self.invalidate_storage(storage, Some(name), arg.span, false);
                 }
             }
             ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Slice { .. } => {

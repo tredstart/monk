@@ -3632,3 +3632,122 @@ end
 "#,
     );
 }
+
+#[test]
+fn invalidating_owner_makes_storage_bindings_unusable() {
+    let base = r#"
+type node =
+    name []u8
+    next (option node)
+    prev (option node)
+end
+
+type (owning list) =
+    head (option node)
+end
+
+main =
+    mut l := (list .none)
+    using l
+        mut n := (new node (.name "n"))
+        l.head = (.some n)
+    end
+    (invalidate l)
+%s
+end
+"#;
+    assert_err(
+        &base.replace("%s", "    (puts n.name)"),
+        "storage",
+    );
+    assert_ok(&base.replace("%s", ""));
+}
+
+#[test]
+fn rejects_invalidator_when_storage_handle_escaped() {
+    assert_err(
+        r#"
+type node =
+    name []u8
+    next (option node)
+    prev (option node)
+end
+
+type (owning list) =
+    head (option node)
+end
+
+main =
+    mut l := (list .none)
+    mut outer := (new node (.name "outer"))
+    using l
+        mut inner := (new node (.name "inner"))
+        outer.next = (.some inner)
+    end
+    (invalidate l)
+end
+"#,
+        "storage",
+    );
+    assert_err(
+        r#"
+type node =
+    name []u8
+    next (option node)
+    prev (option node)
+end
+
+type (owning list) =
+    head (option node)
+end
+
+--@ node node void
+link a b =
+    a.next = (.some b)
+end
+
+main =
+    mut l := (list .none)
+    mut outer := (new node (.name "outer"))
+    using l
+        mut inner := (new node (.name "inner"))
+        (link outer inner)
+    end
+    (invalidate l)
+end
+"#,
+        "storage",
+    );
+}
+
+#[test]
+fn consuming_owner_makes_storage_bindings_unusable() {
+    let base = r#"
+type node =
+    name []u8
+    next (option node)
+    prev (option node)
+end
+
+type (owning list) =
+    head (option node)
+end
+
+--@ list void
+sink (consume l) =
+    (invalidate l)
+end
+
+main =
+    mut l := (list .none)
+    using l
+        mut n := (new node (.name "n"))
+        l.head = (.some n)
+    end
+    (sink l)
+%s
+end
+"#;
+    assert_err(&base.replace("%s", "    (puts n.name)"), "storage");
+    assert_ok(&base.replace("%s", ""));
+}
