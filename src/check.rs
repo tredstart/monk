@@ -319,7 +319,9 @@ struct Var {
     places: Vec<RegionId>,
     stored: Vec<RegionId>,
     field_places: HashMap<String, Vec<RegionId>>,
+    field_sources: HashMap<String, Vec<String>>,
     elem_places: Vec<RegionId>,
+    sources: Vec<String>,
     handle_param: bool,
     handle_origin: Option<String>,
     handle_loaded: bool,
@@ -345,6 +347,7 @@ struct RegionDeps {
     stored: Vec<RegionId>,
     field_places: HashMap<String, Vec<RegionId>>,
     elem_places: Vec<RegionId>,
+    sources: Vec<String>,
     origins: Vec<String>,
     origin_exact: bool,
 }
@@ -358,6 +361,7 @@ struct PatternBinding {
     stored: Vec<RegionId>,
     field_places: HashMap<String, Vec<RegionId>>,
     elem_places: Vec<RegionId>,
+    sources: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1755,7 +1759,9 @@ impl<'a> Checker<'a> {
                     places: if handle_param { vec![CALL_REGION] } else { Vec::new() },
                     stored: Vec::new(),
                     field_places: HashMap::new(),
+                    field_sources: HashMap::new(),
                     elem_places: Vec::new(),
+                    sources: Vec::new(),
                     handle_param,
                     handle_origin,
                     handle_loaded: false,
@@ -1982,13 +1988,19 @@ impl<'a> Checker<'a> {
         self.ensure_store_outlives(value, &ty, home, None, "binding");
         let creator = creates_value(value);
         let (storage, refs) = self.binding_storage(value, &ty, region);
-        let (places, stored, field_places, elem_places) = if self.region_value_ty(&ty) {
+        let (places, stored, field_places, elem_places, sources) = if self.region_value_ty(&ty) {
             match self.value_regions.get(&value.span).cloned() {
-                Some(info) => (info.places, info.stored, info.field_places, info.elem_places),
-                None => (vec![region], Vec::new(), HashMap::new(), Vec::new()),
+                Some(info) => (
+                    info.places,
+                    info.stored,
+                    info.field_places,
+                    info.elem_places,
+                    info.sources,
+                ),
+                None => (vec![region], Vec::new(), HashMap::new(), Vec::new(), Vec::new()),
             }
         } else {
-            (Vec::new(), Vec::new(), HashMap::new(), Vec::new())
+            (Vec::new(), Vec::new(), HashMap::new(), Vec::new(), Vec::new())
         };
         let (handle_origin, handle_loaded) = if self.has_handle(&ty) {
             match self.expr_handle_origin_info(value) {
@@ -2029,7 +2041,9 @@ impl<'a> Checker<'a> {
             places,
             stored,
             field_places,
+            field_sources: HashMap::new(),
             elem_places,
+            sources,
             handle_param: false,
             handle_origin,
             handle_loaded,
@@ -2295,6 +2309,7 @@ impl<'a> Checker<'a> {
                             var.stored = info.stored.clone();
                             var.field_places = info.field_places.clone();
                             var.elem_places = info.elem_places.clone();
+                            var.sources = info.sources.clone();
                             var.origins = info.origins.clone();
                             var.origin_exact = info.origin_exact;
                         } else {
@@ -2302,6 +2317,7 @@ impl<'a> Checker<'a> {
                             var.stored.clear();
                             var.field_places.clear();
                             var.elem_places.clear();
+                            var.sources.clear();
                             var.origins.clear();
                             var.origin_exact = false;
                         }
@@ -2348,9 +2364,22 @@ impl<'a> Checker<'a> {
                                 Self::push_region(&mut var.stored, *place);
                             }
                             if let Some(field_name) = field_name {
-                                let entry = var.field_places.entry(field_name).or_default();
+                                let entry = var.field_places.entry(field_name.clone()).or_default();
                                 for place in &places_to_store {
                                     Self::push_region(entry, *place);
+                                }
+                                if stores_handle {
+                                    if let Some(info) = &value_deps {
+                                        if !info.sources.is_empty() {
+                                            let source_entry = var
+                                                .field_sources
+                                                .entry(field_name)
+                                                .or_default();
+                                            for source in &info.sources {
+                                                Self::push_origin(source_entry, source);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             if is_index {
@@ -2764,6 +2793,7 @@ impl<'a> Checker<'a> {
         let mut stored = Vec::new();
         let mut field_places: HashMap<String, Vec<RegionId>> = HashMap::new();
         let mut elem_places = Vec::new();
+        let mut sources = Vec::new();
         let mut origins = Vec::new();
         let mut origin_exact = false;
         let mut explicit_places = false;
@@ -2782,6 +2812,10 @@ impl<'a> Checker<'a> {
                     }
                     field_places = var.field_places.clone();
                     elem_places = var.elem_places.clone();
+                    Self::push_origin(&mut sources, name);
+                    for source in &var.sources {
+                        Self::push_origin(&mut sources, source);
+                    }
                     origins = var.origins.clone();
                     origin_exact = var.origin_exact;
                 }
@@ -2807,6 +2841,20 @@ impl<'a> Checker<'a> {
                     }
                     for region in &info.stored {
                         Self::push_region(&mut stored, *region);
+                    }
+                    for source in &info.sources {
+                        if let Some(var) = self.lookup_var(source) {
+                            if let Some(field_regions) = var.field_places.get(name) {
+                                for region in field_regions {
+                                    Self::push_region(&mut places, *region);
+                                }
+                            }
+                            if let Some(field_sources) = var.field_sources.get(name) {
+                                for field_source in field_sources {
+                                    Self::push_origin(&mut sources, field_source);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2873,6 +2921,7 @@ impl<'a> Checker<'a> {
                             origin_exact = info.origin_exact;
                             field_places = info.field_places;
                             elem_places = info.elem_places;
+                            sources = info.sources;
                         }
                     }
                 } else {
@@ -3176,6 +3225,7 @@ impl<'a> Checker<'a> {
             stored.clear();
             field_places.clear();
             elem_places.clear();
+            sources.clear();
             None
         } else {
             Some(own_region)
@@ -3189,6 +3239,7 @@ impl<'a> Checker<'a> {
                 stored,
                 field_places,
                 elem_places,
+                sources,
                 origins,
                 origin_exact,
             },
@@ -4094,7 +4145,9 @@ impl<'a> Checker<'a> {
                 let mut places = Vec::new();
                 let mut stored = Vec::new();
                 let mut field_places: HashMap<String, Vec<RegionId>> = HashMap::new();
+                let mut field_sources: HashMap<String, Vec<String>> = HashMap::new();
                 let mut elem_places = Vec::new();
+                let mut sources = Vec::new();
                 let mut origins = Vec::new();
                 let mut origin_exact = true;
                 let mut invalidated = false;
@@ -4132,6 +4185,15 @@ impl<'a> Checker<'a> {
                                         entry.push(*region);
                                     }
                                 }
+                            }
+                            for (field, names) in &var.field_sources {
+                                let entry = field_sources.entry(field.clone()).or_default();
+                                for source in names {
+                                    Self::push_origin(entry, source);
+                                }
+                            }
+                            for source in &var.sources {
+                                Self::push_origin(&mut sources, source);
                             }
                             for region in &var.elem_places {
                                 if !elem_places.contains(region) {
@@ -4182,7 +4244,9 @@ impl<'a> Checker<'a> {
                     var.places = places;
                     var.stored = stored;
                     var.field_places = field_places;
+                    var.field_sources = field_sources;
                     var.elem_places = elem_places;
+                    var.sources = sources;
                     var.origins = origins;
                     var.origin_exact = origin_exact;
                     var.invalidated = invalidated;
@@ -4392,6 +4456,10 @@ impl<'a> Checker<'a> {
                 .as_ref()
                 .map(|info| info.elem_places.clone())
                 .unwrap_or_default();
+            let binding_sources = value_info
+                .as_ref()
+                .map(|info| info.sources.clone())
+                .unwrap_or_default();
             self.bind_pattern(
                 &arm.pattern,
                 &ty,
@@ -4400,6 +4468,7 @@ impl<'a> Checker<'a> {
                 &binding_stored,
                 &binding_fields,
                 &binding_elem,
+                &binding_sources,
                 &mut bindings,
             );
             for binding in bindings {
@@ -4412,6 +4481,7 @@ impl<'a> Checker<'a> {
                     stored,
                     field_places,
                     elem_places,
+                    sources,
                 } = binding;
                 if self.report {
                     self.local_types
@@ -4442,7 +4512,9 @@ impl<'a> Checker<'a> {
                         places,
                         stored,
                         field_places,
+                        field_sources: HashMap::new(),
                         elem_places,
+                        sources,
                         handle_param: false,
                         handle_origin,
                         handle_loaded: true,
@@ -4506,6 +4578,7 @@ impl<'a> Checker<'a> {
         stored: &[RegionId],
         field_places: &HashMap<String, Vec<RegionId>>,
         elem_places: &[RegionId],
+        sources: &[String],
         out: &mut Vec<PatternBinding>,
     ) {
         if self.report {
@@ -4528,6 +4601,7 @@ impl<'a> Checker<'a> {
                     stored: stored.to_vec(),
                     field_places: field_places.clone(),
                     elem_places: elem_places.to_vec(),
+                    sources: sources.to_vec(),
                 })
             }
             PatternKind::Variant { name, fields } => {
@@ -4543,7 +4617,7 @@ impl<'a> Checker<'a> {
                     } else if owners.is_empty() {
                         self.error(pattern.span, format!("unknown variant `.{name}`"));
                         for field in fields {
-                            self.bind_pattern(field, &Ty::Unknown, refs, &[], &[], field_places, &[], out);
+                            self.bind_pattern(field, &Ty::Unknown, refs, &[], &[], field_places, &[], sources, out);
                         }
                         return;
                     } else {
@@ -4552,7 +4626,7 @@ impl<'a> Checker<'a> {
                             format!("variant `.{name}` is ambiguous; annotate the value"),
                         );
                         for field in fields {
-                            self.bind_pattern(field, &Ty::Unknown, refs, &[], &[], field_places, &[], out);
+                            self.bind_pattern(field, &Ty::Unknown, refs, &[], &[], field_places, &[], sources, out);
                         }
                         return;
                     }
@@ -4560,7 +4634,7 @@ impl<'a> Checker<'a> {
                 let Some(variants) = variants else {
                     if matches!(self.whnf(&ty), Ty::Unknown) {
                         for field in fields {
-                            self.bind_pattern(field, &Ty::Unknown, refs, &[], &[], field_places, &[], out);
+                            self.bind_pattern(field, &Ty::Unknown, refs, &[], &[], field_places, &[], sources, out);
                         }
                     } else {
                         self.error(pattern.span, format!("cannot match `.{name}` on type {ty}"));
@@ -4602,6 +4676,7 @@ impl<'a> Checker<'a> {
                         &payload_stored,
                         field_places,
                         elem_places,
+                        sources,
                         out,
                     ),
                     _ => {}
@@ -5281,7 +5356,9 @@ impl<'a> Checker<'a> {
                     },
                     stored: Vec::new(),
                     field_places: HashMap::new(),
+                    field_sources: HashMap::new(),
                     elem_places: Vec::new(),
+                    sources: Vec::new(),
                     handle_param: false,
                     handle_origin,
                     handle_loaded: false,

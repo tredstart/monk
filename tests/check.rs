@@ -3815,3 +3815,42 @@ end
     );
     assert_ok(&base.replace("%s", "(attach v)"));
 }
+
+#[test]
+fn later_store_into_node_visible_through_existing_handle() {
+    let base = r#"
+type node =
+    name []u8
+    next (option node)
+    prev (option node)
+end
+
+main =
+  region long
+    mut m := (new node)
+    region mid
+      mut o := (new node)
+      mut x := (new node)
+      x.next = (.some o)
+      o.next = (.some m)
+      match x.next
+      .some a
+        match a.next
+        .some b
+          %s
+        .none
+          (puts "-")
+        end
+      .none
+        (puts "-")
+      end
+    end
+  end
+end
+"#;
+    assert_err(
+        &base.replace("%s", "b.prev = (.some x)"),
+        "outlive",
+    );
+    assert_ok(&base.replace("%s", ""));
+}
