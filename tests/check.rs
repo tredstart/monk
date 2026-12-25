@@ -3787,3 +3787,31 @@ end
 "#,
     );
 }
+
+#[test]
+fn rejects_unboxed_variant_callee_allocation_stored_into_parameter() {
+    let base = r#"
+type node =
+    name []u8
+    next (option node)
+    prev (option node)
+end
+
+--@ node void
+attach x =
+    mut n := (new node (.name "n"))
+    x.next = (.some n)
+end
+
+main =
+    mut v := (new node (.name "v"))
+    %s
+    (puts v.name)
+end
+"#;
+    assert_err(
+        &base.replace("%s", "region r\n        (attach v)\n    end"),
+        "outlive",
+    );
+    assert_ok(&base.replace("%s", "(attach v)"));
+}

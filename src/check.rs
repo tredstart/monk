@@ -3259,9 +3259,22 @@ impl<'a> Checker<'a> {
                 {
                     return true;
                 }
-                payload
-                    .iter()
-                    .any(|arg| self.callee_alloc_expr(arg, &Ty::Unknown))
+                let payload_ty = self
+                    .variants_of(&resolved)
+                    .and_then(|variants| {
+                        variants
+                            .into_iter()
+                            .find(|(variant, _)| variant == name)
+                            .and_then(|(_, payload)| payload)
+                    });
+                payload.iter().enumerate().any(|(index, arg)| {
+                    let ty = if index == 0 {
+                        payload_ty.clone().unwrap_or(Ty::Unknown)
+                    } else {
+                        Ty::Unknown
+                    };
+                    self.callee_alloc_expr(arg, &ty)
+                })
             }
             ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Slice { .. } => {
                 lvalue_root(expr)
