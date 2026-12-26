@@ -485,12 +485,12 @@ fn runs_slice_append_end_to_end() {
         "main.mk",
         r#"
 type holder =
-    items []i32
+    items [..]i32
 end
 
 --@ i32 i32 []i32
 build n step =
-    mut out := (new []i32 0)
+    mut out := (new [..]i32 0)
     mut i := 0
     while (< i n)
         (append out (* i step))
@@ -501,12 +501,12 @@ end
 
 main =
     xs := (build 7 10)
-    mut rows := (new [][]u8 0)
-    (append rows (new []u8 "abc"))
-    (append rows (new []u8 "de"))
+    mut rows := (new [..][..]u8 0)
+    (append rows (new [..]u8 "abc"))
+    (append rows (new [..]u8 "de"))
     (append rows[0] 'z')
     mut h := (new holder)
-    h.items = (new []i32 0)
+    h.items = (new [..]i32 0)
     (append h.items 4)
     (append h.items 5)
     ok := (and
@@ -554,6 +554,7 @@ power = [100 10 1]
 bytes = ['a' 'b' 'c']
 
 main =
+    --@ [..]i32
     mut xs := [1 2 3]
     xs[1] = 9
     (append xs 4)
@@ -996,5 +997,73 @@ end
         .unwrap();
     assert!(output.status.success());
     assert_eq!(String::from_utf8_lossy(&output.stdout), "-\n");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn runs_fixed_arrays_end_to_end() {
+    let dir = temp_dir("fixed-arrays");
+    write(
+        &dir,
+        "main.mk",
+        r#"
+--@ [4]i32
+nums = [10 20 30 40]
+
+--@ [3]u8
+letters = ['a' 'b' 'c']
+
+--@ [2][]u8
+words = ["hi" "yo"]
+
+--@ [4]i32
+blank = (new [4]i32)
+
+--@ [2]i32
+fresh = (new [2]i32 [7 8])
+
+--@ []i32 u64
+count slice =
+    (len slice)
+end
+
+main =
+    ok := (and
+        (= (len nums) 4)
+        (= nums[0] 10)
+        (= nums[3] 40)
+        (= (len nums[1:3]) 2)
+        (= nums[1:3][1] 30)
+        (= (count nums) 4)
+        (= (count (copy nums main)) 4)
+        (= (len letters) 3)
+        (= letters[1] 98)
+        (= (len words) 2)
+        (= (len words[1]) 2)
+        (= words[1][0] 121)
+        (= (len blank) 4)
+        (= blank[1] 0)
+        (= (len fresh) 2)
+        (= fresh[1] 8))
+    (puts letters)
+    if ok
+        (puts "fixed arrays ok")
+    else
+        (puts "fixed arrays bad")
+    end
+end
+"#,
+    );
+    let exe = env!("CARGO_BIN_EXE_monk");
+    run_checked(Command::new(exe).current_dir(&dir).arg("main.mk"));
+    let output = Command::new(dir.join("build/main"))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "abc\nfixed arrays ok\n"
+    );
     fs::remove_dir_all(&dir).unwrap();
 }

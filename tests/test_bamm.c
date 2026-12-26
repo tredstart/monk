@@ -72,6 +72,31 @@ static void trap_slice_bounds(void) {
     (void)bamm_slice_at(&s, 4, 2);
 }
 
+static void trap_bound_released(void) {
+    int32_t buf[2] = {1, 2};
+    bamm_handle h = bamm_handle_bind(buf, sizeof buf, 4);
+    bamm_handle_release(h);
+    (void)bamm_handle_size(h);
+}
+
+static void trap_bound_append(void) {
+    int32_t buf[2] = {1, 2};
+    bamm_handle h = bamm_handle_bind(buf, sizeof buf, 4);
+    bamm_slice s;
+    bamm_slice_all(h, sizeof(int32_t), &s);
+    int32_t next = 3;
+    bamm_slice out;
+    bamm_slice_append(&s, &next, sizeof next, 4, &out);
+}
+
+static void trap_bound_escape(void) {
+    int32_t buf[2] = {1, 2};
+    bamm_handle h = bamm_handle_bind(buf, sizeof buf, 4);
+    bamm_arena_id sub = bamm_subarena_open("bound-escape");
+    (void)sub;
+    (void)bamm_escape(h);
+}
+
 static void expect_trap(void (*fn)(void), const char *name) {
     fflush(NULL);
     pid_t pid = fork();
@@ -801,6 +826,52 @@ static void test_table_find(void) {
     check_clean("table_find");
 }
 
+static void test_bound_handles(void) {
+    int32_t buf[4] = {1, 2, 3, 4};
+    bamm_handle h = bamm_handle_bind(buf, sizeof buf, 4);
+    CHECK(h != BAMM_HANDLE_NONE);
+    CHECK(bamm_handle_is_alive(h));
+    CHECK(bamm_handle_size(h) == sizeof buf);
+    int32_t got = 0;
+    bamm_handle_read(h, 2 * sizeof(int32_t), &got, sizeof got);
+    CHECK(got == 3);
+    int32_t next = 42;
+    bamm_handle_write(h, sizeof(int32_t), &next, sizeof next);
+    CHECK(buf[1] == 42);
+    CHECK(bamm_handle_at(h, 0, sizeof buf) == buf);
+
+    bamm_slice s;
+    bamm_slice_all(h, sizeof(int32_t), &s);
+    CHECK(bamm_slice_len(&s) == 4);
+    int32_t *e0 = bamm_slice_at(&s, sizeof(int32_t), 0);
+    CHECK(e0 && *e0 == 1);
+    *e0 = 7;
+    CHECK(buf[0] == 7);
+
+    bamm_arena_id a = bamm_arena_open("bound-copy");
+    bamm_handle c = bamm_copy(h, a);
+    int32_t cv = 0;
+    bamm_handle_read(c, 0, &cv, sizeof cv);
+    CHECK(cv == 7);
+    bamm_handle cl = bamm_clone(h, a);
+    cv = 0;
+    bamm_handle_read(cl, 0, &cv, sizeof cv);
+    CHECK(cv == 7);
+    bamm_invalidate(c);
+    bamm_invalidate(cl);
+    bamm_arena_close(a);
+
+    bamm_handle_release(h);
+    CHECK(!bamm_handle_is_alive(h));
+
+    bamm_handle h2 = bamm_handle_bind(buf, sizeof buf, 4);
+    CHECK(h2 != h);
+    CHECK(bamm_handle_is_alive(h2));
+    bamm_handle_release(h2);
+    CHECK(!bamm_handle_is_alive(h2));
+    check_clean("bound_handles");
+}
+
 static void test_puts(void) {
     int fds[2];
     CHECK(pipe(fds) == 0);
@@ -889,6 +960,7 @@ int main(int argc, char **argv) {
     test_slice_append();
     test_table_find();
     test_escape_slice_storage();
+    test_bound_handles();
     test_puts();
     test_leak_tools();
 
@@ -899,8 +971,15 @@ int main(int argc, char **argv) {
     expect_trap(trap_deep_owning, "deep owning");
     expect_trap(trap_escape_outside, "escape outside subarena");
     expect_trap(trap_slice_bounds, "slice bounds");
+    expect_trap(trap_bound_released, "bound released");
+    expect_trap(trap_bound_append, "bound append");
+    expect_trap(trap_bound_escape, "bound escape");
 
     check_clean("before shutdown");
+    int32_t live_bound_buf[2] = {5, 6};
+    bamm_handle live_bound =
+        bamm_handle_bind(live_bound_buf, sizeof live_bound_buf, 4);
+    CHECK(bamm_handle_is_alive(live_bound));
     int clean = bamm_shutdown();
     CHECK(clean == 1);
 

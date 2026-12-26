@@ -81,6 +81,14 @@ impl QTy {
     }
 }
 
+pub(crate) fn is_slice_like(ty: &Ty) -> bool {
+    matches!(ty, Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..))
+}
+
+fn array_backing_sym(name: &str) -> String {
+    format!("$monk_arr_{}", escape_ident(name))
+}
+
 fn scalar_qty(ty: &Ty) -> Option<QTy> {
     match ty {
         Ty::Bool | Ty::IntLit => Some(QTy::W),
@@ -123,6 +131,8 @@ fn type_key(ty: &Ty) -> String {
         Ty::Float(f) => format!("f{:?}", f),
         Ty::Ptr => "ptr".to_string(),
         Ty::Slice(t) => format!("s_{}", type_key(t)),
+        Ty::Growable(t) => format!("g_{}", type_key(t)),
+        Ty::Array(len, t) => format!("a{}_{}", len, type_key(t)),
         Ty::Option(t) => format!("o_{}", type_key(t)),
         Ty::Result(a, b) => format!("r_{}_{}", type_key(a), type_key(b)),
         Ty::Named(n, args) if args.is_empty() => format!("n_{}", escape_ident(n)),
@@ -171,6 +181,10 @@ fn substitute(ty: &Ty, params: &HashMap<String, Ty>, generics: &HashMap<u32, Ty>
             .map(|t| substitute(t, params, generics))
             .unwrap_or_else(|| ty.clone()),
         Ty::Slice(item) => Ty::Slice(Box::new(substitute(item, params, generics))),
+        Ty::Growable(item) => Ty::Growable(Box::new(substitute(item, params, generics))),
+        Ty::Array(len, item) => {
+            Ty::Array(*len, Box::new(substitute(item, params, generics)))
+        }
         Ty::Option(item) => Ty::Option(Box::new(substitute(item, params, generics))),
         Ty::Result(ok, err) => Ty::Result(
             Box::new(substitute(ok, params, generics)),
@@ -206,6 +220,8 @@ impl TypeSubst {
         match t {
             Ty::IntLit => Ty::Int(Int::I32),
             Ty::Slice(item) => Ty::Slice(Box::new(self.resolve(&item))),
+            Ty::Growable(item) => Ty::Growable(Box::new(self.resolve(&item))),
+            Ty::Array(len, item) => Ty::Array(len, Box::new(self.resolve(&item))),
             Ty::Option(item) => Ty::Option(Box::new(self.resolve(&item))),
             Ty::Result(ok, err) => {
                 Ty::Result(Box::new(self.resolve(&ok)), Box::new(self.resolve(&err)))
@@ -707,6 +723,16 @@ impl<'a> Lowerer<'a> {
                 "data {sym} = align {align} {{ z {} }}\n",
                 lay.size.max(1)
             ));
+            if let Ty::Array(len, elem) = ty {
+                let elem_lay = self.value_layout(elem);
+                let elem_size = elem_lay.size.max(1);
+                let bytes = len.saturating_mul(elem_size).max(1);
+                let array_align = elem_lay.align.max(1);
+                text.push_str(&format!(
+                    "data {} = align {array_align} {{ z {bytes} }}\n",
+                    array_backing_sym(name)
+                ));
+            }
         }
         text.push('\n');
         for out in &self.outputs {
@@ -779,7 +805,7 @@ impl<'a> Lowerer<'a> {
             return lay;
         }
         match ty {
-            Ty::Slice(_) => Layout { size: 24, align: 8 },
+            Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..) => Layout { size: 24, align: 8 },
             Ty::Fn(..) | Ty::Closure(..) => Layout { size: 8, align: 8 },
             Ty::Named(..) | Ty::Option(_) | Ty::Result(..) => Layout { size: 8, align: 8 },
             Ty::Void => Layout { size: 0, align: 1 },
@@ -1024,7 +1050,7 @@ fn sig_has_unresolved(sig: &FnSig) -> bool {
     fn unresolved(ty: &Ty) -> bool {
         match ty {
             Ty::Unknown | Ty::Param(_) | Ty::Generic(_) | Ty::Infer(_) => true,
-            Ty::Slice(t) | Ty::Option(t) => unresolved(t),
+            Ty::Slice(t) | Ty::Growable(t) | Ty::Array(_, t) | Ty::Option(t) => unresolved(t),
             Ty::Result(a, b) => unresolved(a) || unresolved(b),
             Ty::Named(_, args) => args.iter().any(unresolved),
             Ty::Fn(ps, r) | Ty::Closure(ps, r) => ps.iter().any(unresolved) || unresolved(r),

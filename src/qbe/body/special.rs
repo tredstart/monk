@@ -91,7 +91,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
         }
         let mut call_args = Vec::new();
-        let out_slot = if matches!(info.ret, Ty::Slice(_)) {
+        let out_slot = if is_slice_like(&info.ret) {
             let slot = self.alloc_slot(24);
             call_args.push(format!("l {slot}"));
             Some(slot)
@@ -134,7 +134,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 return Err(format!("{other} is not a callable function value"));
             }
         };
-        let out_slot = if matches!(info.ret, Ty::Slice(_)) {
+        let out_slot = if is_slice_like(&info.ret) {
             let slot = self.alloc_slot(24);
             call_args.push(format!("l {slot}"));
             Some(slot)
@@ -170,7 +170,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     }
 
     fn call_ret_qty(&self, ty: &Ty) -> Option<QTy> {
-        if matches!(ty, Ty::Void) || matches!(ty, Ty::Slice(_)) {
+        if matches!(ty, Ty::Void) || is_slice_like(ty) {
             None
         } else if let Some(q) = scalar_qty(ty) {
             Some(q)
@@ -188,7 +188,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         if matches!(ret_ty, Ty::Void) {
             return Ok(Val::Void);
         }
-        if matches!(ret_ty, Ty::Slice(_)) {
+        if is_slice_like(ret_ty) {
             let slot = out_slot.ok_or_else(|| "missing slice return slot".to_string())?;
             return Ok(Val::Slice(slot));
         }
@@ -259,12 +259,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             return Err("`new` needs a type".to_string());
         }
         let ty = self.expr_ty(expr.span)?;
+        let target = self.target_id();
+        if let Ty::Array(len, item) = &ty {
+            return self.lower_new_array(*len, item.as_ref(), args, &target);
+        }
         if args.len() == 1 {
-            let target = self.target_id();
             let mut active = HashSet::new();
             return self.blank_value(&ty, &target, &mut active);
         }
-        let target = self.target_id();
         if matches!(ty, Ty::Bool | Ty::Int(_) | Ty::IntLit | Ty::Float(_)) {
             if args.len() != 2 {
                 return Err("`new` scalar initializer takes one value".to_string());
@@ -273,7 +275,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let actual = self.expr_ty(args[1].span)?;
             return self.coerce_to(val, &actual, &ty);
         }
-        let Ty::Slice(item) = &ty else {
+        let (Ty::Slice(item) | Ty::Growable(item)) = &ty else {
             return self.lower_new_aggregate(&ty, args, &target);
         };
         if args.len() != 2 {
@@ -329,6 +331,79 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let offset = self.b.temp();
             self.b.emit(format!("{offset} =l mul {i}, {elem_size}"));
             self.write_to_handle_at(&storage, &offset, &elem_ty, &val)?;
+            let next = self.b.temp();
+            self.b.emit(format!("{next} =l add {i}, 1"));
+            let i_ptr = self.ptr_reg(&i_slot);
+            self.b.emit(format!("storel {next}, {i_ptr}"));
+            self.b.jump(&loop_lbl);
+            self.b.start_label(&done_lbl);
+        }
+        Ok(Val::Slice(out))
+    }
+
+    fn lower_new_array(
+        &mut self,
+        len: u64,
+        elem_ty: &Ty,
+        args: &[Expr],
+        target: &str,
+    ) -> Result<Val, String> {
+        if args.len() == 1 {
+            return self.blank_array_value(len, elem_ty, target);
+        }
+        if args.len() != 2 {
+            return Err("`new` fixed array initializer takes one list".to_string());
+        }
+        if let ExprKind::List(values) = &args[1].kind {
+            return self.lower_slice_literal(values, elem_ty, target);
+        }
+        Err("`new` fixed array initializer must be a list".to_string())
+    }
+
+    fn blank_array_value(
+        &mut self,
+        len: u64,
+        elem_ty: &Ty,
+        target: &str,
+    ) -> Result<Val, String> {
+        let elem_lay = self.md.value_layout(elem_ty);
+        let elem_size = elem_lay.size.max(1);
+        let align = elem_lay.align.max(1);
+        let bytes = len.saturating_mul(elem_size);
+        let storage = self.call_l(
+            "$bamm_alloc_in",
+            &[
+                format!("l {target}"),
+                format!("l {bytes}"),
+                format!("l {align}"),
+            ],
+        );
+        let out = self.alloc_slot(24);
+        self.call_void(
+            "$bamm_slice_all",
+            &[
+                format!("l {storage}"),
+                format!("l {elem_size}"),
+                format!("l {out}"),
+            ],
+        );
+        if self.needs_blank_init(elem_ty) {
+            let i_slot = self.alloc_slot(8);
+            self.b.emit(format!("storel 0, {i_slot}"));
+            let loop_lbl = self.b.label("array_blank_loop");
+            let body_lbl = self.b.label("array_blank_body");
+            let done_lbl = self.b.label("array_blank_done");
+            self.b.start_label(&loop_lbl);
+            let i = self.load_raw_l(&i_slot, 0);
+            let more = self.b.temp();
+            self.b.emit(format!("{more} =w csltl {i}, {len}"));
+            self.b.branch(&more, &body_lbl, &done_lbl);
+            self.b.start_label(&body_lbl);
+            let mut active = HashSet::new();
+            let val = self.blank_value(elem_ty, target, &mut active)?;
+            let offset = self.b.temp();
+            self.b.emit(format!("{offset} =l mul {i}, {elem_size}"));
+            self.write_to_handle_at(&storage, &offset, elem_ty, &val)?;
             let next = self.b.temp();
             self.b.emit(format!("{next} =l add {i}, 1"));
             let i_ptr = self.ptr_reg(&i_slot);
@@ -488,7 +563,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
 
     fn needs_blank_init(&self, ty: &Ty) -> bool {
         match ty {
-            Ty::Slice(_) | Ty::Option(_) | Ty::Result(..) => true,
+            Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..) | Ty::Option(_) | Ty::Result(..) => {
+                true
+            }
             Ty::Named(..) => self.md.agg_info(ty).is_some(),
             _ => false,
         }
@@ -558,7 +635,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             return Ok(Val::Long(handle));
         }
         match ty {
-            Ty::Slice(item) => {
+            Ty::Slice(item) | Ty::Growable(item) => {
                 let item_layout = self.md.value_layout(item);
                 let elem_size = item_layout.size.max(1);
                 let align = item_layout.align.max(1);
@@ -581,6 +658,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 );
                 Ok(Val::Slice(slot))
             }
+            Ty::Array(len, item) => self.blank_array_value(*len, item, target),
             Ty::Bool | Ty::Int(_) | Ty::IntLit => Ok(Val::Word("0".to_string())),
             Ty::Float(crate::check::Float::F32) => Ok(Val::Single("s_0".to_string())),
             Ty::Float(crate::check::Float::F64) => Ok(Val::Double("d_0".to_string())),
@@ -621,7 +699,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let src = self.lower_expr(&args[0])?;
         let raw_dest = self.region_arg(&args[1])?;
         let dest = self.movement_dest(&args[1], raw_dest)?;
-        if matches!(src_ty, Ty::Slice(_)) {
+        if is_slice_like(&src_ty) {
             let slot = self.alloc_slot(24);
             match &src {
                 Val::Slice(ptr) => self.copy_slice_bytes(&slot, 0, ptr, 0),
@@ -651,7 +729,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let src = self.lower_expr(&args[0])?;
         let raw_dest = self.region_arg(&args[1])?;
         let dest = self.movement_dest(&args[1], raw_dest)?;
-        if matches!(src_ty, Ty::Slice(_)) {
+        if is_slice_like(&src_ty) {
             let symbol = self.md.ensure_clone_slice(&src_ty);
             let src_ptr = match &src {
                 Val::Slice(ptr) => self.ptr_reg(ptr),
@@ -697,7 +775,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let src = self.lower_expr(&args[0])?;
         let raw_dest = self.region_arg(&args[1])?;
         let dest = self.movement_dest(&args[1], raw_dest)?;
-        if matches!(src_ty, Ty::Slice(_)) {
+        if is_slice_like(&src_ty) {
             let src_ptr = match &src {
                 Val::Slice(ptr) => self.ptr_reg(ptr),
                 _ => return Err("expected slice value for transmute".to_string()),
@@ -741,7 +819,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let src = self.lower_expr(&args[0])?;
         let raw_dest = self.region_arg(&args[1])?;
         let dest = self.movement_dest(&args[1], raw_dest)?;
-        if matches!(src_ty, Ty::Slice(_)) {
+        if is_slice_like(&src_ty) {
             let symbol = self.md.ensure_clone_slice(&src_ty);
             let src_ptr = match &src {
                 Val::Slice(ptr) => self.ptr_reg(ptr),
@@ -812,7 +890,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         let src_ty = self.expr_ty(args[0].span)?;
         let src = self.lower_expr(&args[0])?;
-        if matches!(src_ty, Ty::Slice(_)) {
+        if is_slice_like(&src_ty) {
             let ptr = match &src {
                 Val::Slice(ptr) => self.ptr_reg(ptr),
                 _ => return Err("expected slice value for invalidate".to_string()),
@@ -837,7 +915,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         let src_ty = self.expr_ty(args[0].span)?;
         let src = self.lower_expr(&args[0])?;
-        let result = if matches!(src_ty, Ty::Slice(_)) {
+        let result = if is_slice_like(&src_ty) {
             let slice_ptr = match &src {
                 Val::Slice(ptr) => self.ptr_reg(ptr),
                 _ => return Err("expected slice value for `escape`".to_string()),
@@ -890,12 +968,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             return Err("`map` takes a function and a slice".to_string());
         }
         let result_ty = self.expr_ty(expr.span)?;
-        let Ty::Slice(out_item) = result_ty else {
+        let (Ty::Slice(out_item) | Ty::Growable(out_item)) = result_ty else {
             return Err("`map` must return a slice".to_string());
         };
         let out_elem = *out_item;
         let slice_ty = self.expr_ty(args[1].span)?;
-        let Ty::Slice(elem_ty) = slice_ty else {
+        let (Ty::Slice(elem_ty) | Ty::Growable(elem_ty)) = slice_ty else {
             return Err("`map` needs a slice".to_string());
         };
         let elem_ty = *elem_ty;
@@ -970,7 +1048,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         if let Some(env) = &env {
             call_args.push(format!("env {env}"));
         }
-        let ret_out_slot = if matches!(out_elem, Ty::Slice(_)) {
+        let ret_out_slot = if is_slice_like(&out_elem) {
             let slot = self.alloc_slot(24);
             call_args.push(format!("l {slot}"));
             Some(slot)
@@ -1126,8 +1204,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         let target = &args[0];
         let slice_ty = self.expr_ty(target.span)?;
-        let Ty::Slice(item_ty) = slice_ty.clone() else {
-            return Err("`append` needs a slice".to_string());
+        let Ty::Growable(item_ty) = slice_ty.clone() else {
+            return Err(format!("`append` needs a growable slice, found {slice_ty}"));
         };
         let elem_ty = *item_ty;
 
@@ -1176,7 +1254,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
             ExprKind::Index { target: base, index } => {
                 let base_ty = self.expr_ty(base.span)?;
-                let Ty::Slice(outer_item) = base_ty else {
+                let (Ty::Slice(outer_item) | Ty::Growable(outer_item)) = base_ty else {
                     return Err(format!("cannot index {base_ty}"));
                 };
                 let outer_elem = *outer_item;

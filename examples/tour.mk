@@ -339,11 +339,11 @@ middle-bytes bytes =
   bytes[1:3]
 end
 
-// append mutates a mutable slice lvalue in place, reusing spare capacity or
-// growing it.
+// append mutates a mutable growable slice lvalue in place, reusing spare
+// capacity or growing it.
 --@ i32 []i32
 append-numbers count =
-  mut numbers := (new []i32 0)
+  mut numbers := (new [..]i32 0)
   mut i := 0
   while (< i count)
     (append numbers (* i 10))

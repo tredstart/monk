@@ -92,6 +92,8 @@ pub struct TypeExpr {
 pub enum TypeExprKind {
     Name(String),
     Slice(Box<TypeExpr>),
+    Growable(Box<TypeExpr>),
+    Fixed { len: u64, elem: Box<TypeExpr> },
     Apply { name: String, args: Vec<TypeExpr> },
 }
 

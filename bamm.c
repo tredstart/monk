@@ -13,7 +13,8 @@ char **bamm_argv = NULL;
 
 enum {
     BAMM_KIND_RAW = 0,
-    BAMM_KIND_OWNER = 1
+    BAMM_KIND_OWNER = 1,
+    BAMM_KIND_BOUND = 2
 };
 
 enum {
@@ -722,6 +723,10 @@ int bamm_shutdown(void) {
         bamm_arena *a = g.arena_slots[i].arena;
         if (a) arena_destroy(a);
     }
+    for (uint32_t i = 1; i < g.handle_high; i++) {
+        if (g.handles[i].alive && g.handles[i].kind == BAMM_KIND_BOUND)
+            handle_release_index(i);
+    }
     if (g.contexts)
         sys_free(g.contexts, checked_mul(g.context_cap, sizeof(bamm_context)));
     BAMM_ASSERT(g.live_handles == 0, "handles left after shutdown");
@@ -864,6 +869,33 @@ bamm_handle bamm_alloc_owner_in(bamm_arena_id dest, size_t size, size_t align) {
     return alloc_owner_in(a, size, align, BAMM_KIND_OWNER);
 }
 
+bamm_handle bamm_handle_bind(void *ptr, size_t size, size_t align) {
+    require_init();
+    if (!ptr) bamm_panic("handle_bind: null pointer");
+    align = check_align(align);
+    uint32_t idx;
+    bamm_handle_entry *e = handle_new_slot(&idx);
+    e->alive = 1;
+    e->kind = BAMM_KIND_BOUND;
+    e->order = ++g.next_order;
+    e->arena = NULL;
+    e->storage = NULL;
+    e->base = ptr;
+    e->size = size;
+    e->align = align;
+    g.live_handles++;
+    g.live_handle_bytes += size;
+    return handle_pack(idx, e->generation);
+}
+
+void bamm_handle_release(bamm_handle h) {
+    require_init();
+    bamm_handle_entry *e = entry_required(h, "handle_release");
+    if (e->kind != BAMM_KIND_BOUND)
+        bamm_panic("handle_release: not a bound handle");
+    handle_release_index(handle_index(h));
+}
+
 int bamm_handle_is_alive(bamm_handle h) {
     if (!g.initialized) return 0;
     return entry_of(h) ? 1 : 0;
@@ -914,7 +946,8 @@ static bamm_arena *movement_dest(bamm_handle src, bamm_arena_id dest,
 bamm_handle bamm_copy(bamm_handle src, bamm_arena_id dest) {
     require_init();
     bamm_handle_entry *se = entry_required(src, "copy");
-    if (se->storage != NULL || se->kind != BAMM_KIND_RAW)
+    if (se->storage != NULL ||
+        (se->kind != BAMM_KIND_RAW && se->kind != BAMM_KIND_BOUND))
         bamm_panic("copy: owning value; use clone");
     bamm_arena *a = arena_required(dest, "copy");
     size_t size = se->size;
@@ -934,7 +967,7 @@ bamm_handle bamm_transmute(bamm_handle src, bamm_arena_id dest) {
     bamm_handle_entry *se = entry_required(src, "transmute");
     size_t size = se->size;
     size_t align = se->align;
-    int kind = se->kind;
+    int kind = se->kind == BAMM_KIND_BOUND ? BAMM_KIND_RAW : se->kind;
     bamm_arena *storage = se->storage;
     uint32_t old_idx = handle_index(src);
     bamm_handle out = alloc_entry_in(a, size, align, kind);
@@ -955,7 +988,7 @@ bamm_handle bamm_clone(bamm_handle src, bamm_arena_id dest) {
     require_init();
     bamm_arena *a = movement_dest(src, dest, "clone");
     bamm_handle_entry *se = entry_required(src, "clone");
-    if (se->kind == BAMM_KIND_RAW) {
+    if (se->kind == BAMM_KIND_RAW || se->kind == BAMM_KIND_BOUND) {
         size_t size = se->size;
         size_t align = se->align;
         bamm_handle out = alloc_entry_in(a, size, align, BAMM_KIND_RAW);
@@ -973,7 +1006,8 @@ bamm_handle bamm_transmute_deep(bamm_handle src, bamm_arena_id dest) {
     require_init();
     (void)movement_dest(src, dest, "transmute/deep");
     bamm_handle_entry *se = entry_required(src, "transmute/deep");
-    if (se->kind == BAMM_KIND_RAW) return bamm_transmute(src, dest);
+    if (se->kind == BAMM_KIND_RAW || se->kind == BAMM_KIND_BOUND)
+        return bamm_transmute(src, dest);
     bamm_panic("transmute/deep: user owning type must be lowered by the compiler");
 }
 
@@ -1090,6 +1124,8 @@ void bamm_invalidate(bamm_handle h) {
 bamm_handle bamm_escape(bamm_handle value) {
     require_init();
     bamm_handle_entry *se = entry_required(value, "escape");
+    if (se->kind == BAMM_KIND_BOUND)
+        bamm_panic("escape: value is not allocated in an arena");
     bamm_context *top = context_top();
     if (!top || top->kind != BAMM_CTX_SUBARENA)
         bamm_panic("escape: not inside a subarena");
@@ -1219,6 +1255,8 @@ void bamm_slice_append(const bamm_slice *s, const void *value,
     if (s->len == SIZE_MAX) bamm_panic("slice_append: length overflow");
     size_t new_len = s->len + 1;
     bamm_handle_entry *se = entry_required(s->storage, "slice_append");
+    if (se->kind == BAMM_KIND_BOUND || se->arena == NULL)
+        bamm_panic("slice_append: cannot append to a bound handle");
     bamm_arena *a = se->arena;
     size_t capacity = se->size / elem_size;
     if (s->offset == 0 && new_len <= capacity) {

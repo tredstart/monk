@@ -36,8 +36,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 Err("named fields are only valid as a `new` initializer".to_string())
             }
             ExprKind::List(values) => {
-                let Ty::Slice(item) = &ty else {
-                    return Err("slice literal needs a slice type".to_string());
+                let (Ty::Slice(item) | Ty::Growable(item) | Ty::Array(_, item)) = &ty else {
+                    return Err("list literal needs a slice or array type".to_string());
                 };
                 let target = self.target_id();
                 self.lower_slice_literal(values, item.as_ref(), &target)
@@ -140,7 +140,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             return self.lower_table_index(target, index);
         }
         let elem_ty = match target_ty {
-            Ty::Slice(item) => *item,
+            Ty::Slice(item) | Ty::Growable(item) | Ty::Array(_, item) => *item,
             other => return Err(format!("cannot index {other}")),
         };
         let slice_val = self.lower_expr(target)?;
@@ -182,7 +182,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         };
         let key_lay = self.md.value_layout(&key_ty);
         let key_size = key_lay.size.max(1);
-        let (key_ptr, key_kind) = if matches!(key_ty, Ty::Slice(_)) {
+        let (key_ptr, key_kind) = if is_slice_like(&key_ty) {
             match &key_val {
                 Val::Slice(p) => (self.ptr_reg(p), 1),
                 _ => return Err("expected slice table key".to_string()),

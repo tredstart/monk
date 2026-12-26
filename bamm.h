@@ -100,6 +100,11 @@ bamm_handle bamm_alloc(size_t size, size_t align);
 // Allocate an owning header in the current target plus tied storage arena.
 bamm_handle bamm_alloc_owner(size_t size, size_t align);
 
+// Bind existing memory (such as a fixed array or static data) to a new
+// non-owning handle entry. Release frees only the handle slot.
+bamm_handle bamm_handle_bind(void *ptr, size_t size, size_t align);
+void bamm_handle_release(bamm_handle h);
+
 // Explicit destinations used by movement lowering and generated clone code.
 bamm_handle bamm_alloc_in(bamm_arena_id dest, size_t size, size_t align);
 bamm_handle bamm_alloc_owner_in(bamm_arena_id dest, size_t size, size_t align);

@@ -506,6 +506,13 @@ impl Qualifier {
             TypeExprKind::Slice(inner) => {
                 TypeExprKind::Slice(Box::new(self.rewrite_type(*inner)))
             }
+            TypeExprKind::Growable(inner) => {
+                TypeExprKind::Growable(Box::new(self.rewrite_type(*inner)))
+            }
+            TypeExprKind::Fixed { len, elem } => TypeExprKind::Fixed {
+                len,
+                elem: Box::new(self.rewrite_type(*elem)),
+            },
             TypeExprKind::Apply { name, args } => TypeExprKind::Apply {
                 name: self.qualify_type(&name),
                 args: args
@@ -757,6 +764,8 @@ fn shift_type(ty: &mut TypeExpr, base: usize) {
     match &mut ty.kind {
         TypeExprKind::Name(_) => {}
         TypeExprKind::Slice(inner) => shift_type(inner, base),
+        TypeExprKind::Growable(inner) => shift_type(inner, base),
+        TypeExprKind::Fixed { elem, .. } => shift_type(elem, base),
         TypeExprKind::Apply { args, .. } => {
             for arg in args {
                 shift_type(arg, base);

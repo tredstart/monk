@@ -43,11 +43,16 @@ extern c-rename from to = "rename"
 
 --@ []u8 []u8 []u8
 append-bytes left right =
-  mut out := left
+  mut out := (new [..]u8 0)
   mut i := 0
-  while (< i (len right))
-    (append out right[i])
+  while (< i (len left))
+    (append out left[i])
     i = (+ i 1)
+  end
+  mut j := 0
+  while (< j (len right))
+    (append out right[j])
+    j = (+ j 1)
   end
   out
 end
@@ -55,7 +60,7 @@ end
 --@ i32 (result []u8 fs-error)
 read-all-fd fd =
   input := (cstr (new []u8 4096))
-  mut out := (new []u8)
+  mut out := (new [..]u8 0)
   mut running := true
   mut failed := false
   while running

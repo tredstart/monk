@@ -47,6 +47,8 @@ pub enum Ty {
     Float(Float),
     Ptr,
     Slice(Box<Ty>),
+    Growable(Box<Ty>),
+    Array(u64, Box<Ty>),
     Option(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
     Named(String, Vec<Ty>),
@@ -105,6 +107,8 @@ impl fmt::Display for Ty {
             Ty::Float(Float::F64) => write!(f, "f64"),
             Ty::Ptr => write!(f, "ptr"),
             Ty::Slice(item) => write!(f, "[]{item}"),
+            Ty::Growable(item) => write!(f, "[..]{item}"),
+            Ty::Array(len, item) => write!(f, "[{len}]{item}"),
             Ty::Option(item) => write!(f, "(option {item})"),
             Ty::Result(ok, err) => write!(f, "(result {ok} {err})"),
             Ty::Named(name, args) if args.is_empty() => write!(f, "{name}"),
@@ -216,7 +220,8 @@ impl Infer {
     fn occurs(&self, id: u32, ty: &Ty) -> bool {
         match self.whnf(ty) {
             Ty::Infer(other) => other == id,
-            Ty::Slice(item) | Ty::Option(item) => self.occurs(id, &item),
+            Ty::Slice(item) | Ty::Growable(item) | Ty::Option(item) => self.occurs(id, &item),
+            Ty::Array(_, item) => self.occurs(id, &item),
             Ty::Result(ok, err) => self.occurs(id, &ok) || self.occurs(id, &err),
             Ty::Named(_, args) => args.iter().any(|arg| self.occurs(id, arg)),
             Ty::Fn(params, ret) | Ty::Closure(params, ret) => {
@@ -248,6 +253,8 @@ impl Infer {
         let ty = self.whnf(ty);
         match &ty {
             Ty::Slice(item) => Ty::Slice(Box::new(self.resolve(item))),
+            Ty::Growable(item) => Ty::Growable(Box::new(self.resolve(item))),
+            Ty::Array(len, item) => Ty::Array(*len, Box::new(self.resolve(item))),
             Ty::Option(item) => Ty::Option(Box::new(self.resolve(item))),
             Ty::Result(ok, err) => {
                 Ty::Result(Box::new(self.resolve(ok)), Box::new(self.resolve(err)))
@@ -426,6 +433,7 @@ struct Checker<'a> {
     ffi_modules: HashSet<String>,
     current_module: String,
     allow_ptr: bool,
+    allow_fixed_array: bool,
     modules: HashMap<String, String>,
     scopes: Vec<HashMap<String, Var>>,
     errors: Vec<Error>,
@@ -501,6 +509,7 @@ impl<'a> Checker<'a> {
             ffi_modules: HashSet::new(),
             current_module: "$entry".to_string(),
             allow_ptr: false,
+            allow_fixed_array: false,
             modules: HashMap::new(),
             scopes: Vec::new(),
             errors: Vec::new(),
@@ -587,6 +596,10 @@ impl<'a> Checker<'a> {
             (Ty::IntLit, Ty::Float(_)) | (Ty::Float(_), Ty::IntLit) => true,
             (Ty::Float(left), Ty::Float(right)) => left == right,
             (Ty::Slice(left), Ty::Slice(right)) => self.unify_types(left, right),
+            (Ty::Growable(left), Ty::Growable(right)) => self.unify_types(left, right),
+            (Ty::Array(left_len, left), Ty::Array(right_len, right)) => {
+                left_len == right_len && self.unify_types(left, right)
+            }
             (Ty::Option(left), Ty::Option(right)) => self.unify_types(left, right),
             (Ty::Result(ok, err), Ty::Result(ok2, err2)) => {
                 self.unify_types(ok, ok2) && self.unify_types(err, err2)
@@ -622,6 +635,10 @@ impl<'a> Checker<'a> {
                 fresh
             }
             Ty::Slice(item) => Ty::Slice(Box::new(self.instantiate_generic(&item, map))),
+            Ty::Growable(item) => Ty::Growable(Box::new(self.instantiate_generic(&item, map))),
+            Ty::Array(len, item) => {
+                Ty::Array(len, Box::new(self.instantiate_generic(&item, map)))
+            }
             Ty::Option(item) => Ty::Option(Box::new(self.instantiate_generic(&item, map))),
             Ty::Result(ok, err) => Ty::Result(
                 Box::new(self.instantiate_generic(&ok, map)),
@@ -1041,7 +1058,7 @@ impl<'a> Checker<'a> {
                 }
             }
             Ty::Result(ok, _) => self.zero_value_cycles(ok, active),
-            Ty::Option(_) | Ty::Slice(_) => false,
+            Ty::Option(_) | Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..) => false,
             _ => false,
         }
     }
@@ -1049,12 +1066,47 @@ impl<'a> Checker<'a> {
     fn resolve_type(&mut self, te: &TypeExpr, params: &[String]) -> Ty {
         match &te.kind {
             TypeExprKind::Name(name) => self.resolve_named_type(name, te.span, params),
-            TypeExprKind::Slice(inner) => Ty::Slice(Box::new(self.resolve_type(inner, params))),
+            TypeExprKind::Slice(inner) => {
+                let saved = self.allow_fixed_array;
+                self.allow_fixed_array = false;
+                let inner = self.resolve_type(inner, params);
+                self.allow_fixed_array = saved;
+                Ty::Slice(Box::new(inner))
+            }
+            TypeExprKind::Growable(inner) => {
+                let saved = self.allow_fixed_array;
+                self.allow_fixed_array = false;
+                let inner = self.resolve_type(inner, params);
+                self.allow_fixed_array = saved;
+                Ty::Growable(Box::new(inner))
+            }
+            TypeExprKind::Fixed { len, elem } => {
+                if !self.allow_fixed_array {
+                    self.error(
+                        te.span,
+                        format!(
+                            "fixed array type `[{len}]...` is only allowed as a top-level value type"
+                        ),
+                    );
+                    return Ty::Unknown;
+                }
+                let saved = self.allow_fixed_array;
+                self.allow_fixed_array = false;
+                let elem = self.resolve_type(elem, params);
+                self.allow_fixed_array = saved;
+                if matches!(self.resolved(&elem), Ty::Void) {
+                    self.error(te.span, "fixed array element type cannot be void");
+                }
+                Ty::Array(*len, Box::new(elem))
+            }
             TypeExprKind::Apply { name, args } => {
+                let saved = self.allow_fixed_array;
+                self.allow_fixed_array = false;
                 let mut out = Vec::new();
                 for arg in args {
                     out.push(self.resolve_type(arg, params));
                 }
+                self.allow_fixed_array = saved;
                 self.resolve_apply(name, out, te.span, params)
             }
         }
@@ -1309,6 +1361,8 @@ impl<'a> Checker<'a> {
             | Ty::Generic(_)
             | Ty::Infer(_)
             | Ty::Slice(_)
+            | Ty::Growable(_)
+            | Ty::Array(..)
             | Ty::Option(_)
             | Ty::Result(..)
             | Ty::Fn(..)
@@ -1381,6 +1435,7 @@ impl<'a> Checker<'a> {
                 self.clear_typed();
             }
             self.declared_regions = self.item_declared.get(index).cloned().unwrap_or_default();
+            self.allow_fixed_array = true;
             let expected = if item.annotations.is_empty() {
                 Ty::Unknown
             } else if item.annotations.len() == 1 {
@@ -1397,6 +1452,7 @@ impl<'a> Checker<'a> {
             self.early_returns.clear();
             let ty = self.expr(&value, &expected);
             self.typed_handle_value(&value, &expected);
+            self.allow_fixed_array = false;
             let ty = if matches!(self.whnf(&expected), Ty::Unknown) {
                 ty
             } else {
@@ -1576,14 +1632,15 @@ impl<'a> Checker<'a> {
             let mut merged_summary = sig.summary.clone();
             merged_summary.union(&summary);
             let mark = self.infer.checkpoint();
-            if !self.unify_types(&sig.ret, &ret) {
+            if !self.compatible_directional(&sig.ret, &ret) {
                 self.infer.rollback(mark);
                 let option_inner = match self.whnf(&sig.ret) {
                     Ty::Option(inner) => Some(self.resolved(&inner)),
                     _ => None,
                 };
                 let wrapped = option_inner.map_or(false, |inner| {
-                    !matches!(self.whnf(&ret), Ty::Option(_)) && self.unify_types(&inner, &ret)
+                    !matches!(self.whnf(&ret), Ty::Option(_))
+                        && self.compatible_directional(&inner, &ret)
                 });
                 if !wrapped {
                     if has_unknown(&self.resolved(&ret)) {
@@ -1600,6 +1657,12 @@ impl<'a> Checker<'a> {
                 }
             }
             let resolved_ret = self.resolved(&sig.ret);
+            if has_fixed_array(&resolved_ret) {
+                self.error(
+                    body.span,
+                    "fixed array type cannot be used as a function return type",
+                );
+            }
             if has_ptr(&resolved_ret) {
                 self.error(
                     body.span,
@@ -1609,6 +1672,13 @@ impl<'a> Checker<'a> {
             for (index, param_ty) in sig.params.iter().enumerate() {
                 if let ParamTy::Value(ty) = param_ty {
                     let resolved = self.resolved(ty);
+                    if has_fixed_array(&resolved) {
+                        let span = params.get(index).map_or(body.span, |param| param.span);
+                        self.error(
+                            span,
+                            "fixed array type cannot be used as a function parameter type",
+                        );
+                    }
                     if has_ptr(&resolved) {
                         let span = params.get(index).map_or(body.span, |param| param.span);
                         self.error(
@@ -1787,11 +1857,14 @@ impl<'a> Checker<'a> {
         let saved_type_params = std::mem::replace(&mut self.type_params, sig.type_params.clone());
         let saved_ret = std::mem::replace(&mut self.ret, sig.ret.clone());
         let saved_error = self.error_ty.clone();
+        let saved_fixed = self.allow_fixed_array;
+        self.allow_fixed_array = false;
         self.error_ty = match &sig.ret {
             Ty::Result(_, err) => Some((**err).clone()),
             _ => None,
         };
         let ty = self.block(body, &sig.ret);
+        self.allow_fixed_array = saved_fixed;
         let ty = self.resolved(&ty);
         let result_region = self.last_region;
         let result_summary_origins = self.last_summary_origins.clone();
@@ -1947,7 +2020,11 @@ impl<'a> Checker<'a> {
             return Ty::Unknown;
         }
         let params = self.type_params.clone();
-        self.resolve_type(&stmt.annotations[0], &params)
+        let saved = self.allow_fixed_array;
+        self.allow_fixed_array = false;
+        let ty = self.resolve_type(&stmt.annotations[0], &params);
+        self.allow_fixed_array = saved;
+        ty
     }
 
     fn check_binding(
@@ -1966,6 +2043,12 @@ impl<'a> Checker<'a> {
             self.resolved(&expected_ty)
         };
         let ty = self.resolved(&ty);
+        if has_fixed_array(&ty) {
+            self.error(
+                value.span,
+                format!("fixed array value of type {ty} can only be declared at top level"),
+            );
+        }
         if has_ptr(&ty) {
             if ty != Ty::Ptr {
                 self.error(
@@ -2659,7 +2742,9 @@ impl<'a> Checker<'a> {
 
     fn region_value_ty(&self, ty: &Ty) -> bool {
         match self.resolved(ty) {
-            Ty::Slice(_) | Ty::Option(_) | Ty::Result(..) => true,
+            Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..) | Ty::Option(_) | Ty::Result(..) => {
+                true
+            }
             Ty::Named(name, _) => matches!(
                 self.types.get(&name).map(|def| &def.shape),
                 Some(TypeShape::Product(_) | TypeShape::Union(_))
@@ -2901,7 +2986,10 @@ impl<'a> Checker<'a> {
                                         }
                                     }
                                 }
-                                _ if !matches!(self.resolved(ty), Ty::Slice(_)) => {
+                                _ if !matches!(
+                                    self.resolved(ty),
+                                    Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..)
+                                ) => {
                                     let resolved_ty = self.resolved(ty);
                                     let product = self.product_fields(&resolved_ty).unwrap_or_default();
                                     for (index, arg) in args[1..].iter().enumerate() {
@@ -4165,10 +4253,25 @@ impl<'a> Checker<'a> {
 
     fn list_expr(&mut self, values: &[Expr], expected: &Ty) -> Ty {
         let expected = self.resolved(expected);
-        let explicit_elem = match &self.whnf(&expected) {
-            Ty::Slice(item) => Some((**item).clone()),
-            _ => None,
+        let (explicit_elem, result_array) = match &self.whnf(&expected) {
+            Ty::Slice(item) | Ty::Growable(item) => (Some((**item).clone()), None),
+            Ty::Array(len, item) => (Some((**item).clone()), Some(*len)),
+            _ => (None, None),
         };
+        let result_growable = matches!(self.whnf(&expected), Ty::Growable(_));
+        if let Some(len) = result_array {
+            if values.len() as u64 != len {
+                self.error(
+                    values
+                        .first()
+                        .map_or(Span::new(0, 0, 0, 0), |value| value.span),
+                    format!(
+                        "fixed array `{expected}` needs exactly {len} elements, found {}",
+                        values.len()
+                    ),
+                );
+            }
+        }
         let mut elem_ty = explicit_elem.clone();
         for value in values {
             let actual = match &explicit_elem {
@@ -4196,7 +4299,13 @@ impl<'a> Checker<'a> {
         }
         let elem_ty = elem_ty.unwrap_or(Ty::Unknown);
         self.last_region = self.current_region();
-        Ty::Slice(Box::new(elem_ty))
+        if let Some(len) = result_array {
+            Ty::Array(len, Box::new(elem_ty))
+        } else if result_growable {
+            Ty::Growable(Box::new(elem_ty))
+        } else {
+            Ty::Slice(Box::new(elem_ty))
+        }
     }
 
     fn merge_list_elem(&mut self, elem_ty: &Ty, actual: &Ty, span: Span) -> Ty {
@@ -4279,7 +4388,7 @@ impl<'a> Checker<'a> {
             );
         } else {
             let mark = self.infer.checkpoint();
-            if !self.unify_types(&expected, &actual) {
+            if !self.compatible_directional(&expected, &actual) {
                 self.infer.rollback(mark);
                 let option_inner = match self.whnf(&expected) {
                     Ty::Option(inner) => Some(self.resolved(&inner)),
@@ -4288,7 +4397,7 @@ impl<'a> Checker<'a> {
                 if let Some(inner) = option_inner {
                     if !matches!(self.whnf(&actual), Ty::Option(_)) {
                         let mark = self.infer.checkpoint();
-                        if self.unify_types(&inner, &actual) {
+                        if self.compatible_directional(&inner, &actual) {
                             return;
                         }
                         self.infer.rollback(mark);
@@ -4305,6 +4414,31 @@ impl<'a> Checker<'a> {
                     self.error(span, format!("expected {expected}, found {actual}"));
                 }
             }
+        }
+    }
+
+    fn compatible_directional(&mut self, expected: &Ty, actual: &Ty) -> bool {
+        let expected = self.whnf(expected);
+        let actual = self.whnf(actual);
+        match (&expected, &actual) {
+            (Ty::Slice(expected), Ty::Growable(actual)) => {
+                self.compatible_directional(expected, actual)
+            }
+            (Ty::Slice(expected), Ty::Array(_, actual)) => {
+                self.compatible_directional(expected, actual)
+            }
+            (Ty::Growable(_), Ty::Slice(_))
+            | (Ty::Array(..), Ty::Slice(_)) => false,
+            (Ty::Slice(expected), Ty::Slice(actual))
+            | (Ty::Growable(expected), Ty::Growable(actual))
+            | (Ty::Option(expected), Ty::Option(actual)) => {
+                self.compatible_directional(expected, actual)
+            }
+            (Ty::Result(ok, err), Ty::Result(ok2, err2)) => {
+                self.compatible_directional(ok, ok2)
+                    && self.compatible_directional(err, err2)
+            }
+            _ => self.unify_types(&expected, &actual),
         }
     }
 
@@ -4457,7 +4591,7 @@ impl<'a> Checker<'a> {
     fn element_type(&mut self, ty: &Ty, span: Span) -> Ty {
         let ty = self.resolved(ty);
         match &ty {
-            Ty::Slice(item) => (**item).clone(),
+            Ty::Slice(item) | Ty::Growable(item) | Ty::Array(_, item) => (**item).clone(),
             Ty::Infer(_) => {
                 let item = self.fresh();
                 let slice = Ty::Slice(Box::new(item.clone()));
@@ -4494,6 +4628,7 @@ impl<'a> Checker<'a> {
         let ty = self.resolved(&ty);
         match &ty {
             Ty::Slice(item) => Ty::Slice(item.clone()),
+            Ty::Growable(item) | Ty::Array(_, item) => Ty::Slice(item.clone()),
             Ty::Infer(_) => {
                 let item = self.fresh();
                 let slice = Ty::Slice(Box::new(item));
@@ -5905,7 +6040,10 @@ impl<'a> Checker<'a> {
             base,
             captured: false,
         });
+        let saved_fixed = self.allow_fixed_array;
+        self.allow_fixed_array = false;
         let ret = self.block(body, &expected_ret);
+        self.allow_fixed_array = saved_fixed;
         let ret = self.resolved(&ret);
         let captured = self
             .closure_frames
@@ -6021,7 +6159,7 @@ impl<'a> Checker<'a> {
     fn has_owning_seen(&self, ty: &Ty, seen: &mut Vec<String>) -> bool {
         let ty = self.resolved(ty);
         match &ty {
-            Ty::Slice(_) => false,
+            Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..) => false,
             Ty::Option(item) => self.has_owning_seen(item, seen),
             Ty::Result(ok, err) => {
                 self.has_owning_seen(ok, seen) || self.has_owning_seen(err, seen)
@@ -6063,7 +6201,7 @@ impl<'a> Checker<'a> {
     fn has_handle_seen(&self, ty: &Ty, seen: &mut Vec<String>) -> bool {
         let ty = self.resolved(ty);
         match &ty {
-            Ty::Slice(_) => true,
+            Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..) => true,
             Ty::Option(item) => self.has_handle_seen(item, seen),
             Ty::Result(ok, err) => {
                 self.has_handle_seen(ok, seen) || self.has_handle_seen(err, seen)
@@ -6282,7 +6420,37 @@ impl<'a> Checker<'a> {
         }
         let product = self.product_fields(&ty);
         match &ty {
-            Ty::Slice(item) => {
+            Ty::Array(len, item) => {
+                if args.len() != 2 {
+                    self.error(
+                        span,
+                        format!(
+                            "`{name}` fixed array initializer takes one list, not {} values",
+                            args.len() - 1
+                        ),
+                    );
+                    for arg in &args[1..] {
+                        self.expr(arg, &Ty::Unknown);
+                    }
+                    self.last_region = self.current_region();
+                    return ty;
+                }
+                if matches!(args[1].kind, ExprKind::List(_)) {
+                    let _ = item;
+                    self.expr(&args[1], &ty);
+                } else {
+                    self.error(
+                        args[1].span,
+                        format!(
+                            "`{name}` fixed array `[{len}]...` initializer must be a list of {len} elements"
+                        ),
+                    );
+                    self.expr(&args[1], &Ty::Unknown);
+                }
+                self.last_region = self.current_region();
+                ty
+            }
+            Ty::Slice(item) | Ty::Growable(item) => {
                 if args.len() != 2 {
                     self.error(
                         span,
@@ -6315,7 +6483,8 @@ impl<'a> Checker<'a> {
                         }
                     }
                     ExprKind::Str(_) if matches!(elem_ty, Ty::Int(Int::U8)) => {
-                        self.expr(&args[1], &ty);
+                        let bytes = Ty::Slice(Box::new(Ty::Int(Int::U8)));
+                        self.expr(&args[1], &bytes);
                     }
                     _ => {
                         self.size_expr(&args[1]);
@@ -6441,11 +6610,33 @@ impl<'a> Checker<'a> {
             }
             "clone" => {
                 let ty = self.expr(&args[0], &Ty::Unknown);
+                if matches!(self.resolved(&ty), Ty::Array(..)) {
+                    self.error(
+                        span,
+                        format!("`clone` is not supported for fixed array type {ty}"),
+                    );
+                }
                 self.last_region = destination.unwrap_or(fallback_region);
                 ty
             }
             "transmute" => {
+                if let Some(ty) = self.top_level_array_ty(&args[0]) {
+                    self.error(
+                        span,
+                        format!("`transmute` is not supported for fixed array type {ty}"),
+                    );
+                    self.last_region = destination.unwrap_or(fallback_region);
+                    return ty;
+                }
                 let ty = self.take_source(&args[0], name);
+                if matches!(self.resolved(&ty), Ty::Array(..)) {
+                    self.error(
+                        span,
+                        format!("`transmute` is not supported for fixed array type {ty}"),
+                    );
+                    self.last_region = destination.unwrap_or(fallback_region);
+                    return ty;
+                }
                 let source_region = self.last_region;
                 if !self.owns(&ty)
                     && self.needs_deep_move(&ty)
@@ -6460,10 +6651,41 @@ impl<'a> Checker<'a> {
                 ty
             }
             _ => {
+                if let Some(ty) = self.top_level_array_ty(&args[0]) {
+                    self.error(
+                        span,
+                        format!("`{name}` is not supported for fixed array type {ty}"),
+                    );
+                    self.last_region = destination.unwrap_or(fallback_region);
+                    return ty;
+                }
                 let ty = self.take_source(&args[0], name);
+                if matches!(self.resolved(&ty), Ty::Array(..)) {
+                    self.error(
+                        span,
+                        format!("`{name}` is not supported for fixed array type {ty}"),
+                    );
+                }
                 self.last_region = destination.unwrap_or(fallback_region);
                 ty
             }
+        }
+    }
+
+    fn top_level_array_ty(&mut self, expr: &Expr) -> Option<Ty> {
+        let ExprKind::Name(name) = &expr.kind else {
+            return None;
+        };
+        if self.lookup_var(name).is_some() {
+            return None;
+        }
+        let ty = self.values.get(name)?.ty.clone();
+        let ty = self.instantiate(&ty);
+        let ty = self.resolved(&ty);
+        if matches!(ty, Ty::Array(..)) {
+            Some(ty)
+        } else {
+            None
         }
     }
 
@@ -6472,6 +6694,21 @@ impl<'a> Checker<'a> {
         if !self.check_arity("append", args, 2, span) {
             self.last_region = fallback;
             return Ty::Unknown;
+        }
+        if let Some(ty) = self.top_level_array_ty(&args[0]) {
+            let Ty::Array(_, item) = &ty else {
+                unreachable!();
+            };
+            self.error(
+                args[0].span,
+                format!(
+                    "`append` cannot grow fixed array `{ty}`; declare a growable `[..]{item}` instead"
+                ),
+            );
+            let item = (**item).clone();
+            self.expr(&args[1], &item);
+            self.last_region = fallback;
+            return ty;
         }
         let is_lvalue = matches!(
             args[0].kind,
@@ -6486,6 +6723,19 @@ impl<'a> Checker<'a> {
                     "`append` cannot target a table entry; assign a new value instead",
                 );
             }
+            if let ExprKind::Name(name) = &args[0].kind {
+                if self
+                    .lookup_var(name)
+                    .map_or(false, |var| var.decl_span.is_none())
+                {
+                    self.error(
+                        args[0].span,
+                        format!(
+                            "`append` cannot target parameter `{name}`; parameters are immutable"
+                        ),
+                    );
+                }
+            }
             (info.ty, info.mutable)
         } else {
             let ty = self.expr(&args[0], &Ty::Unknown);
@@ -6497,10 +6747,28 @@ impl<'a> Checker<'a> {
         }
         let slice_ty = self.resolved(&slice_ty);
         let elem_ty = match &slice_ty {
-            Ty::Slice(item) => Some((**item).clone()),
+            Ty::Growable(item) => Some((**item).clone()),
+            Ty::Slice(item) => {
+                self.error(
+                    args[0].span,
+                    format!(
+                        "`append` needs a growable slice; `{slice_ty}` is a slice view, declare it `[..]{item}` instead"
+                    ),
+                );
+                None
+            }
+            Ty::Array(len, item) => {
+                self.error(
+                    args[0].span,
+                    format!(
+                        "`append` cannot grow fixed array `[{len}]{item}`; declare a growable `[..]{item}` instead"
+                    ),
+                );
+                None
+            }
             Ty::Infer(_) => {
                 let item = self.fresh();
-                let slice = Ty::Slice(Box::new(item.clone()));
+                let slice = Ty::Growable(Box::new(item.clone()));
                 self.unify_types(&slice_ty, &slice);
                 Some(item)
             }
@@ -6508,7 +6776,7 @@ impl<'a> Checker<'a> {
             other => {
                 self.error(
                     args[0].span,
-                    format!("`append` needs a slice, found {other}"),
+                    format!("`append` needs a slice `[..]T`, found {other}"),
                 );
                 None
             }
@@ -6621,7 +6889,7 @@ impl<'a> Checker<'a> {
         let slice_ty = self.expr(&args[1], &Ty::Unknown);
         let slice_ty = self.resolved(&slice_ty);
         let elem_ty = match &slice_ty {
-            Ty::Slice(item) => Some((**item).clone()),
+            Ty::Slice(item) | Ty::Growable(item) => Some((**item).clone()),
             Ty::Infer(_) => {
                 let item = self.fresh();
                 let slice = Ty::Slice(Box::new(item.clone()));
@@ -6722,7 +6990,9 @@ impl<'a> Checker<'a> {
 
     fn handle_storage_ty(&self, ty: &Ty) -> bool {
         match self.resolved(ty) {
-            Ty::Slice(_) | Ty::Option(_) | Ty::Result(..) => true,
+            Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..) | Ty::Option(_) | Ty::Result(..) => {
+                true
+            }
             Ty::Named(name, _) => self.types.get(&name).map_or(false, |def| {
                 def.owning || matches!(def.shape, TypeShape::Product(_) | TypeShape::Union(_))
             }),
@@ -6733,7 +7003,9 @@ impl<'a> Checker<'a> {
     fn needs_deep_move(&self, ty: &Ty) -> bool {
         let ty = self.resolved(ty);
         match &ty {
-            Ty::Slice(item) | Ty::Option(item) => self.handle_storage_ty(item),
+            Ty::Slice(item) | Ty::Growable(item) | Ty::Array(_, item) | Ty::Option(item) => {
+                self.handle_storage_ty(item)
+            }
             Ty::Result(ok, err) => {
                 self.handle_storage_ty(ok) || self.handle_storage_ty(err)
             }
@@ -6928,6 +7200,14 @@ impl<'a> Checker<'a> {
             self.last_region = self.current_region();
             return Ty::Void;
         }
+        if let Some(ty) = self.top_level_array_ty(&args[0]) {
+            self.error(
+                span,
+                format!("`invalidate` is not supported for fixed array type {ty}"),
+            );
+            self.last_region = self.current_region();
+            return Ty::Void;
+        }
         let before = self.errors.len();
         let owner = match &args[0].kind {
             ExprKind::Name(name) => self
@@ -6972,6 +7252,14 @@ impl<'a> Checker<'a> {
         if self.current_region() != frame.id {
             self.error(span, "`escape` is only legal directly inside a subregion");
             let ty = self.expr(&args[0], &Ty::Unknown);
+            self.last_region = self.current_region();
+            return ty;
+        }
+        if let Some(ty) = self.top_level_array_ty(&args[0]) {
+            self.error(
+                span,
+                format!("`escape` is not supported for fixed array type {ty}"),
+            );
             self.last_region = self.current_region();
             return ty;
         }
@@ -7060,7 +7348,7 @@ impl<'a> Checker<'a> {
                 return Ty::Int(Int::U64);
             }
             match &ty {
-                Ty::Slice(_) | Ty::Unknown => {}
+                Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..) | Ty::Unknown => {}
                 Ty::Param(_) => {
                     self.error(
                         span,
@@ -8060,10 +8348,24 @@ fn lvalue_root(expr: &Expr) -> Option<String> {
     }
 }
 
+fn has_fixed_array(ty: &Ty) -> bool {
+    match ty {
+        Ty::Array(..) => true,
+        Ty::Slice(item) | Ty::Growable(item) | Ty::Option(item) => has_fixed_array(item),
+        Ty::Result(ok, err) => has_fixed_array(ok) || has_fixed_array(err),
+        Ty::Named(_, args) => args.iter().any(has_fixed_array),
+        Ty::Fn(params, ret) | Ty::Closure(params, ret) => {
+            params.iter().any(has_fixed_array) || has_fixed_array(ret)
+        }
+        _ => false,
+    }
+}
+
 fn has_ptr(ty: &Ty) -> bool {
     match ty {
         Ty::Ptr => true,
-        Ty::Slice(item) | Ty::Option(item) => has_ptr(item),
+        Ty::Slice(item) | Ty::Growable(item) | Ty::Option(item) => has_ptr(item),
+        Ty::Array(_, item) => has_ptr(item),
         Ty::Result(ok, err) => has_ptr(ok) || has_ptr(err),
         Ty::Named(_, args) => args.iter().any(has_ptr),
         Ty::Fn(params, ret) | Ty::Closure(params, ret) => {
@@ -8119,7 +8421,8 @@ fn creates_value(expr: &Expr) -> bool {
 fn has_generic(ty: &Ty) -> bool {
     match ty {
         Ty::Generic(_) => true,
-        Ty::Slice(item) | Ty::Option(item) => has_generic(item),
+        Ty::Slice(item) | Ty::Growable(item) | Ty::Option(item) => has_generic(item),
+        Ty::Array(_, item) => has_generic(item),
         Ty::Result(ok, err) => has_generic(ok) || has_generic(err),
         Ty::Named(_, args) => args.iter().any(has_generic),
         Ty::Fn(params, ret) | Ty::Closure(params, ret) => {
@@ -8132,7 +8435,8 @@ fn has_generic(ty: &Ty) -> bool {
 fn has_unknown(ty: &Ty) -> bool {
     match ty {
         Ty::Unknown => true,
-        Ty::Slice(item) | Ty::Option(item) => has_unknown(item),
+        Ty::Slice(item) | Ty::Growable(item) | Ty::Option(item) => has_unknown(item),
+        Ty::Array(_, item) => has_unknown(item),
         Ty::Result(ok, err) => has_unknown(ok) || has_unknown(err),
         Ty::Named(_, args) => args.iter().any(has_unknown),
         Ty::Fn(params, ret) | Ty::Closure(params, ret) => {
@@ -8145,7 +8449,8 @@ fn has_unknown(ty: &Ty) -> bool {
 fn has_unresolved(ty: &Ty) -> bool {
     match ty {
         Ty::Unknown | Ty::Infer(_) => true,
-        Ty::Slice(item) | Ty::Option(item) => has_unresolved(item),
+        Ty::Slice(item) | Ty::Growable(item) | Ty::Option(item) => has_unresolved(item),
+        Ty::Array(_, item) => has_unresolved(item),
         Ty::Result(ok, err) => has_unresolved(ok) || has_unresolved(err),
         Ty::Named(_, args) => args.iter().any(has_unresolved),
         Ty::Fn(params, ret) | Ty::Closure(params, ret) => {
@@ -8162,7 +8467,8 @@ fn collect_free_infer(ty: &Ty, out: &mut Vec<u32>) {
                 out.push(*id);
             }
         }
-        Ty::Slice(item) | Ty::Option(item) => collect_free_infer(item, out),
+        Ty::Slice(item) | Ty::Growable(item) | Ty::Option(item) => collect_free_infer(item, out),
+        Ty::Array(_, item) => collect_free_infer(item, out),
         Ty::Result(ok, err) => {
             collect_free_infer(ok, out);
             collect_free_infer(err, out);
@@ -8189,6 +8495,8 @@ fn replace_infer(ty: &Ty, vars: &[u32]) -> Ty {
             .position(|var| var == id)
             .map_or_else(|| ty.clone(), |index| Ty::Generic(index as u32)),
         Ty::Slice(item) => Ty::Slice(Box::new(replace_infer(item, vars))),
+        Ty::Growable(item) => Ty::Growable(Box::new(replace_infer(item, vars))),
+        Ty::Array(len, item) => Ty::Array(*len, Box::new(replace_infer(item, vars))),
         Ty::Option(item) => Ty::Option(Box::new(replace_infer(item, vars))),
         Ty::Result(ok, err) => Ty::Result(
             Box::new(replace_infer(ok, vars)),
@@ -8224,6 +8532,8 @@ fn substitute(ty: &Ty, subst: &HashMap<String, Ty>) -> Ty {
     match ty {
         Ty::Param(name) => subst.get(name).cloned().unwrap_or_else(|| ty.clone()),
         Ty::Slice(item) => Ty::Slice(Box::new(substitute(item, subst))),
+        Ty::Growable(item) => Ty::Growable(Box::new(substitute(item, subst))),
+        Ty::Array(len, item) => Ty::Array(*len, Box::new(substitute(item, subst))),
         Ty::Option(item) => Ty::Option(Box::new(substitute(item, subst))),
         Ty::Result(ok, err) => Ty::Result(
             Box::new(substitute(ok, subst)),

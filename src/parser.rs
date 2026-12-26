@@ -223,8 +223,27 @@ impl Parser {
     fn parse_type(&mut self) -> Result<TypeExpr, Error> {
         let start = self.peek().span;
         let kind = if self.eat(&TokenKind::LBracket) {
-            self.expect(&TokenKind::RBracket, "`]`")?;
-            TypeExprKind::Slice(Box::new(self.parse_type()?))
+            if self.eat_growable_marker() {
+                TypeExprKind::Growable(Box::new(self.parse_type()?))
+            } else if let TokenKind::Int(value) = self.peek().kind {
+                let len_span = self.peek().span;
+                self.bump();
+                if value <= 0 {
+                    return Err(Error::new(
+                        "fixed array length must be greater than zero",
+                        len_span,
+                    ));
+                }
+                self.expect(&TokenKind::RBracket, "`]`")?;
+                let elem = self.parse_type()?;
+                TypeExprKind::Fixed {
+                    len: value as u64,
+                    elem: Box::new(elem),
+                }
+            } else {
+                self.expect(&TokenKind::RBracket, "`]`")?;
+                TypeExprKind::Slice(Box::new(self.parse_type()?))
+            }
         } else if self.eat(&TokenKind::LParen) {
             let name = self.name_path()?;
             let mut args = Vec::new();
@@ -404,6 +423,7 @@ impl Parser {
                     self.tokens.get(self.pos + 1).map(|token| &token.kind),
                     Some(TokenKind::RBracket)
                 )
+                && !self.growable_marker_at(self.pos + 1)
             {
                 let start = value.span;
                 self.bump();
@@ -500,6 +520,43 @@ impl Parser {
 
     fn bracket_expr(&mut self, start: Span) -> Result<Expr, Error> {
         self.expect(&TokenKind::LBracket, "`[`")?;
+        if self.eat_growable_marker() {
+            let inner = self.parse_type()?;
+            let ty = TypeExpr {
+                kind: TypeExprKind::Growable(Box::new(inner)),
+                span: self.span_from(start),
+            };
+            return Ok(Expr {
+                kind: ExprKind::Type(ty),
+                span: self.span_from(start),
+            });
+        }
+        if self.fixed_array_type_at(self.pos) {
+            let TokenKind::Int(value) = self.peek().kind else {
+                unreachable!();
+            };
+            let len_span = self.peek().span;
+            self.bump();
+            if value <= 0 {
+                return Err(Error::new(
+                    "fixed array length must be greater than zero",
+                    len_span,
+                ));
+            }
+            self.expect(&TokenKind::RBracket, "`]`")?;
+            let elem = self.parse_type()?;
+            let ty = TypeExpr {
+                kind: TypeExprKind::Fixed {
+                    len: value as u64,
+                    elem: Box::new(elem),
+                },
+                span: self.span_from(start),
+            };
+            return Ok(Expr {
+                kind: ExprKind::Type(ty),
+                span: self.span_from(start),
+            });
+        }
         if self.eat(&TokenKind::RBracket) {
             let inner = self.parse_type()?;
             let ty = TypeExpr {
@@ -885,6 +942,52 @@ impl Parser {
 
     fn at_word(&self, word: &str) -> bool {
         matches!(&self.peek().kind, TokenKind::Ident(value) if value == word)
+    }
+
+    fn fixed_array_type_at(&self, pos: usize) -> bool {
+        let Some(Token {
+            kind: TokenKind::Int(_),
+            ..
+        }) = self.tokens.get(pos)
+        else {
+            return false;
+        };
+        let Some(rbracket) = self.tokens.get(pos + 1) else {
+            return false;
+        };
+        if rbracket.kind != TokenKind::RBracket {
+            return false;
+        }
+        let Some(next) = self.tokens.get(pos + 2) else {
+            return false;
+        };
+        matches!(
+            next.kind,
+            TokenKind::Ident(_) | TokenKind::LBracket | TokenKind::LParen
+        ) && next.span.start == rbracket.span.end
+    }
+
+    fn growable_marker_at(&self, pos: usize) -> bool {
+        matches!(
+            self.tokens.get(pos).map(|token| &token.kind),
+            Some(TokenKind::Dot)
+        ) && matches!(
+            self.tokens.get(pos + 1).map(|token| &token.kind),
+            Some(TokenKind::Dot)
+        ) && matches!(
+            self.tokens.get(pos + 2).map(|token| &token.kind),
+            Some(TokenKind::RBracket)
+        )
+    }
+
+    fn eat_growable_marker(&mut self) -> bool {
+        if !self.growable_marker_at(self.pos) {
+            return false;
+        }
+        self.bump();
+        self.bump();
+        self.bump();
+        true
     }
 
     fn eat_word(&mut self, word: &str) -> bool {

@@ -372,6 +372,41 @@ fn slice_types_and_lists_in_expressions() {
 }
 
 #[test]
+fn parses_growable_slice_types() {
+    let program = parse(
+        "f =\n    --@ [..]i32\n    mut xs := (new [..][..]u8 0)\n    xs\nend\n",
+    )
+    .unwrap();
+    let ItemKind::Fn { body, .. } = &program.items[0].kind else {
+        panic!("f should be a function");
+    };
+    assert!(matches!(
+        &body.stmts[0].annotations[..],
+        [TypeExpr {
+            kind: TypeExprKind::Growable(inner),
+            ..
+        }] if matches!(&inner.kind, TypeExprKind::Name(name) if name == "i32")
+    ));
+    let StmtKind::Let { value, .. } = &body.stmts[0].kind else {
+        panic!("xs should be a binding");
+    };
+    let ExprKind::Call { args, .. } = &value.kind else {
+        panic!("xs should be a call");
+    };
+    assert!(matches!(
+        &args[0].kind,
+        ExprKind::Type(TypeExpr {
+            kind: TypeExprKind::Growable(outer),
+            ..
+        }) if matches!(
+            &outer.kind,
+            TypeExprKind::Growable(inner)
+                if matches!(&inner.kind, TypeExprKind::Name(name) if name == "u8")
+        )
+    ));
+}
+
+#[test]
 fn rejects_malformed_slice_and_list_syntax() {
     assert!(parse("f =\n    x := (new []u8 [])\nend\n").is_err());
     assert!(parse("f =\n    x := [1, 2]\nend\n").is_err());
@@ -417,4 +452,55 @@ fn parses_extern_declarations_and_null() {
         panic!("expected call");
     };
     assert!(matches!(&callee.kind, ExprKind::Name(name) if name == "c-puts"));
+}
+
+#[test]
+fn parses_fixed_array_types() {
+    let program = parse(
+        "--@ [4]i32\nnums = [1 2 3 4]\n\nf =\n    (new [2][]u8 [\"a\" \"b\"])\nend\n",
+    )
+    .unwrap();
+    let ItemKind::Let { .. } = &program.items[0].kind else {
+        panic!("nums should be a top-level value");
+    };
+    assert!(matches!(
+        &program.items[0].annotations[..],
+        [TypeExpr {
+            kind: TypeExprKind::Fixed { len: 4, elem },
+            ..
+        }] if matches!(&elem.kind, TypeExprKind::Name(name) if name == "i32")
+    ));
+    let ItemKind::Fn { body, .. } = &program.items[1].kind else {
+        panic!("f should be a function");
+    };
+    let StmtKind::Expr(expr) = &body.stmts[0].kind else {
+        panic!("expected call expression");
+    };
+    let ExprKind::Call { args, .. } = &expr.kind else {
+        panic!("expected new call");
+    };
+    assert!(matches!(
+        &args[0].kind,
+        ExprKind::Type(TypeExpr {
+            kind: TypeExprKind::Fixed { len: 2, elem },
+            ..
+        }) if matches!(&elem.kind, TypeExprKind::Slice(inner)
+            if matches!(&inner.kind, TypeExprKind::Name(name) if name == "u8"))
+    ));
+}
+
+#[test]
+fn rejects_non_positive_fixed_array_lengths() {
+    for src in [
+        "--@ [0]i32\nnums = 0\n",
+        "--@ [-2]i32\nnums = 0\n",
+        "f =\n    (new [0]i32)\nend\n",
+    ] {
+        let error = parse(src).unwrap_err();
+        assert!(
+            error.message.contains("fixed array length must be greater than zero"),
+            "unexpected error: {}",
+            error.message
+        );
+    }
 }

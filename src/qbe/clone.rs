@@ -10,7 +10,7 @@ enum CloneKind {
 
 fn clone_kind(lowerer: &Lowerer, ty: &Ty) -> CloneKind {
     match ty {
-        Ty::Slice(_) => CloneKind::Slice,
+        Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..) => CloneKind::Slice,
         Ty::Option(_) | Ty::Result(..) => CloneKind::Handle,
         Ty::Named(..) => {
             if lowerer.agg_info(ty).is_some() {
@@ -187,7 +187,7 @@ impl<'a> Lowerer<'a> {
             return;
         }
         match ty {
-            Ty::Slice(item) => {
+            Ty::Slice(item) | Ty::Growable(item) | Ty::Array(_, item) => {
                 self.ensure_clone_slice(ty);
                 if clone_kind(self, item) != CloneKind::Shallow {
                     self.register_clone_type(item, seen);
@@ -394,7 +394,7 @@ impl<'a> Lowerer<'a> {
     }
 
     pub(crate) fn emit_clone_slice(&mut self, ty: &Ty, symbol: &str) -> Result<String, String> {
-        let Ty::Slice(elem_ty) = ty else {
+        let (Ty::Slice(elem_ty) | Ty::Growable(elem_ty) | Ty::Array(_, elem_ty)) = ty else {
             return Err(format!("clone slice helper needs a slice type, found {ty}"));
         };
         let mut seen = HashSet::new();

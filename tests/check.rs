@@ -2623,7 +2623,7 @@ fn checks_append_slices_and_lifetimes() {
         r#"
 --@ i32 []i32
 build n =
-    mut out := (new []i32 0)
+    mut out := (new [..]i32 0)
     mut i := 0
     while (< i n)
         (append out i)
@@ -2636,22 +2636,22 @@ end
     assert_ok(
         r#"
 type row =
-    cells []i32
+    cells [..]i32
 end
 
 --@ i32 row
 build-row n =
     mut row := (new row)
-    row.cells = (new []i32 0)
+    row.cells = (new [..]i32 0)
     (append row.cells n)
     row
 end
 
 --@ i32 [][]i32
 build-rows n =
-    mut rows := (new [][]i32 2)
-    rows[0] = (new []i32 0)
-    rows[1] = (new []i32 0)
+    mut rows := (new [][..]i32 2)
+    rows[0] = (new [..]i32 0)
+    rows[1] = (new [..]i32 0)
     (append rows[0] n)
     rows
 end
@@ -2670,7 +2670,7 @@ end
         r#"
 --@ i32 []i32
 bad v =
-    xs := (new []i32 0)
+    xs := (new [..]i32 0)
     (append xs v)
 end
 "#,
@@ -2680,7 +2680,7 @@ end
         r#"
 --@ i32 []i32
 bad v =
-    (append (new []i32 0) v)
+    (append (new [..]i32 0) v)
 end
 "#,
         "mutable slice lvalue",
@@ -2689,7 +2689,7 @@ end
         r#"
 --@ []u8 []u8
 bad bytes =
-    mut out := (new [][]u8 0)
+    mut out := (new [..][]u8 0)
     subregion scratch
         inner := (new []u8 1)
         (append out inner)
@@ -2704,7 +2704,7 @@ end
 --@ i32 [][]i32
 bad =
     subregion scratch
-        mut out := (new [][]i32 0)
+        mut out := (new [..][]i32 0)
         inner := (new []i32 1)
         (append out inner)
         (escape out)
@@ -2712,6 +2712,45 @@ bad =
 end
 "#,
         "handles into subregion",
+    );
+    assert_err(
+        r#"
+--@ i32 []i32
+bad v =
+    mut xs := (new []i32 0)
+    (append xs v)
+end
+"#,
+        "declare it `[..]i32`",
+    );
+    assert_err(
+        r#"
+--@ i32 []i32
+bad v =
+    mut xs := (new [..]i32 0)
+    mut view := xs[0:0]
+    (append view v)
+end
+"#,
+        "declare it `[..]i32`",
+    );
+    assert_err(
+        r#"
+--@ [..]i32 i32
+bad xs =
+    (append xs 1)
+    0
+end
+"#,
+        "cannot target parameter `xs`",
+    );
+    assert_ok(
+        r#"
+--@ i32 [..]i32
+build n =
+    (new [..]i32 [1 2 3])
+end
+"#,
     );
 }
 
@@ -3297,7 +3336,7 @@ end
     assert_err(
         r#"
 main =
-    mut t := (new (table i32 []i32))
+    mut t := (new (table i32 [..]i32))
     (append t[1] 2)
 end
 "#,
@@ -3853,4 +3892,114 @@ end
         "outlive",
     );
     assert_ok(&base.replace("%s", ""));
+}
+
+#[test]
+fn checks_top_level_fixed_arrays() {
+    assert_ok(
+        r#"
+--@ [4]i32
+nums = [10 20 30 40]
+
+--@ [2][]u8
+words = ["hi" "yo"]
+
+--@ [4]i32
+blank = (new [4]i32)
+
+--@ [2]i32
+fresh = (new [2]i32 [7 8])
+
+--@ []i32 u64
+count slice =
+    (len slice)
+end
+
+main =
+    a := (len nums)
+    b := nums[1]
+    c := nums[1:3]
+    d := (count nums)
+    e := (count (copy nums main))
+    f := (len blank)
+    g := fresh[1]
+    (puts words[0])
+    0
+end
+"#,
+    );
+}
+
+#[test]
+fn rejects_fixed_array_length_mismatches() {
+    assert_err(
+        "--@ [4]i32\nnums = [1 2 3]\n",
+        "needs exactly 4 elements",
+    );
+    assert_err(
+        "--@ [4]i32\nnums = [1 2 3 4 5]\n",
+        "needs exactly 4 elements",
+    );
+    assert_err(
+        "--@ [4]i32\nnums = (new [4]i32 [1 2 3])\n",
+        "needs exactly 4 elements",
+    );
+    assert_err(
+        "--@ [4]i32\nnums = (new [4]i32 4)\n",
+        "initializer must be a list of 4 elements",
+    );
+}
+
+#[test]
+fn restricts_fixed_arrays_to_top_level_values() {
+    let only = "only allowed as a top-level value type";
+    assert_err("--@ [4]i32 void\nf xs =\n    0\nend\n", only);
+    assert_err("--@ [4]i32\nf =\n    0\nend\n", only);
+    assert_err("type holder =\n    items [4]i32\nend\n", only);
+    assert_err("--@ [4]i32 void\nextern bad x = \"bad\"\n", only);
+    assert_err("--@ [2][3]i32\narr = (new [2][3]i32)\n", only);
+    assert_err(
+        "main =\n    --@ [4]i32\n    xs := [1 2 3 4]\n    0\nend\n",
+        only,
+    );
+    assert_err(
+        "main =\n    xs := (new [4]i32)\n    0\nend\n",
+        only,
+    );
+    assert_err(
+        "--@ [4]i32\nnums = [1 2 3 4]\nmain =\n    xs := nums\n    0\nend\n",
+        "only be declared at top level",
+    );
+}
+
+#[test]
+fn rejects_fixed_array_moves_and_growth() {
+    let base = "--@ [4]i32\nnums = [1 2 3 4]\n\nmain =\n%s\n    0\nend\n";
+    assert_err(
+        &base.replace("%s", "    (append nums 5)"),
+        "`append` cannot grow fixed array",
+    );
+    assert_err(
+        &base.replace("%s", "    (clone nums main)"),
+        "`clone` is not supported for fixed array type",
+    );
+    assert_err(
+        &base.replace("%s", "    (transmute nums main)"),
+        "`transmute` is not supported for fixed array type",
+    );
+    assert_err(
+        &base.replace("%s", "    (transmute/deep nums main)"),
+        "`transmute/deep` is not supported for fixed array type",
+    );
+    assert_err(
+        &base.replace("%s", "    (invalidate nums)"),
+        "`invalidate` is not supported for fixed array type",
+    );
+    assert_err(
+        &base.replace(
+            "%s",
+            "    subregion scratch\n        (escape nums)\n    end",
+        ),
+        "`escape` is not supported for fixed array type",
+    );
 }

@@ -197,7 +197,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     Err(format!("cannot load scalar {}", ty))
                 }
             }
-        } else if matches!(ty, Ty::Slice(_)) {
+        } else if is_slice_like(ty) {
             let p = self.temp_ptr_offset(ptr, offset);
             Ok(Val::Slice(p))
         } else if matches!(ty, Ty::Void) {
@@ -246,7 +246,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
             return Ok(());
         }
-        if matches!(ty, Ty::Slice(_)) {
+        if is_slice_like(ty) {
             match val {
                 Val::Slice(src) => {
                     self.copy_slice_bytes(ptr, offset, src, 0);
@@ -383,7 +383,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             if let Some(v) = local.value {
                 return Ok(Some(v));
             }
-            if matches!(local.ty, Ty::Slice(_)) {
+            if is_slice_like(&local.ty) {
                 let slot = self.alloc_slot(24);
                 self.copy_slice_bytes(&slot, 0, &local.slot, 0);
                 return Ok(Some(Val::Slice(slot)));
@@ -396,7 +396,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 .env_reg
                 .clone()
                 .ok_or_else(|| format!("capture `{name}` used without closure environment"))?;
-            if matches!(cap.ty, Ty::Slice(_)) {
+            if is_slice_like(&cap.ty) {
                 let slot = self.alloc_slot(24);
                 self.copy_slice_bytes(&slot, 0, &env, cap.offset);
                 return Ok(Some(Val::Slice(slot)));
@@ -462,7 +462,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         let lay = self.md.value_layout(ty);
         let h = self.ptr_reg(handle);
-        if matches!(ty, Ty::Slice(_)) {
+        if is_slice_like(ty) {
             let src = match val {
                 Val::Slice(s) => self.ptr_reg(s),
                 _ => return Err(format!("expected slice value for {ty}")),
@@ -686,7 +686,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     return self.lower_table_assign(slice_expr, index, value);
                 }
                 let elem_ty = match slice_ty {
-                    Ty::Slice(item) => *item,
+                    Ty::Slice(item) | Ty::Growable(item) | Ty::Array(_, item) => *item,
                     other => return Err(format!("cannot index {other}")),
                 };
                 let slice_val = self.lower_expr(slice_expr)?;
@@ -743,7 +743,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let key_lay = self.md.value_layout(&key_ty);
         let key_size = key_lay.size.max(1);
         let key_align = key_lay.align.max(1);
-        let (key_ptr, key_kind) = if matches!(key_ty, Ty::Slice(_)) {
+        let (key_ptr, key_kind) = if is_slice_like(&key_ty) {
             match &key_val {
                 Val::Slice(p) => (self.ptr_reg(p), 1),
                 _ => return Err("expected slice table key".to_string()),
@@ -836,7 +836,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     }
 
     fn return_header_qty(&self, ret_ty: &Ty) -> Option<QTy> {
-        if matches!(ret_ty, Ty::Void) || matches!(ret_ty, Ty::Slice(_)) {
+        if matches!(ret_ty, Ty::Void) || is_slice_like(ret_ty) {
             None
         } else if let Some(q) = scalar_qty(ret_ty) {
             Some(q)
@@ -872,7 +872,9 @@ fn reject_unresolved(ty: &Ty) -> Result<(), String> {
         Ty::Unknown | Ty::Param(_) | Ty::Generic(_) | Ty::Infer(_) => Err(format!(
             "unresolved type {ty} at lowering; add an annotation"
         )),
-        Ty::Slice(t) | Ty::Option(t) => reject_unresolved(t),
+        Ty::Slice(t) | Ty::Growable(t) | Ty::Array(_, t) | Ty::Option(t) => {
+            reject_unresolved(t)
+        }
         Ty::Result(a, b) => {
             reject_unresolved(a)?;
             reject_unresolved(b)
@@ -982,6 +984,53 @@ impl<'a> Lowerer<'a> {
                 continue;
             };
             let ty = fb.resolve_ty(&fb.md.global_types[&name].clone())?;
+            if let Ty::Array(len, elem) = ty.clone() {
+                let elem = fb.resolve_ty(elem.as_ref())?;
+                let elem_lay = fb.md.value_layout(&elem);
+                let elem_size = elem_lay.size.max(1);
+                let elem_align = elem_lay.align.max(1);
+                let bytes = len.saturating_mul(elem_size).max(1);
+                let backing = array_backing_sym(&name);
+                let backing_ptr = fb.ptr_reg(&backing);
+                let handle = fb.call_l(
+                    "$bamm_handle_bind",
+                    &[
+                        format!("l {backing_ptr}"),
+                        format!("l {bytes}"),
+                        format!("l {elem_align}"),
+                    ],
+                );
+                let dst_slot = fb.alloc_slot(24);
+                fb.call_void(
+                    "$bamm_slice_all",
+                    &[
+                        format!("l {handle}"),
+                        format!("l {elem_size}"),
+                        format!("l {dst_slot}"),
+                    ],
+                );
+                let val = fb.lower_expr(&value)?;
+                let vt = fb.expr_ty(value.span)?;
+                let val = fb.coerce_to(val, &vt, &ty)?;
+                let src_slot = match val {
+                    Val::Slice(slot) => slot,
+                    _ => return Err(format!("array `{name}` initializer did not produce an array")),
+                };
+                let dst_ptr = fb.ptr_reg(&dst_slot);
+                let src_ptr = fb.ptr_reg(&src_slot);
+                fb.call_void(
+                    "$bamm_slice_copy",
+                    &[
+                        format!("l {dst_ptr}"),
+                        format!("l {src_ptr}"),
+                        format!("l {elem_size}"),
+                    ],
+                );
+                let sym = fb.md.global_syms[&name].clone();
+                let p = fb.ptr_reg(&sym);
+                fb.store_to_ptr(&p, 0, &ty, &Val::Slice(dst_slot))?;
+                continue;
+            }
             let val = fb.lower_expr(&value)?;
             let vt = fb.expr_ty(value.span)?;
             let val = fb.coerce_to(val, &vt, &ty)?;
@@ -1039,7 +1088,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         if let Some(e) = env {
             param_defs.push(e);
         }
-        if matches!(ret_ty, Ty::Slice(_)) {
+        if is_slice_like(ret_ty) {
             let out = "%out".to_string();
             param_defs.push(format!("l {out}"));
             let out_slot = self.alloc_slot(8);
@@ -1069,7 +1118,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 format!("{} {}", q.as_str(), pname),
                 Val::typed_qty(&pname, q),
             )
-        } else if matches!(ty, Ty::Slice(_)) {
+        } else if is_slice_like(ty) {
             (format!("l {pname}"), Val::Slice(pname.clone()))
         } else {
             (format!("l {pname}"), Val::Long(pname.clone()))
@@ -1104,7 +1153,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.b.ret(None);
             return Ok(());
         }
-        if matches!(ret_ty, Ty::Slice(_)) {
+        if is_slice_like(ret_ty) {
             let out_slot = self
                 .slice_out_slot
                 .clone()
