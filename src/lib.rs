@@ -5,6 +5,7 @@ pub mod loader;
 pub mod parser;
 pub mod qbe;
 pub mod span;
+pub mod summary;
 
 pub use ast::*;
 pub use check::{check, check_typed};
