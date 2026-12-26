@@ -1806,9 +1806,6 @@ impl<'a> Checker<'a> {
             params.iter().map(|param| param.name.clone()).collect(),
         );
         let saved_reqs = std::mem::replace(&mut self.fn_requirements, sig.required_regions.clone());
-        for required in &sig.required_regions {
-            self.ensure_required_region(required);
-        }
         let mut scope = HashMap::new();
         for (index, param) in params.iter().enumerate() {
             let ParamTy::Value(ty) = &sig.params[index] else {
@@ -1853,7 +1850,6 @@ impl<'a> Checker<'a> {
                 },
             );
         }
-        self.scopes.push(scope);
         let saved_type_params = std::mem::replace(&mut self.type_params, sig.type_params.clone());
         let saved_ret = std::mem::replace(&mut self.ret, sig.ret.clone());
         let saved_error = self.error_ty.clone();
@@ -1863,11 +1859,39 @@ impl<'a> Checker<'a> {
             Ty::Result(_, err) => Some((**err).clone()),
             _ => None,
         };
-        let ty = self.block(body, &sig.ret);
+        let saved_scope_len = self.scopes.len();
+        let infer_base = self.infer.clone();
+        let mut seed = sig.summary.clone();
+        let (mut ty, mut result_region, mut result_summary_origins);
+        loop {
+            self.infer = infer_base.clone();
+            self.reset_regions(CALL_REGION);
+            for required in &sig.required_regions {
+                self.ensure_required_region(required);
+            }
+            self.scopes.truncate(saved_scope_len);
+            self.scopes.push(scope.clone());
+            self.current_summary = Some(seed.clone());
+            self.summary_using.clear();
+            self.early_returns.clear();
+            self.fn_requirements = sig.required_regions.clone();
+            self.value_regions.clear();
+            let block_ty = self.block(body, &sig.ret);
+            let block_ty = self.resolved(&block_ty);
+            result_region = self.last_region;
+            result_summary_origins = self.last_summary_origins.clone();
+            let mut next = self.current_summary.clone().unwrap_or_default();
+            if !is_void(&block_ty) && self.has_handle(&block_ty) {
+                next.returns.extend(result_summary_origins.iter().copied());
+            }
+            ty = block_ty;
+            if self.report || next == seed {
+                break;
+            }
+            seed = next;
+        }
         self.allow_fixed_array = saved_fixed;
         let ty = self.resolved(&ty);
-        let result_region = self.last_region;
-        let result_summary_origins = self.last_summary_origins.clone();
         if matches!(&ty, Ty::Closure(..)) && self.fn_ty(&sig.ret).is_none() {
             self.error(
                 body.span,
@@ -3428,11 +3452,33 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn inside_origin(origin: Origin) -> Origin {
-        match origin {
-            Origin::Param(i) | Origin::Inside(i) => Origin::Inside(i),
-            other => other,
+    fn load_origins<I>(&self, origins: I) -> BTreeSet<Origin>
+    where
+        I: IntoIterator<Item = Origin>,
+    {
+        let mut out = BTreeSet::new();
+        for origin in origins {
+            match origin {
+                Origin::Param(index) | Origin::Inside(index) => {
+                    out.insert(Origin::Inside(index));
+                    if let Some(summary) = &self.current_summary {
+                        for &(dest, value) in &summary.stores {
+                            if matches!(
+                                dest,
+                                Origin::Param(dest_index) | Origin::Inside(dest_index)
+                                    if dest_index == index
+                            ) {
+                                out.insert(value);
+                            }
+                        }
+                    }
+                }
+                other => {
+                    out.insert(other);
+                }
+            }
         }
+        out
     }
 
     fn storage_origin(origin: Origin) -> Origin {
@@ -3459,18 +3505,16 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn rewrite_origin(origin: Origin, args: &[BTreeSet<Origin>]) -> BTreeSet<Origin> {
+    fn rewrite_origin(
+        &self,
+        origin: Origin,
+        args: &[BTreeSet<Origin>],
+    ) -> BTreeSet<Origin> {
         match origin {
             Origin::Param(index) => args.get(index).cloned().unwrap_or_default(),
             Origin::Inside(index) => args
                 .get(index)
-                .map(|origins| {
-                    origins
-                        .iter()
-                        .copied()
-                        .map(Self::inside_origin)
-                        .collect()
-                })
+                .map(|origins| self.load_origins(origins.iter().copied()))
                 .unwrap_or_default(),
             Origin::Storage(index) => args
                 .get(index)
@@ -3503,9 +3547,9 @@ impl<'a> Checker<'a> {
             ExprKind::Field { target, .. }
             | ExprKind::Index { target, .. }
             | ExprKind::Slice { target, .. } => {
-                for origin in self.summary_origins_of(target, None) {
-                    out.insert(Self::inside_origin(origin));
-                }
+                out.extend(
+                    self.load_origins(self.summary_origins_of(target, None)),
+                );
             }
             ExprKind::Variant { name, payload } => {
                 let unboxed = ty.map_or(false, |ty| self.is_unboxed_option(ty));
@@ -3554,7 +3598,7 @@ impl<'a> Checker<'a> {
                             .map(|arg| self.summary_origins_of(arg, None))
                             .collect();
                         for origin in &sig.summary.returns {
-                            out.extend(Self::rewrite_origin(*origin, &arg_origins));
+                            out.extend(self.rewrite_origin(*origin, &arg_origins));
                         }
                     }
                 }
@@ -3607,8 +3651,8 @@ impl<'a> Checker<'a> {
             .map(|arg| self.summary_origins_of(arg, None))
             .collect();
         for &(dest, value) in &summary.stores {
-            let dest = Self::rewrite_origin(dest, &arg_origins);
-            let value = Self::rewrite_origin(value, &arg_origins);
+            let dest = self.rewrite_origin(dest, &arg_origins);
+            let value = self.rewrite_origin(value, &arg_origins);
             self.record_summary_store(&dest, &value);
         }
         let mut invalidates = BTreeSet::new();
@@ -5081,11 +5125,7 @@ impl<'a> Checker<'a> {
             let mut bindings = Vec::new();
             let value_info = self.value_regions.get(&value.span).cloned();
             let value_summary_origins = self.summary_origins_of(value, None);
-            let binding_summary_origins: BTreeSet<Origin> = value_summary_origins
-                .iter()
-                .copied()
-                .map(Self::inside_origin)
-                .collect();
+            let binding_summary_origins = self.load_origins(value_summary_origins);
             let value_handle_origin = self.expr_handle_origin(value);
             let binding_refs = value_info.as_ref().map(|info| info.refs.clone()).unwrap_or_default();
             let binding_places = value_info.as_ref().map(|info| info.places.clone()).unwrap_or_default();

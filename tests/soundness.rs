@@ -147,3 +147,127 @@ main =
   (put b a)
 end"#);
 }
+
+#[test]
+fn load_after_direct_store_uses_stored_origin() {
+    rejects(r#"
+--@ node node void
+f v0 v1 =
+  v0.next = (.some v1)
+  match v0.next
+  .some v
+    v.name = (new []u8 "zz")
+  .none
+    (puts "-")
+  end
+end
+
+main =
+  mut long := (new node)
+  region short
+    mut s := (new node)
+    (f s long)
+  end
+end"#);
+}
+
+#[test]
+fn load_after_callee_store_uses_stored_origin() {
+    rejects(r#"
+--@ node (option node)
+next-of h =
+  h.next
+end
+
+--@ node node void
+f v0 v1 =
+  v0.next = (.some v1)
+  match (next-of v0)
+  .some v
+    v.name = (new []u8 "zz")
+  .none
+    (puts "-")
+  end
+end
+
+main =
+  mut long := (new node)
+  region short
+    mut s := (new node)
+    (f s long)
+  end
+end"#);
+}
+
+#[test]
+fn load_after_put_uses_stored_origin() {
+    rejects(r#"
+--@ node node void
+f v0 v1 =
+  (put v0 v1)
+  match v0.next
+  .some v
+    v.name = (new []u8 "zz")
+  .none
+    (puts "-")
+  end
+end
+
+main =
+  mut long := (new node)
+  region short
+    mut s := (new node)
+    (f s long)
+  end
+end"#);
+}
+
+#[test]
+fn loop_load_before_store_uses_stored_origin() {
+    rejects(r#"
+--@ node node void
+f v0 v1 =
+  mut done := false
+  while (not done)
+    match v0.next
+    .some v
+      v.name = (new []u8 "zz")
+    .none
+      (puts "-")
+    end
+    v0.next = (.some v1)
+    done = true
+  end
+end
+
+main =
+  mut long := (new node)
+  region short
+    mut s := (new node)
+    (f s long)
+  end
+end"#);
+}
+
+#[test]
+fn legal_store_into_stored_origin_in_same_region() {
+    accepts(r#"
+--@ node node void
+f v0 v1 =
+  v0.next = (.some v1)
+  match v0.next
+  .some v
+    v.name = (new []u8 "zz")
+  .none
+    (puts "-")
+  end
+end
+
+main =
+  region same
+    mut long := (new node)
+    mut s := (new node)
+    (f s long)
+  end
+end"#);
+}
