@@ -24,20 +24,20 @@ end
 compare a b =
   mut i := 0
   mut done := false
-  mut result := 0
+  mut res := 0
   while (and (not done) (and (< i (len a)) (< i (len b))))
     if (< a[i] b[i])
-      result = -1
+      res = -1
       done = true
     else if (> a[i] b[i])
-      result = 1
+      res = 1
       done = true
     else
       i = (+ i 1)
     end
   end
   if done
-    result
+    res
   else if (< (len a) (len b))
     -1
   else if (> (len a) (len b))
@@ -82,21 +82,21 @@ ends-with bytes suffix =
   end
 end
 
---@ []u8 u8 (option u64)
-find-byte bytes byte =
-  mut i := (as u64 0)
+--@ u64 []u8 u8 (option u64)
+find-byte-from start bytes byte =
+  mut i := start
   mut found := false
-  mut result := (as u64 0)
+  mut res := (as u64 0)
   while (and (not found) (< i (len bytes)))
     if (= bytes[i] byte)
-      result = i
+      res = i
       found = true
     else
       i = (+ i 1)
     end
   end
   if found
-    (.some result)
+    (.some res)
   else
     .none
   end
@@ -109,7 +109,7 @@ find bytes needle =
   else
     mut i := (as u64 0)
     mut found := false
-    mut result := (as u64 0)
+    mut res := (as u64 0)
     while (and (not found) (<= (+ i (len needle)) (len bytes)))
       mut j := 0
       mut same := true
@@ -120,14 +120,14 @@ find bytes needle =
         j = (+ j 1)
       end
       if same
-        result = i
+        res = i
         found = true
       else
         i = (+ i 1)
       end
     end
     if found
-      (.some result)
+      (.some res)
     else
       .none
     end
@@ -148,16 +148,16 @@ end
 find-last-byte bytes byte =
   mut i := (len bytes)
   mut found := false
-  mut result := (as u64 0)
+  mut res := (as u64 0)
   while (and (not found) (> i 0))
     i = (- i 1)
     if (= bytes[i] byte)
-      result = i
+      res = i
       found = true
     end
   end
   if found
-    (.some result)
+    (.some res)
   else
     .none
   end
