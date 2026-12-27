@@ -67,6 +67,7 @@ end
         &dir,
         "app/main.mk",
         r#"
+fmt = import "core/fmt"
 point = import "lib/point"
 extra = import "lib/extra"
 
@@ -78,11 +79,11 @@ end
 main =
     a := (point.make-point 2 3)
     b := (extra.add-points a a)
-    (puts point.label)
+    (fmt.println point.label)
     if (= (sum b) 10)
-        (puts "ok")
+        (fmt.println "ok")
     else
-        (puts "bad")
+        (fmt.println "bad")
     end
 end
 "#,
@@ -133,6 +134,7 @@ end
         &dir,
         "main.mk",
         r#"
+fmt = import "core/fmt"
 rl = import "raylib"
 ex = import "extra"
 
@@ -144,11 +146,11 @@ end
 main =
     p := (rl.make-point 3 4)
     q := (new rl.point (.x 10 .y 20))
-    (puts rl.title)
+    (fmt.println rl.title)
     if (= (+ (sum p) (sum q) (ex.point-x p)) 40)
-        (puts "ok")
+        (fmt.println "ok")
     else
-        (puts "bad")
+        (fmt.println "bad")
     end
 end
 "#,
@@ -254,11 +256,14 @@ answer = (plus-base 2)
         &dir,
         "main.mk",
         r#"
+fmt = import "core/fmt"
 m = import "lib/math"
 
 main =
     if (= m.answer 42)
-        (puts "ok")
+        (fmt.println "ok")
+    else
+        (fmt.println "bad")
     end
 end
 "#,

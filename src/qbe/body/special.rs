@@ -14,7 +14,6 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         if let ExprKind::Name(name) = &callee.kind {
             match name.as_str() {
                 "new" => return self.lower_new(expr, args),
-                "puts" => return self.lower_puts(args),
                 "copy" => return self.lower_copy(args),
                 "clone" => return self.lower_clone(args),
                 "transmute" => return self.lower_transmute(args),
@@ -239,19 +238,6 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         self.write_bytes_to_handle(&handle, 0, &buf, info.layout.size);
         Ok(Val::Long(handle))
-    }
-
-    fn lower_puts(&mut self, args: &[Expr]) -> Result<Val, String> {
-        if args.len() != 1 {
-            return Err("`puts` takes 1 argument".to_string());
-        }
-        let value = self.lower_expr(&args[0])?;
-        let slice = match &value {
-            Val::Slice(slot) => self.ptr_reg(slot),
-            _ => return Err("`puts` needs a slice value".to_string()),
-        };
-        self.call_void("$bamm_puts", &[format!("l {slice}")]);
-        Ok(Val::Void)
     }
 
     fn lower_new(&mut self, expr: &Expr, args: &[Expr]) -> Result<Val, String> {

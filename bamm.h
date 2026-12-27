@@ -176,7 +176,4 @@ void bamm_slice_append(const bamm_slice *s, const void *value, size_t elem_size,
 size_t bamm_table_find(const bamm_slice *keys, size_t key_size, int key_kind,
                        const void *key);
 
-// Print a byte slice followed by a newline to stdout.
-void bamm_puts(const bamm_slice *s);
-
 #endif // BAMM_H

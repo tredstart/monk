@@ -1320,17 +1320,4 @@ size_t bamm_table_find(const bamm_slice *keys, size_t key_size, int key_kind,
     return len;
 }
 
-void bamm_puts(const bamm_slice *s) {
-    require_init();
-    slice_validate(s, 1, "puts");
-    if (s->len != 0) {
-        bamm_handle_entry *e = entry_of(s->storage);
-        const unsigned char *p = e->base + s->offset;
-        if (fwrite(p, 1, s->len, stdout) != s->len)
-            bamm_panic("puts: write failed");
-    }
-    if (fputc('\n', stdout) == EOF) bamm_panic("puts: write failed");
-    if (fflush(stdout) != 0) bamm_panic("puts: flush failed");
-}
-
 // --- non-owning slices ------------------------------------------------------

@@ -872,39 +872,6 @@ static void test_bound_handles(void) {
     check_clean("bound_handles");
 }
 
-static void test_puts(void) {
-    int fds[2];
-    CHECK(pipe(fds) == 0);
-    int saved = dup(STDOUT_FILENO);
-    CHECK(saved >= 0);
-    fflush(stdout);
-    CHECK(dup2(fds[1], STDOUT_FILENO) >= 0);
-    close(fds[1]);
-
-    bamm_handle hello = bamm_alloc(5, 1);
-    bamm_handle_write(hello, 0, "hello", 5);
-    bamm_slice hs;
-    bamm_slice_all(hello, 1, &hs);
-    bamm_puts(&hs);
-
-    bamm_handle empty = bamm_alloc(0, 1);
-    bamm_slice es;
-    bamm_slice_all(empty, 1, &es);
-    bamm_puts(&es);
-
-    fflush(stdout);
-    CHECK(dup2(saved, STDOUT_FILENO) >= 0);
-    close(saved);
-    char buf[16];
-    ssize_t n = read(fds[0], buf, sizeof buf);
-    close(fds[0]);
-    CHECK(n == 7);
-    CHECK(n == 7 && memcmp(buf, "hello\n\n", 7) == 0);
-    bamm_invalidate(hello);
-    bamm_invalidate(empty);
-    check_clean("puts");
-}
-
 static void test_leak_tools(void) {
     bamm_stats st;
     CHECK(bamm_leak_check(&st) == 1);
@@ -961,7 +928,6 @@ int main(int argc, char **argv) {
     test_table_find();
     test_escape_slice_storage();
     test_bound_handles();
-    test_puts();
     test_leak_tools();
 
     expect_trap(trap_dead_handle, "dead handle");

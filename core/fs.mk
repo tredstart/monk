@@ -10,6 +10,27 @@ enum fs-error =
   close-failed
   remove-failed
   rename-failed
+  invalid-path
+end
+
+--@ fs-error []u8
+error-message error =
+  match error
+  .open-failed
+    "open failed"
+  .read-failed
+    "read failed"
+  .write-failed
+    "write failed"
+  .close-failed
+    "close failed"
+  .remove-failed
+    "remove failed"
+  .rename-failed
+    "rename failed"
+  .invalid-path
+    "invalid path"
+  end
 end
 
 // POSIX open constants and 0666 creation mode (masked by the process umask).
@@ -55,6 +76,19 @@ append-bytes left right =
     j = (+ j 1)
   end
   out
+end
+
+--@ []u8 bool
+valid-path path =
+  mut i := 0
+  mut ok := true
+  while (and ok (< i (len path)))
+    if (= path[i] 0)
+      ok = false
+    end
+    i = (+ i 1)
+  end
+  ok
 end
 
 --@ i32 (result []u8 fs-error)
@@ -111,21 +145,25 @@ end
 
 --@ []u8 (result []u8 fs-error)
 read-file path =
-  fd := (c-open (cstr path) read-only 0)
-  if (< fd 0)
-    .err .open-failed
+  if (not (valid-path path))
+    .err .invalid-path
   else
-    result := (read-all-fd fd)
-    closed := (c-close fd)
-    match result
-    .ok bytes
-      if (< closed 0)
-        .err .close-failed
-      else
-        .ok bytes
+    fd := (c-open (cstr path) read-only 0)
+    if (< fd 0)
+      .err .open-failed
+    else
+      result := (read-all-fd fd)
+      closed := (c-close fd)
+      match result
+      .ok bytes
+        if (< closed 0)
+          .err .close-failed
+        else
+          .ok bytes
+        end
+      .err e
+        (.err e)
       end
-    .err e
-      (.err e)
     end
   end
 end
@@ -147,54 +185,68 @@ end
 
 --@ []u8 []u8 (result u64 fs-error)
 write-file path data =
-  fd := (c-open (cstr path) create-truncate-write create-mode)
-  if (< fd 0)
-    .err .open-failed
+  if (not (valid-path path))
+    .err .invalid-path
   else
-    result := (write-all-fd fd data)
-    closed := (c-close fd)
-    match result
-    .ok written
-      if (< closed 0)
-        .err .close-failed
-      else
-        .ok written
+    fd := (c-open (cstr path) create-truncate-write create-mode)
+    if (< fd 0)
+      .err .open-failed
+    else
+      result := (write-all-fd fd data)
+      closed := (c-close fd)
+      match result
+      .ok written
+        if (< closed 0)
+          .err .close-failed
+        else
+          .ok written
+        end
+      .err e
+        (.err e)
       end
-    .err e
-      (.err e)
     end
   end
 end
 
 --@ []u8 []u8 (result u64 fs-error)
 append-file path data =
-  fd := (c-open (cstr path) create-append-write create-mode)
-  if (< fd 0)
-    .err .open-failed
+  if (not (valid-path path))
+    .err .invalid-path
   else
-    result := (write-all-fd fd data)
-    closed := (c-close fd)
-    match result
-    .ok written
-      if (< closed 0)
-        .err .close-failed
-      else
-        .ok written
+    fd := (c-open (cstr path) create-append-write create-mode)
+    if (< fd 0)
+      .err .open-failed
+    else
+      result := (write-all-fd fd data)
+      closed := (c-close fd)
+      match result
+      .ok written
+        if (< closed 0)
+          .err .close-failed
+        else
+          .ok written
+        end
+      .err e
+        (.err e)
       end
-    .err e
-      (.err e)
     end
   end
 end
 
 --@ []u8 bool
 file-exists path =
-  (= (c-access (cstr path) 0) 0)
+  if (valid-path path)
+    (= (c-access (cstr path) 0) 0)
+  else
+    false
+  end
 end
 
 --@ []u8 (result bool fs-error)
 remove-file path =
-  if (< (c-unlink (cstr path)) 0)
+  if (not (valid-path path))
+    .err .invalid-path
+  else if (< (c-unlink (cstr path)) 0)
     .err .remove-failed
   else
     .ok true
@@ -203,7 +255,9 @@ end
 
 --@ []u8 []u8 (result bool fs-error)
 rename-file from to =
-  if (< (c-rename (cstr from) (cstr to)) 0)
+  if (or (not (valid-path from)) (not (valid-path to)))
+    .err .invalid-path
+  else if (< (c-rename (cstr from) (cstr to)) 0)
     .err .rename-failed
   else
     .ok true

@@ -5,6 +5,8 @@
 // extern names are not exported: wrap them in ordinary Monk functions so
 // callers only see normal Monk values.
 
+fmt = import "core/fmt"
+
 // ptr and other c types are only available on extern function calls
 
 --@ ptr u64
@@ -30,9 +32,9 @@ end
 main =
   n := (text-length "extern")
   if (= n 6)
-    (puts "strlen ok")
+    (fmt.println "strlen ok")
   else
-    (puts "strlen bad")
+    (fmt.println "strlen bad")
   end
   (say "puts ok\n")
 end

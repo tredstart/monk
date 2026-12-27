@@ -1,7 +1,8 @@
-use monk::{check, parse};
+use monk::{check, load_file, parse};
 
 fn check_src(src: &str) -> Vec<String> {
-    let program = parse(src).unwrap();
+    let src = format!("--@ []u8 void\nsay bytes =\nend\n{src}");
+    let program = parse(&src).unwrap();
     check(&program)
         .into_iter()
         .map(|error| error.message)
@@ -719,7 +720,7 @@ end
 }
 
 #[test]
-fn checks_option_sugar_using_scope_and_puts() {
+fn checks_option_sugar_and_using_scope() {
     assert_ok(
         r#"
 type point =
@@ -807,11 +808,6 @@ escape-slice-bytes count =
         (escape bytes)
     end
 end
-
---@ []u8 void
-say bytes =
-    (puts bytes)
-end
 "#,
     );
     assert_err(
@@ -859,12 +855,12 @@ end
     );
     assert_err(
         r#"
---@ i32 void
-bad x =
-    (puts x)
+--@ []u8 void
+bad bytes =
+    (puts bytes)
 end
 "#,
-        "expected []u8",
+        "unknown function `puts`",
     );
 }
 
@@ -2571,7 +2567,7 @@ main =
     bytes := (new []u8 "Alpha")
     get := (fn i = bytes[i] end)
     (invalidate bytes)
-    (puts (new []u8 [(get 0) (get 1) (get 2) (get 3) (get 4)]))
+    (say (new []u8 [(get 0) (get 1) (get 2) (get 3) (get 4)]))
 end
 "#,
         "`invalidate` needs a unique handle; `bytes` is aliased",
@@ -3263,7 +3259,7 @@ main =
             .some same-o
                 same-o.prev = (.some x)
             .none
-                (puts "none")
+                (say "none")
             end
         end
     end
@@ -3479,7 +3475,10 @@ end
 
 #[test]
 fn checks_tour_example() {
-    assert_ok(include_str!("../examples/tour.mk"));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/tour.mk");
+    let program = load_file(&path).unwrap();
+    let errors = check(&program);
+    assert!(errors.is_empty(), "expected no errors, got {errors:?}");
 }
 
 #[test]
@@ -3553,7 +3552,7 @@ main =
     region tmp
         (rename a)
     end
-    (puts a.name)
+    (say a.name)
 end
 "#,
         "outlive",
@@ -3574,7 +3573,7 @@ end
 main =
     mut a := (new node)
     (rename a)
-    (puts a.name)
+    (say a.name)
 end
 "#,
     );
@@ -3604,9 +3603,9 @@ main =
     end
     match l.head
     .some n
-        (puts n.name)
+        (say n.name)
     .none
-        (puts "-")
+        (say "-")
     end
 end
 "#,
@@ -3636,10 +3635,10 @@ main =
         .some a
             a.name = (new []u8 "zz")
         .none
-            (puts "-")
+            (say "-")
         end
     end
-    (puts v.name)
+    (say v.name)
 end
 "#,
         "outlive",
@@ -3664,9 +3663,9 @@ main =
     .some a
         a.name = (new []u8 "zz")
     .none
-        (puts "-")
+        (say "-")
     end
-    (puts v.name)
+    (say v.name)
 end
 "#,
     );
@@ -3696,7 +3695,7 @@ main =
 end
 "#;
     assert_err(
-        &base.replace("%s", "    (puts n.name)"),
+        &base.replace("%s", "    (say n.name)"),
         "storage",
     );
     assert_ok(&base.replace("%s", ""));
@@ -3787,7 +3786,7 @@ main =
 %s
 end
 "#;
-    assert_err(&base.replace("%s", "    (puts n.name)"), "storage");
+    assert_err(&base.replace("%s", "    (say n.name)"), "storage");
     assert_ok(&base.replace("%s", ""));
 }
 
@@ -3845,7 +3844,7 @@ end
 main =
     mut v := (new node (.name "v"))
     %s
-    (puts v.name)
+    (say v.name)
 end
 "#;
     assert_err(
@@ -3878,10 +3877,10 @@ main =
         .some b
           %s
         .none
-          (puts "-")
+          (say "-")
         end
       .none
-        (puts "-")
+        (say "-")
       end
     end
   end
@@ -3923,7 +3922,7 @@ main =
     e := (count (copy nums main))
     f := (len blank)
     g := fresh[1]
-    (puts words[0])
+    (say words[0])
     0
 end
 "#,

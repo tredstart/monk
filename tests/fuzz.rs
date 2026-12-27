@@ -265,31 +265,35 @@ end
 
 --@ node void
 show x =
-  (puts x.name)
+  (say x.name)
   match x.next
   .some a
-    (puts a.name)
+    (say a.name)
     match a.next
     .some b
-      (puts b.name)
+      (say b.name)
     .none
-      (puts "-")
+      (say "-")
     end
   .none
-    (puts "-")
+    (say "-")
   end
   match x.prev
   .some c
-    (puts c.name)
+    (say c.name)
     match c.prev
     .some d
-      (puts d.name)
+      (say d.name)
     .none
-      (puts "-")
+      (say "-")
     end
   .none
-    (puts "-")
+    (say "-")
   end
+end
+
+--@ []u8 void
+say x =
 end
 "#;
 
@@ -311,13 +315,13 @@ fn matched(out: &mut String, indent: usize, value: &str, bind: Var, body: &[Stmt
     line(out, indent, &format!(".some v{bind}"));
     print_body(out, indent + 1, body);
     line(out, indent, ".none");
-    line(out, indent + 1, "(puts \"-\")");
+    line(out, indent + 1, "(say \"-\")");
     line(out, indent, "end");
 }
 
 fn print_body(out: &mut String, n: usize, body: &[Stmt]) {
     if body.is_empty() {
-        line(out, n, "(puts \"-\")");
+        line(out, n, "(say \"-\")");
     }
     for stmt in body {
         match stmt {
@@ -764,7 +768,8 @@ fn shape(p: &Program) -> String {
 /// Compiles and runs one program. `Ok(false)` means the binary crashed.
 fn run_real(src: &str) -> Result<bool, String> {
     use std::process::Command;
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("fuzz");
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("fuzz-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("case.mk"), src).map_err(|e| e.to_string())?;
     let built = Command::new(env!("CARGO_BIN_EXE_monk"))
@@ -801,8 +806,14 @@ fn fuzz() {
     let (mut accepted, mut unsound) = (0u64, 0u64);
     let mut found: BTreeMap<String, (u64, &str, String)> = BTreeMap::new();
 
-    for _ in 0..iters {
+    let shard = env_number("FUZZ_SHARD", 0);
+    let shards = env_number("FUZZ_SHARDS", 1);
+
+    for i in 0..iters {
         let program = generate(&mut rng);
+        if i % shards != shard {
+            continue;
+        }
         let verdict = judge(&program);
         if verdict == Verdict::Rejected {
             continue;

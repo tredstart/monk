@@ -14,13 +14,14 @@ Lua sprinkled with occasional type and memory safety.
 # Hello there
 
 ```monk
+fmt = import "core/fmt"
 general-kenobi = true
 
 main =
   if general-kenobi
-    (puts "Hello there!")
+    (fmt.println "Hello there!")
   else
-    (puts "General Kenobi!")
+    (fmt.println "General Kenobi!")
   end
 end
 ```

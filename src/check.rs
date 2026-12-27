@@ -3458,23 +3458,22 @@ impl<'a> Checker<'a> {
     {
         let mut out = BTreeSet::new();
         for origin in origins {
-            match origin {
-                Origin::Param(index) | Origin::Inside(index) => {
-                    out.insert(Origin::Inside(index));
-                    if let Some(summary) = &self.current_summary {
-                        for &(dest, value) in &summary.stores {
-                            if matches!(
-                                dest,
-                                Origin::Param(dest_index) | Origin::Inside(dest_index)
-                                    if dest_index == index
-                            ) {
-                                out.insert(value);
-                            }
+            let base = match origin {
+                Origin::Param(i) | Origin::Inside(i) => Origin::Inside(i),
+                other => other,
+            };
+            out.insert(base);
+            if let Some(summary) = &self.current_summary {
+                for &(dest, value) in &summary.stores {
+                    let same_object = match (origin, dest) {
+                        (Origin::Param(i) | Origin::Inside(i), Origin::Param(j) | Origin::Inside(j)) => {
+                            i == j
                         }
+                        _ => dest == origin,
+                    };
+                    if same_object {
+                        out.insert(value);
                     }
-                }
-                other => {
-                    out.insert(other);
                 }
             }
         }
@@ -3579,7 +3578,7 @@ impl<'a> Checker<'a> {
                     "clone" | "transmute/deep" | "map" => {
                         out.insert(self.summary_alloc_origin());
                     }
-                    "as" | "len" | "puts" | "invalidate" | "append" | "table-entries"
+                    "as" | "len" | "invalidate" | "append" | "table-entries"
                     | "not" | "+" | "-" | "*" | "/" | "%" | "<" | "<=" | ">" | ">="
                     | "=" | "not=" | "and" | "or" => {}
                     _ if self.types.contains_key(name) => {
@@ -3629,6 +3628,24 @@ impl<'a> Checker<'a> {
                 summary.add_store(*dest, *value);
             }
         }
+    }
+
+    fn record_summary_value_store(
+        &mut self,
+        dest: &BTreeSet<Origin>,
+        value: &Expr,
+        ty: &Ty,
+    ) {
+        if !self.has_handle(ty) {
+            return;
+        }
+        let value_origins = self.summary_origins_of(value, Some(ty));
+        self.record_summary_store(dest, &value_origins);
+    }
+
+    fn record_alloc_summary_store(&mut self, value: &Expr, ty: &Ty) {
+        let dest = BTreeSet::from([self.summary_alloc_origin()]);
+        self.record_summary_value_store(&dest, value, ty);
     }
 
     fn record_summary_invalidate(&mut self, origins: &BTreeSet<Origin>) {
@@ -4332,6 +4349,7 @@ impl<'a> Checker<'a> {
             }
             let dest = self.current_region();
             self.ensure_store_outlives(value, &actual, dest, None, "slice literal");
+            self.record_alloc_summary_store(value, &actual);
             if explicit_elem.is_none() {
                 match &elem_ty {
                     None => elem_ty = Some(actual.clone()),
@@ -6356,7 +6374,8 @@ impl<'a> Checker<'a> {
 
     fn check_initializer_value(&mut self, value: &Expr, ty: &Ty) {
         let actual = self.expr(value, ty);
-        if has_ptr(&self.resolved(&actual)) {
+        let actual = self.resolved(&actual);
+        if has_ptr(&actual) {
             self.error(
                 value.span,
                 "`ptr` cannot be stored in a field or initializer",
@@ -6366,6 +6385,7 @@ impl<'a> Checker<'a> {
         self.typed_handle_value(value, ty);
         let dest = self.current_region();
         self.ensure_store_outlives(value, &actual, dest, None, "initializer");
+        self.record_alloc_summary_store(value, &actual);
     }
 
     fn new_expr(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
@@ -6510,6 +6530,7 @@ impl<'a> Checker<'a> {
                     ExprKind::List(values) => {
                         for value in values {
                             let actual = self.expr(value, &elem_ty);
+                            let actual = self.resolved(&actual);
                             self.mark_aliased(value, &actual);
                             self.typed_handle_value(value, &actual);
                             let dest = self.current_region();
@@ -6520,6 +6541,7 @@ impl<'a> Checker<'a> {
                                 None,
                                 "slice initializer",
                             );
+                            self.record_alloc_summary_store(value, &actual);
                         }
                     }
                     ExprKind::Str(_) if matches!(elem_ty, Ty::Int(Int::U8)) => {
@@ -6910,8 +6932,7 @@ impl<'a> Checker<'a> {
             }
             if self.has_handle(&value_ty) {
                 let dest_origins = self.summary_origins_of(&args[0], None);
-                let value_origins = self.summary_origins_of(&args[1], Some(&value_ty));
-                self.record_summary_store(&dest_origins, &value_origins);
+                self.record_summary_value_store(&dest_origins, &args[1], &value_ty);
             }
         }
         self.last_region = fallback;
@@ -7350,7 +7371,6 @@ impl<'a> Checker<'a> {
             "=" | "not=" => Some(self.equality_call(name, args, span)),
             "and" | "or" => Some(self.bool_call(name, args, span)),
             "not" => Some(self.not_call(args, span)),
-            "puts" => Some(self.puts_call(args, span)),
             _ => None,
         }
     }
@@ -7368,15 +7388,6 @@ impl<'a> Checker<'a> {
             self.expr(arg, &Ty::Unknown);
         }
         false
-    }
-
-    fn puts_call(&mut self, args: &[Expr], span: Span) -> Ty {
-        if self.check_arity("puts", args, 1, span) {
-            let bytes = Ty::Slice(Box::new(Ty::Int(Int::U8)));
-            self.expr(&args[0], &bytes);
-        }
-        self.last_region = self.current_region();
-        Ty::Void
     }
 
     fn len_call(&mut self, args: &[Expr], span: Span) -> Ty {
@@ -8314,12 +8325,14 @@ impl<'a> Checker<'a> {
         for ((_, field_ty), arg) in fields.iter().zip(args) {
             let expected = substitute(field_ty, &subst);
             let actual = self.expr(arg, &expected);
-            if has_ptr(&self.resolved(&actual)) {
+            let actual = self.resolved(&actual);
+            if has_ptr(&actual) {
                 self.error(arg.span, "`ptr` cannot be stored in a product field");
             }
             self.mark_aliased(arg, &actual);
             let dest = self.current_region();
             self.ensure_store_outlives(arg, &actual, dest, None, "constructor field");
+            self.record_alloc_summary_store(arg, &actual);
         }
         let type_args: Vec<Ty> = type_args.iter().map(|ty| self.resolved(ty)).collect();
         self.last_region = self.current_region();

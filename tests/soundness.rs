@@ -14,6 +14,10 @@ end
 put x y =
   x.next = (.some y)
 end
+
+--@ []u8 void
+say x =
+end
 "#;
 
 fn errors(body: &str) -> Vec<String> {
@@ -68,7 +72,7 @@ main =
       .some a
         a.next = (.some x)
       .none
-        (puts "n")
+        (say "n")
       end
     end
   end
@@ -94,9 +98,9 @@ main =
   (invalidate l)
   match got
   .some a
-    (puts a.name)
+    (say a.name)
   .none
-    (puts "n")
+    (say "n")
   end
 end"#);
 }
@@ -115,7 +119,7 @@ main =
       .some a
         keep.next = (.some a)
       .none
-        (puts "n")
+        (say "n")
       end
       (invalidate c)
     end
@@ -158,7 +162,7 @@ f v0 v1 =
   .some v
     v.name = (new []u8 "zz")
   .none
-    (puts "-")
+    (say "-")
   end
 end
 
@@ -186,7 +190,7 @@ f v0 v1 =
   .some v
     v.name = (new []u8 "zz")
   .none
-    (puts "-")
+    (say "-")
   end
 end
 
@@ -209,7 +213,7 @@ f v0 v1 =
   .some v
     v.name = (new []u8 "zz")
   .none
-    (puts "-")
+    (say "-")
   end
 end
 
@@ -233,7 +237,7 @@ f v0 v1 =
     .some v
       v.name = (new []u8 "zz")
     .none
-      (puts "-")
+      (say "-")
     end
     v0.next = (.some v1)
     done = true
@@ -259,7 +263,7 @@ f v0 v1 =
   .some v
     v.name = (new []u8 "zz")
   .none
-    (puts "-")
+    (say "-")
   end
 end
 
@@ -268,6 +272,160 @@ main =
     mut long := (new node)
     mut s := (new node)
     (f s long)
+  end
+end"#);
+}
+
+#[test]
+fn direct_store_case_from_fuzzer_is_rejected() {
+    rejects(r#"
+--@ node node void
+f v0 v1 =
+  v0.next = (.some v1)
+  match v0.next
+  .some v
+    v.name = (new []u8 "zz")
+  .none
+    (say "-")
+  end
+end
+
+main =
+  mut long := (new node)
+  region short
+    mut s := (new node)
+    (f s long)
+  end
+  (say long.name)
+end"#);
+}
+
+#[test]
+fn load_from_local_origin_uses_stored_origin() {
+    rejects(r#"
+--@ node void
+f v1 =
+  mut x := (new node)
+  x.next = (.some v1)
+  match x.next
+  .some v
+    v.name = (new []u8 "zz")
+  .none
+    (say "-")
+  end
+end
+
+main =
+  mut long := (new node)
+  region short
+    (f long)
+  end
+end"#);
+}
+
+#[test]
+fn load_from_storage_origin_uses_stored_origin() {
+    rejects(r#"
+--@ list node void
+f l v =
+  using l
+    mut x := (new node)
+    x.next = (.some v)
+    match x.next
+    .some y
+      y.name = (new []u8 "zz")
+    .none
+      (say "-")
+    end
+  end
+end
+
+main =
+  mut long := (new node)
+  region short
+    mut l := (new list)
+    (f l long)
+  end
+end"#);
+}
+
+#[test]
+fn new_initializer_store_is_rejected() {
+    rejects(r#"
+--@ node void
+f v1 =
+  mut h := (new node (.next (.some v1)))
+  match h.next
+  .some v
+    v.name = (new []u8 "zz")
+  .none
+    (say "-")
+  end
+end
+
+main =
+  mut long := (new node)
+  region short
+    (f long)
+  end
+end"#);
+}
+
+#[test]
+fn bare_constructor_store_is_rejected() {
+    rejects(r#"
+--@ node void
+f v1 =
+  mut h := (node "x" (.some v1))
+  match h.next
+  .some v
+    v.name = (new []u8 "zz")
+  .none
+    (say "-")
+  end
+end
+
+main =
+  mut long := (new node)
+  region short
+    (f long)
+  end
+end"#);
+}
+
+#[test]
+fn slice_literal_store_is_rejected() {
+    rejects(r#"
+--@ node void
+f v1 =
+  mut xs := [v1]
+  mut h := xs[0]
+  h.name = (new []u8 "zz")
+end
+
+main =
+  mut long := (new node)
+  region short
+    (f long)
+  end
+end"#);
+}
+
+#[test]
+fn append_store_is_rejected() {
+    rejects(r#"
+--@ node void
+f v1 =
+  mut xs := (new [..]node 0)
+  (append xs v1)
+  mut h := xs[0]
+  h.name = (new []u8 "zz")
+end
+
+main =
+  mut long := (new node)
+  region short
+    (f long)
   end
 end"#);
 }
