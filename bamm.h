@@ -176,4 +176,40 @@ void bamm_slice_append(const bamm_slice *s, const void *value, size_t elem_size,
 size_t bamm_table_find(const bamm_slice *keys, size_t key_size, int key_kind,
                        const void *key);
 
+// --- builtin formatting and stdout -----------------------------------------
+
+enum {
+    BAMM_PIECE_STATIC = 0,
+    BAMM_PIECE_SLICE = 1,
+    BAMM_PIECE_SIGNED = 2,
+    BAMM_PIECE_UNSIGNED = 3,
+    BAMM_PIECE_F32 = 4,
+    BAMM_PIECE_F64 = 5,
+    BAMM_PIECE_BOOL = 6
+};
+
+// One template chunk or formatted value. Meaning of a/b/c depends on kind:
+//   STATIC:   a = pointer to bytes, b = length
+//   SLICE:    a = storage handle, b = offset, c = length
+//   SIGNED:   a = sign-extended 64-bit value bits
+//   UNSIGNED: a = 64-bit value bits
+//   F32/F64:  a = pointer to a stack slot holding the raw value
+//   BOOL:     a = 0 or 1
+typedef struct bamm_piece {
+    uint64_t kind;
+    uint64_t a;
+    uint64_t b;
+    uint64_t c;
+} bamm_piece;
+
+// Format pieces into a new []u8 allocated in `dest`. Slice pieces are
+// bounds-checked; dead storage panics. Empty output allocates a live
+// zero-length handle in `dest`.
+void bamm_format(bamm_arena_id dest, const bamm_piece *pieces, size_t count,
+                 bamm_slice *out);
+
+// Write a byte slice to stdout, optionally followed by a newline. Retries
+// partial writes and ignores write errors.
+void bamm_write_stdout(const bamm_slice *s, int newline);
+
 #endif // BAMM_H

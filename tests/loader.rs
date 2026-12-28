@@ -67,7 +67,6 @@ end
         &dir,
         "app/main.mk",
         r#"
-fmt = import "core/fmt"
 point = import "lib/point"
 extra = import "lib/extra"
 
@@ -79,11 +78,11 @@ end
 main =
     a := (point.make-point 2 3)
     b := (extra.add-points a a)
-    (fmt.println point.label)
+    (println point.label)
     if (= (sum b) 10)
-        (fmt.println "ok")
+        (println "ok")
     else
-        (fmt.println "bad")
+        (println "bad")
     end
 end
 "#,
@@ -134,7 +133,6 @@ end
         &dir,
         "main.mk",
         r#"
-fmt = import "core/fmt"
 rl = import "raylib"
 ex = import "extra"
 
@@ -146,11 +144,11 @@ end
 main =
     p := (rl.make-point 3 4)
     q := (new rl.point (.x 10 .y 20))
-    (fmt.println rl.title)
+    (println rl.title)
     if (= (+ (sum p) (sum q) (ex.point-x p)) 40)
-        (fmt.println "ok")
+        (println "ok")
     else
-        (fmt.println "bad")
+        (println "bad")
     end
 end
 "#,
@@ -256,14 +254,13 @@ answer = (plus-base 2)
         &dir,
         "main.mk",
         r#"
-fmt = import "core/fmt"
 m = import "lib/math"
 
 main =
     if (= m.answer 42)
-        (fmt.println "ok")
+        (println "ok")
     else
-        (fmt.println "bad")
+        (println "bad")
     end
 end
 "#,
@@ -273,5 +270,56 @@ end
     assert!(errors.is_empty(), "expected no errors, got {errors:?}");
     let checked = check_typed(&program).unwrap();
     lower(&program, &checked).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn rejects_reserved_builtin_names_in_entry_and_modules() {
+    let dir = temp_dir("reserved");
+    write(&dir, "main.mk", "format = 1\n");
+    let errors = load_file(&dir.join("main.mk")).unwrap_err();
+    assert!(
+        errors.iter().any(|error| {
+            error
+                .message
+                .contains("`format` is reserved and cannot be defined or bound")
+        }),
+        "expected reserved name error, got {errors:?}"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+
+    let dir = temp_dir("reserved-module");
+    write(&dir, "lib/bad.mk", "abs = 1\n");
+    write(
+        &dir,
+        "main.mk",
+        "m = import \"lib/bad\"\nmain = 0 end\n",
+    );
+    let errors = load_file(&dir.join("main.mk")).unwrap_err();
+    assert!(
+        errors.iter().any(|error| {
+            error
+                .message
+                .contains("`abs` is reserved and cannot be defined or bound")
+        }),
+        "expected reserved module name error, got {errors:?}"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+
+    let dir = temp_dir("reserved-local");
+    write(
+        &dir,
+        "main.mk",
+        "--@ i32\nmain =\n    mut print := 1\n    print\nend\n",
+    );
+    let errors = load_file(&dir.join("main.mk")).unwrap_err();
+    assert!(
+        errors.iter().any(|error| {
+            error
+                .message
+                .contains("`print` is reserved and cannot be defined or bound")
+        }),
+        "expected reserved local binding error, got {errors:?}"
+    );
     fs::remove_dir_all(&dir).unwrap();
 }

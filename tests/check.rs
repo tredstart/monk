@@ -4002,3 +4002,136 @@ fn rejects_fixed_array_moves_and_growth() {
         "`escape` is not supported for fixed array type",
     );
 }
+
+#[test]
+fn rejects_invalid_format_and_print_calls() {
+    assert_err(
+        "main =\n    (format)\nend\n",
+        "`format` takes at least 1 argument",
+    );
+    assert_err(
+        "main =\n    (println)\nend\n",
+        "`println` takes at least 1 argument",
+    );
+    assert_err(
+        "main =\n    (format \"{} {}\" 1)\nend\n",
+        "2 placeholder(s), but 1 argument(s) were given",
+    );
+    assert_err(
+        "main =\n    (format \"{}\" 1 2)\nend\n",
+        "1 placeholder(s), but 2 argument(s) were given",
+    );
+    assert_err(
+        "main =\n    (println \"{}\" 1 2)\nend\n",
+        "1 placeholder(s), but 2 argument(s) were given",
+    );
+    assert_err(
+        "main =\n    (println \"{\" 1)\nend\n",
+        "invalid `{` brace",
+    );
+    assert_err(
+        "main =\n    (println \"}\")\nend\n",
+        "unmatched `}` brace",
+    );
+    assert_err(
+        "--@ []u8\nfmt = \"{}\"\nmain =\n    (format fmt 1 2)\nend\n",
+        "format template must be a string literal when multiple arguments are given",
+    );
+    assert_err(
+        "type point =\n    x i32\nend\nmain =\n    p := (new point (.x 1))\n    (println p)\nend\n",
+        "cannot format value of type point",
+    );
+    assert_err(
+        "--@ (t type) (x t)\nshow t x =\n    (println x)\nend\nmain =\n    (show i32 1)\nend\n",
+        "cannot format value of type t",
+    );
+    assert_err(
+        "main =\n    (println (new []i32 1))\nend\n",
+        "cannot format value of type []i32",
+    );
+}
+
+#[test]
+fn rejects_invalid_numeric_builtin_calls() {
+    assert_err(
+        "--@ i32 i64 i32\nbad a b =\n    (min a b)\nend\n",
+        "`min` needs matching numeric types",
+    );
+    assert_err(
+        "--@ i32 u32 i32\nbad a b =\n    (clamp a b 0)\nend\n",
+        "`clamp` needs matching numeric types",
+    );
+    assert_err(
+        "--@ u32 u32\nbad x =\n    (abs x)\nend\n",
+        "`abs` needs a signed integer or float, found u32",
+    );
+    assert_err(
+        "--@ u64 u64\nbad x =\n    (abs x)\nend\n",
+        "`abs` needs a signed integer or float, found u64",
+    );
+    assert_err(
+        "--@ f64 f64 f64\nbad a b =\n    (mod a b)\nend\n",
+        "`mod` needs integer types, found f64",
+    );
+    assert_err(
+        "--@ (t type) (x t)\nbad t x =\n    (abs x)\nend\n",
+        "`abs` needs concrete numeric types, found t",
+    );
+    assert_err(
+        "--@ (t type) (a t) (b t)\nbad t a b =\n    (min a b)\nend\n",
+        "`min` needs concrete numeric types, found t",
+    );
+    assert_err(
+        "main =\n    (mod \"a\" 2)\nend\n",
+        "`mod` needs numeric arguments",
+    );
+    assert_err(
+        "main =\n    (abs true)\nend\n",
+        "`abs` needs numeric arguments",
+    );
+    assert_err(
+        "main =\n    (mod 1)\nend\n",
+        "`mod` takes 2 arguments, not 1",
+    );
+    assert_ok(
+        "--@ i64\nx = (min 1 2)\nend\n",
+    );
+    assert_ok(
+        "--@ f32\nx = (abs 1.5)\nend\n",
+    );
+    assert_ok(
+        "main =\n    (println \"{} {} {} {}\" (abs -3) (min 4 2) (max 1 5) (clamp 9 1 4))\nend\n",
+    );
+}
+
+#[test]
+fn rejects_reserved_builtin_names() {
+    assert_err(
+        "format = 1\n",
+        "`format` is reserved and cannot be defined or bound",
+    );
+    assert_err(
+        "--@ i32 i32\nprint x = x\nend\n",
+        "`print` is reserved and cannot be defined or bound",
+    );
+    assert_err(
+        "type abs =\n    x i32\nend\n",
+        "`abs` is reserved and cannot be defined or bound",
+    );
+    assert_err(
+        "type (pair format) =\n    x i32\nend\n",
+        "`format` is reserved and cannot be defined or bound",
+    );
+    assert_err(
+        "--@ i32 i32\nf format =\n    format\nend\n",
+        "`format` is reserved and cannot be defined or bound",
+    );
+    assert_err(
+        "main =\n    mut clamp := 1\n    clamp\nend\n",
+        "`clamp` is reserved and cannot be defined or bound",
+    );
+    assert_err(
+        "main =\n    match (.some 1)\n    .some format\n        format\n    .none\n        0\n    end\nend\n",
+        "`format` is reserved and cannot be defined or bound",
+    );
+}

@@ -4,6 +4,7 @@ use std::fmt;
 use crate::ast::*;
 use crate::span::{Error, Span};
 use crate::summary::{Origin, Summary};
+use crate::template::{parse_template, TemplatePart};
 
 pub fn check(program: &Program) -> Vec<Error> {
     Checker::new(program).run().0
@@ -436,6 +437,7 @@ struct Checker<'a> {
     allow_fixed_array: bool,
     modules: HashMap<String, String>,
     scopes: Vec<HashMap<String, Var>>,
+    loop_frames: Vec<usize>,
     errors: Vec<Error>,
     type_params: Vec<String>,
     ret: Ty,
@@ -512,6 +514,7 @@ impl<'a> Checker<'a> {
             allow_fixed_array: false,
             modules: HashMap::new(),
             scopes: Vec::new(),
+            loop_frames: Vec::new(),
             errors: Vec::new(),
             type_params: Vec::new(),
             ret: Ty::Void,
@@ -897,6 +900,7 @@ impl<'a> Checker<'a> {
 
     fn add_module(&mut self, path: &str, alias: &str, span: Span) {
         let name = alias.to_string();
+        self.reject_reserved(&name, span);
         if self.modules.contains_key(&name) {
             self.error(span, format!("module `{name}` is already imported"));
         }
@@ -909,10 +913,32 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn reject_reserved(&mut self, name: &str, span: Span) -> bool {
+        if is_reserved_name(name) {
+            self.error(
+                span,
+                format!("`{name}` is reserved and cannot be defined or bound"),
+            );
+            true
+        } else {
+            false
+        }
+    }
+
     fn declare_type(&mut self, head: &TypeHead, span: Span) {
         if head.name == "ptr" {
             self.error(span, "`ptr` is reserved and cannot be declared as a type");
             return;
+        }
+        if is_reserved_name(&head.name) {
+            self.error(
+                span,
+                format!("`{}` is reserved and cannot be defined or bound", head.name),
+            );
+            return;
+        }
+        for param in &head.params {
+            self.reject_reserved(param, span);
         }
         if builtin_type_name(&head.name) {
             self.error(
@@ -1235,6 +1261,9 @@ impl<'a> Checker<'a> {
             if symbol.is_empty() {
                 self.error(item.span, "extern symbol cannot be empty");
             }
+            if self.reject_reserved(&name, item.span) {
+                continue;
+            }
             if self.externs.contains_key(&name) {
                 self.error(item.span, format!("duplicate extern `{name}`"));
                 continue;
@@ -1251,6 +1280,7 @@ impl<'a> Checker<'a> {
                 if !seen_params.insert(param.name.as_str()) {
                     self.error(param.span, format!("duplicate parameter `{}`", param.name));
                 }
+                self.reject_reserved(&param.name, param.span);
                 if param.consume {
                     self.error(
                         param.span,
@@ -1375,6 +1405,9 @@ impl<'a> Checker<'a> {
             let item = self.program.items[index].clone();
             match item.kind {
                 ItemKind::Let { name, .. } => {
+                    if self.reject_reserved(&name, item.span) {
+                        continue;
+                    }
                     if self.externs.contains_key(&name) {
                         self.error(
                             item.span,
@@ -1395,6 +1428,9 @@ impl<'a> Checker<'a> {
                     );
                 }
                 ItemKind::Fn { name, params, .. } => {
+                    if self.reject_reserved(&name, item.span) {
+                        continue;
+                    }
                     if self.externs.contains_key(&name) {
                         self.error(
                             item.span,
@@ -1480,6 +1516,7 @@ impl<'a> Checker<'a> {
             if !seen_params.insert(param.name.as_str()) {
                 self.error(param.span, format!("duplicate parameter `{}`", param.name));
             }
+            self.reject_reserved(&param.name, param.span);
         }
         let mut types = vec![ParamTy::Value(Ty::Unknown); params.len()];
         let mut ret = Ty::Unknown;
@@ -2059,6 +2096,7 @@ impl<'a> Checker<'a> {
         value: &Expr,
         expected_ty: Ty,
     ) {
+        self.reject_reserved(name, stmt_span);
         let value_ty = self.expr(value, &expected_ty);
         self.mark_aliased(value, &value_ty);
         let ty = if matches!(self.whnf(&expected_ty), Ty::Unknown) {
@@ -2536,6 +2574,10 @@ impl<'a> Checker<'a> {
             .enumerate()
             .rev()
             .find_map(|(index, scope)| scope.get(name).map(|var| (index, var)))
+    }
+
+    fn outside_loop(&self, scope: usize) -> bool {
+        self.loop_frames.iter().any(|&base| scope < base)
     }
 
     fn note_capture(&mut self, scope: usize, name: &str) {
@@ -3412,7 +3454,7 @@ impl<'a> Checker<'a> {
                 .map_or(false, |var| var.callee_alloc),
             ExprKind::Str(_) | ExprKind::List(_) => self.current_region() == CALL_REGION,
             ExprKind::Call { callee, .. } => {
-                matches!(&callee.kind, ExprKind::Name(name) if name == "new")
+                matches!(&callee.kind, ExprKind::Name(name) if name == "new" || name == "format")
                     && self.current_region() == CALL_REGION
             }
             ExprKind::Variant { name, payload } => {
@@ -3567,7 +3609,7 @@ impl<'a> Checker<'a> {
                     return out;
                 };
                 match name.as_str() {
-                    "new" => {
+                    "new" | "format" => {
                         out.insert(self.summary_alloc_origin());
                     }
                     "copy" | "transmute" | "escape" => {
@@ -3580,7 +3622,8 @@ impl<'a> Checker<'a> {
                     }
                     "as" | "len" | "invalidate" | "append" | "table-entries"
                     | "not" | "+" | "-" | "*" | "/" | "%" | "<" | "<=" | ">" | ">="
-                    | "=" | "not=" | "and" | "or" => {}
+                    | "=" | "not=" | "and" | "or" | "abs" | "min" | "max" | "clamp"
+                    | "mod" | "print" | "println" => {}
                     _ if self.types.contains_key(name) => {
                         out.insert(self.summary_alloc_origin());
                     }
@@ -5062,9 +5105,11 @@ impl<'a> Checker<'a> {
     }
 
     fn while_expr(&mut self, cond: &Expr, body: &Block) -> Ty {
+        self.loop_frames.push(self.scopes.len());
         self.expr(cond, &Ty::Bool);
         let after_cond = self.capture_state();
         self.block(body, &Ty::Unknown);
+        self.loop_frames.pop();
         let body_end = self.capture_state();
         self.merge_states(&after_cond, &[after_cond.clone(), body_end]);
         self.last_region = self.current_region();
@@ -5296,6 +5341,7 @@ impl<'a> Checker<'a> {
         match &pattern.kind {
             PatternKind::Wildcard => {}
             PatternKind::Bind(name) => {
+                self.reject_reserved(name, pattern.span);
                 if self.report {
                     let resolved = self.resolved(ty);
                     self.typed_bindings.insert(pattern.span, resolved);
@@ -6049,6 +6095,7 @@ impl<'a> Checker<'a> {
         let mut scope = HashMap::new();
         let mut tys = Vec::new();
         for (index, param) in params.iter().enumerate() {
+            self.reject_reserved(&param.name, param.span);
             let ty = expected_params
                 .as_ref()
                 .and_then(|params| params.get(index).cloned())
@@ -7121,6 +7168,12 @@ impl<'a> Checker<'a> {
             self.last_region = var.region;
             return var.ty;
         }
+        if self.outside_loop(scope_index) {
+            self.error(
+                expr.span,
+                format!("`{form}` cannot move `{name}` inside a loop; it is declared outside the loop"),
+            );
+        }
         if !var.consume && !var.creator {
             self.error(
                 expr.span,
@@ -7362,8 +7415,19 @@ impl<'a> Checker<'a> {
         ty
     }
 
-    fn builtin_call(&mut self, name: &str, args: &[Expr], span: Span) -> Option<Ty> {
+    fn builtin_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+        expected: &Ty,
+    ) -> Option<Ty> {
         match name {
+            "print" | "println" => Some(self.print_call(name, args, span)),
+            "format" => Some(self.format_call(args, span)),
+            "abs" | "min" | "max" | "clamp" | "mod" => {
+                Some(self.numeric_builtin_call(name, args, span, expected))
+            }
             "len" => Some(self.len_call(args, span)),
             "table-entries" => Some(self.table_entries_call(args, span)),
             "+" | "-" | "*" | "/" | "%" => Some(self.arith_call(name, args, span)),
@@ -7373,6 +7437,212 @@ impl<'a> Checker<'a> {
             "not" => Some(self.not_call(args, span)),
             _ => None,
         }
+    }
+
+    fn print_call(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
+        self.check_format_call(name, args, span);
+        self.last_region = self.current_region();
+        Ty::Void
+    }
+
+    fn format_call(&mut self, args: &[Expr], span: Span) -> Ty {
+        self.check_format_call("format", args, span);
+        self.last_region = self.current_region();
+        Ty::Slice(Box::new(Ty::Int(Int::U8)))
+    }
+
+    fn check_format_call(&mut self, name: &str, args: &[Expr], span: Span) {
+        if args.is_empty() {
+            self.error(span, format!("`{name}` takes at least 1 argument"));
+            return;
+        }
+        if let ExprKind::Str(template) = &args[0].kind {
+            let template = template.clone();
+            self.expr(&args[0], &Ty::Unknown);
+            let placeholders = match parse_template(&template) {
+                Ok(parts) => Some(
+                    parts
+                        .iter()
+                        .filter(|part| matches!(part, TemplatePart::Placeholder))
+                        .count(),
+                ),
+                Err(message) => {
+                    self.error(args[0].span, message);
+                    None
+                }
+            };
+            if let Some(count) = placeholders {
+                let runtime = args.len() - 1;
+                if count != runtime {
+                    self.error(
+                        span,
+                        format!(
+                            "format template has {count} placeholder(s), but {runtime} argument(s) were given"
+                        ),
+                    );
+                }
+            }
+            for arg in &args[1..] {
+                self.check_format_arg(arg);
+            }
+        } else if args.len() > 1 {
+            self.error(
+                span,
+                "format template must be a string literal when multiple arguments are given",
+            );
+            for arg in args {
+                self.expr(arg, &Ty::Unknown);
+            }
+        } else {
+            self.check_format_arg(&args[0]);
+        }
+    }
+
+    fn check_format_arg(&mut self, arg: &Expr) {
+        let ty = self.expr(arg, &Ty::Unknown);
+        let ty = self.resolved(&ty);
+        if matches!(ty, Ty::Unknown) || self.format_value_ok(&ty) {
+            return;
+        }
+        self.error(
+            arg.span,
+            format!(
+                "cannot format value of type {ty}; expected a byte slice, integer, float, or bool"
+            ),
+        );
+    }
+
+    fn format_value_ok(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Bool | Ty::Int(_) | Ty::IntLit | Ty::Float(_) => true,
+            Ty::Slice(inner) | Ty::Growable(inner) | Ty::Array(_, inner) => {
+                matches!(self.resolved(inner), Ty::Int(Int::U8))
+            }
+            _ => false,
+        }
+    }
+
+    fn numeric_builtin_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+        expected: &Ty,
+    ) -> Ty {
+        let arity = match name {
+            "abs" => 1,
+            "min" | "max" | "mod" => 2,
+            "clamp" => 3,
+            _ => 0,
+        };
+        if !self.check_arity(name, args, arity, span) {
+            self.last_region = self.current_region();
+            return Ty::Unknown;
+        }
+        let mut resolved_args = Vec::with_capacity(args.len());
+        for arg in args {
+            let ty = self.expr(arg, &Ty::Unknown);
+            resolved_args.push(self.resolved(&ty));
+        }
+        let mut seed: Option<Ty> = None;
+        let mut invalid = false;
+        let mut unknown = false;
+        for (arg, ty) in args.iter().zip(resolved_args.iter()) {
+            let int_literal = matches!(ty, Ty::IntLit);
+            let float_literal =
+                matches!(arg.kind, ExprKind::Float(_)) && matches!(ty, Ty::Float(_));
+            if int_literal || float_literal {
+                continue;
+            }
+            match ty {
+                Ty::Unknown => unknown = true,
+                Ty::Param(_) | Ty::Generic(_) | Ty::Infer(_) => {
+                    self.error(
+                        arg.span,
+                        format!(
+                            "`{name}` needs concrete numeric types, found {ty}; add an annotation"
+                        ),
+                    );
+                    invalid = true;
+                }
+                Ty::Int(_) | Ty::Float(_) => {
+                    if let Some(existing) = &seed {
+                        if existing != ty {
+                            self.error(
+                                span,
+                                format!(
+                                    "`{name}` needs matching numeric types, found {existing} and {ty}"
+                                ),
+                            );
+                            invalid = true;
+                        }
+                    } else {
+                        seed = Some(ty.clone());
+                    }
+                }
+                _ => {
+                    self.error(
+                        arg.span,
+                        format!("`{name}` needs numeric arguments, found {ty}"),
+                    );
+                    invalid = true;
+                }
+            }
+        }
+        if let Some(existing) = &seed {
+            if !matches!(existing, Ty::Float(_)) {
+                for (arg, ty) in args.iter().zip(resolved_args.iter()) {
+                    if matches!(arg.kind, ExprKind::Float(_)) && matches!(ty, Ty::Float(_)) {
+                        self.error(
+                            span,
+                            format!(
+                                "`{name}` needs matching numeric types, found {existing} and {ty}"
+                            ),
+                        );
+                        invalid = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let expected_ty = self.resolved(expected);
+        let result = if let Some(seed_ty) = seed {
+            seed_ty
+        } else if invalid || unknown {
+            Ty::Unknown
+        } else {
+            let has_float = args.iter().zip(resolved_args.iter()).any(|(arg, ty)| {
+                matches!(arg.kind, ExprKind::Float(_)) && matches!(ty, Ty::Float(_))
+            });
+            match &expected_ty {
+                Ty::Int(_) if !has_float => expected_ty.clone(),
+                Ty::Float(_) => expected_ty.clone(),
+                _ if has_float => Ty::Float(Float::F64),
+                _ => Ty::IntLit,
+            }
+        };
+        let resolved_result = self.resolved(&result);
+        if !invalid {
+            if name == "abs"
+                && matches!(
+                    resolved_result,
+                    Ty::Int(Int::U8 | Int::U16 | Int::U32 | Int::U64)
+                )
+            {
+                self.error(
+                    span,
+                    format!("`abs` needs a signed integer or float, found {resolved_result}"),
+                );
+            }
+            if name == "mod" && matches!(resolved_result, Ty::Float(_)) {
+                self.error(
+                    span,
+                    format!("`mod` needs integer types, found {resolved_result}"),
+                );
+            }
+        }
+        self.last_region = self.current_region();
+        result
     }
 
     fn check_arity(&mut self, name: &str, args: &[Expr], count: usize, span: Span) -> bool {
@@ -7790,7 +8060,7 @@ impl<'a> Checker<'a> {
         def.ret
     }
 
-    fn call(&mut self, callee: &Expr, args: &[Expr], _expected: &Ty, span: Span) -> Ty {
+    fn call(&mut self, callee: &Expr, args: &[Expr], expected: &Ty, span: Span) -> Ty {
         if let ExprKind::Name(name) = &callee.kind {
             if name == "cstr" || name == "ffi-copy" {
                 return self.ffi_intrinsic(name, args, span);
@@ -7801,7 +8071,7 @@ impl<'a> Checker<'a> {
             if let Some(ty) = self.special_form(name, args, span) {
                 return ty;
             }
-            if let Some(ty) = self.builtin_call(name, args, span) {
+            if let Some(ty) = self.builtin_call(name, args, span, expected) {
                 return ty;
             }
             if self.lookup_var(name).is_some() {
@@ -8028,6 +8298,12 @@ impl<'a> Checker<'a> {
                 };
                 if !var.alive {
                     return;
+                }
+                if self.outside_loop(index) {
+                    self.error(
+                        arg.span,
+                        format!("`consume` cannot move `{name}` inside a loop; it is declared outside the loop"),
+                    );
                 }
                 self.note_capture(index, name);
                 if !var.unique {
@@ -8620,6 +8896,13 @@ fn format_variants(names: &[String]) -> String {
         .map(|name| format!(".{name}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+pub(crate) fn is_reserved_name(name: &str) -> bool {
+    matches!(
+        name,
+        "print" | "println" | "format" | "abs" | "min" | "max" | "clamp" | "mod"
+    )
 }
 
 fn builtin_type_name(name: &str) -> bool {

@@ -900,6 +900,121 @@ static void test_leak_tools(void) {
     check_clean("leak_tools");
 }
 
+
+static void trap_format_dead_slice(void) {
+    bamm_handle storage = bamm_alloc(3, 1);
+    bamm_handle_write(storage, 0, "abc", 3);
+    bamm_slice sl;
+    bamm_slice_all(storage, 1, &sl);
+    bamm_invalidate(storage);
+    bamm_piece pieces[1];
+    pieces[0].kind = BAMM_PIECE_SLICE;
+    pieces[0].a = sl.storage;
+    pieces[0].b = sl.offset;
+    pieces[0].c = sl.len;
+    bamm_slice out;
+    bamm_format(bamm_main_arena(), pieces, 1, &out);
+}
+
+static void test_builtin_format(void) {
+    bamm_arena_id a = bamm_arena_open("builtin-format");
+    bamm_handle storage = bamm_alloc_in(a, 2, 1);
+    bamm_handle_write(storage, 0, "hi", 2);
+    bamm_slice sl;
+    bamm_slice_all(storage, 1, &sl);
+    float f = 1.5f;
+    double d = 2.25;
+    bamm_piece pieces[8];
+    pieces[0].kind = BAMM_PIECE_STATIC;
+    pieces[0].a = (uint64_t)(uintptr_t)"a";
+    pieces[0].b = 1;
+    pieces[0].c = 0;
+    pieces[1].kind = BAMM_PIECE_SIGNED;
+    pieces[1].a = (uint64_t)(int64_t)-7;
+    pieces[1].b = 0;
+    pieces[1].c = 0;
+    pieces[2].kind = BAMM_PIECE_UNSIGNED;
+    pieces[2].a = UINT64_C(18446744073709551615);
+    pieces[2].b = 0;
+    pieces[2].c = 0;
+    pieces[3].kind = BAMM_PIECE_SLICE;
+    pieces[3].a = sl.storage;
+    pieces[3].b = (uint64_t)sl.offset;
+    pieces[3].c = (uint64_t)sl.len;
+    pieces[4].kind = BAMM_PIECE_F32;
+    pieces[4].a = (uint64_t)(uintptr_t)&f;
+    pieces[4].b = 0;
+    pieces[4].c = 0;
+    pieces[5].kind = BAMM_PIECE_F64;
+    pieces[5].a = (uint64_t)(uintptr_t)&d;
+    pieces[5].b = 0;
+    pieces[5].c = 0;
+    pieces[6].kind = BAMM_PIECE_BOOL;
+    pieces[6].a = 1;
+    pieces[6].b = 0;
+    pieces[6].c = 0;
+    pieces[7].kind = BAMM_PIECE_BOOL;
+    pieces[7].a = 0;
+    pieces[7].b = 0;
+    pieces[7].c = 0;
+    bamm_slice out;
+    bamm_format(a, pieces, 8, &out);
+    const char *expected =
+        "a-718446744073709551615hi1.52.25truefalse";
+    CHECK(out.len == strlen(expected));
+    const char *text = bamm_slice_at(&out, 1, 0);
+    CHECK(text != NULL && memcmp(text, expected, out.len) == 0);
+
+    bamm_slice empty;
+    bamm_format(a, NULL, 0, &empty);
+    CHECK(empty.len == 0);
+    CHECK(empty.offset == 0);
+    CHECK(empty.storage != BAMM_HANDLE_NONE);
+    CHECK(bamm_handle_is_alive(empty.storage));
+    CHECK(bamm_handle_size(empty.storage) == 0);
+
+    bamm_arena_close(a);
+    CHECK(!bamm_handle_is_alive(out.storage));
+    CHECK(!bamm_handle_is_alive(empty.storage));
+    CHECK(!bamm_handle_is_alive(storage));
+    check_clean("builtin_format");
+}
+
+static void test_builtin_write_stdout(void) {
+    bamm_handle storage = bamm_alloc(2, 1);
+    bamm_handle_write(storage, 0, "hi", 2);
+    bamm_slice sl;
+    bamm_slice_all(storage, 1, &sl);
+    fflush(NULL);
+    int fds[2];
+    CHECK(pipe(fds) == 0);
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(fds[0]);
+        dup2(fds[1], STDOUT_FILENO);
+        close(fds[1]);
+        bamm_write_stdout(&sl, 1);
+        _exit(0);
+    }
+    close(fds[1]);
+    char buf[16];
+    memset(buf, 0, sizeof buf);
+    size_t total = 0;
+    for (;;) {
+        ssize_t n = read(fds[0], buf + total, sizeof(buf) - 1 - total);
+        if (n <= 0) break;
+        total += (size_t)n;
+        if (total >= sizeof(buf) - 1) break;
+    }
+    close(fds[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(total == 3 && memcmp(buf, "hi\n", 3) == 0);
+    bamm_invalidate(storage);
+    check_clean("builtin_write_stdout");
+}
+
 int main(int argc, char **argv) {
     bamm_init(argc, argv);
     CHECK(bamm_argc == argc);
@@ -929,6 +1044,8 @@ int main(int argc, char **argv) {
     test_escape_slice_storage();
     test_bound_handles();
     test_leak_tools();
+    test_builtin_format();
+    test_builtin_write_stdout();
 
     expect_trap(trap_dead_handle, "dead handle");
     expect_trap(trap_bounds, "bounds");
@@ -940,6 +1057,7 @@ int main(int argc, char **argv) {
     expect_trap(trap_bound_released, "bound released");
     expect_trap(trap_bound_append, "bound append");
     expect_trap(trap_bound_escape, "bound escape");
+    expect_trap(trap_format_dead_slice, "format dead slice");
 
     check_clean("before shutdown");
     int32_t live_bound_buf[2] = {5, 6};

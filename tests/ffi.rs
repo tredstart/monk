@@ -205,17 +205,15 @@ end
         &dir,
         "main.mk",
         r#"
-fmt = import "core/fmt"
-
 c = import "cffi"
 
 main =
     p := (c.make-point 4 5)
     n := (c.length "hello")
     if (= (+ (c.sum-point p) (as i32 n)) 14)
-        (fmt.println "ok")
+        (println "ok")
     else
-        (fmt.println "bad")
+        (println "bad")
     end
 end
 "#,
@@ -430,8 +428,6 @@ end
         &dir,
         "main.mk",
         r#"
-fmt = import "core/fmt"
-
 c = import "cffi"
 
 main =
@@ -461,9 +457,9 @@ main =
         (= (len k) 3)
         (= k[0] 102)
         (= k[2] 105))
-        (fmt.println "ffi ok")
+        (println "ffi ok")
     else
-        (fmt.println "ffi bad")
+        (println "ffi bad")
     end
 end
 "#,
@@ -490,8 +486,6 @@ fn runs_slice_append_end_to_end() {
         &dir,
         "main.mk",
         r#"
-fmt = import "core/fmt"
-
 type holder =
     items [..]i32
 end
@@ -533,9 +527,9 @@ main =
         (= h.items[0] 4)
         (= h.items[1] 5))
     if ok
-        (fmt.println "append ok")
+        (println "append ok")
     else
-        (fmt.println "append bad")
+        (println "append bad")
     end
 end
 "#,
@@ -558,8 +552,6 @@ fn runs_slice_literals_end_to_end() {
         &dir,
         "main.mk",
         r#"
-fmt = import "core/fmt"
-
 power = [100 10 1]
 bytes = ['a' 'b' 'c']
 
@@ -578,9 +570,9 @@ main =
         (= xs[1] 9)
         (= xs[3] 4))
     if ok
-        (fmt.println "slice literals ok")
+        (println "slice literals ok")
     else
-        (fmt.println "slice literals bad")
+        (println "slice literals bad")
     end
 end
 "#,
@@ -606,8 +598,6 @@ fn runs_map_builtin_end_to_end() {
         &dir,
         "main.mk",
         r#"
-fmt = import "core/fmt"
-
 --@ i32 i32
 add-five x =
     (+ x 5)
@@ -635,9 +625,9 @@ main =
         (= rows[2][0] 99)
         (= (len none) 0))
     if ok
-        (fmt.println "map ok")
+        (println "map ok")
     else
-        (fmt.println "map bad")
+        (println "map bad")
     end
 end
 "#,
@@ -661,8 +651,6 @@ fn runs_unboxed_option_handle_end_to_end() {
         &dir,
         "main.mk",
         r#"
-fmt = import "core/fmt"
-
 type node =
     name []u8
     next (option node)
@@ -682,15 +670,15 @@ main =
     end
     match a.next
     .some n
-        (fmt.println n.name)
+        (println n.name)
     .none
-        (fmt.println "none")
+        (println "none")
     end
     match b.prev
     .some p
-        (fmt.println p.name)
+        (println p.name)
     .none
-        (fmt.println "none")
+        (println "none")
     end
 end
 "#,
@@ -713,8 +701,6 @@ fn runs_clone_and_transmute_deep_cycles_end_to_end() {
         &dir,
         "main.mk",
         r#"
-fmt = import "core/fmt"
-
 type node =
     name []u8
     mark i32
@@ -736,21 +722,21 @@ main =
     .some d
         match d.prev
         .some e
-            (fmt.println c.name)
-            (fmt.println d.name)
+            (println c.name)
+            (println d.name)
             e.mark = 7
             if (= c.mark 7)
-                (fmt.println "shared")
+                (println "shared")
             else
-                (fmt.println "unshared")
+                (println "unshared")
             end
             b.name = (new []u8 "old")
-            (fmt.println d.name)
+            (println d.name)
         .none
-            (fmt.println "clone-missing-prev")
+            (println "clone-missing-prev")
         end
     .none
-        (fmt.println "clone-missing-next")
+        (println "clone-missing-next")
     end
 
     z := (transmute/deep c main)
@@ -758,19 +744,19 @@ main =
     .some w
         match w.prev
         .some v
-            (fmt.println z.name)
-            (fmt.println w.name)
+            (println z.name)
+            (println w.name)
             v.mark = 9
             if (= z.mark 9)
-                (fmt.println "deep-shared")
+                (println "deep-shared")
             else
-                (fmt.println "deep-unshared")
+                (println "deep-unshared")
             end
         .none
-            (fmt.println "deep-missing-prev")
+            (println "deep-missing-prev")
         end
     .none
-        (fmt.println "deep-missing-next")
+        (println "deep-missing-next")
     end
 end
 "#,
@@ -796,8 +782,6 @@ fn runs_tables_end_to_end() {
         &dir,
         "main.mk",
         r#"
-fmt = import "core/fmt"
-
 get-num o fallback =
     match o
     .some v
@@ -869,9 +853,9 @@ main =
             (= (get-bytes copied[7] (new []u8 ""))[0] 115)
             (= (get-bytes copied[8] (new []u8 ""))[0] 101))
         if ok
-            (fmt.println "table ok")
+            (println "table ok")
         else
-            (fmt.println "table bad")
+            (println "table bad")
         end
     end
 end
@@ -895,7 +879,6 @@ fn runs_table_entries_end_to_end() {
         &dir,
         "main.mk",
         r#"
-fmt = import "core/fmt"
 
 main =
     region r
@@ -965,9 +948,9 @@ main =
             handle-ok
             empty-ok)
         if ok
-            (fmt.println "entries ok")
+            (println "entries ok")
         else
-            (fmt.println "entries bad")
+            (println "entries bad")
         end
     end
 end
@@ -991,8 +974,6 @@ fn runs_main_arena_lookup_after_branch_end_to_end() {
         &dir,
         "main.mk",
         r#"
-fmt = import "core/fmt"
-
 type node =
     name []u8
     next (option node)
@@ -1005,10 +986,7 @@ main =
   .some x
     a := (clone v main)
   .none
-    match (fmt.println "-")
-    .ok _
-    .err _
-    end
+    (println "-")
   end
   b := (clone v main)
 end
@@ -1032,7 +1010,6 @@ fn runs_fixed_arrays_end_to_end() {
         &dir,
         "main.mk",
         r#"
-fmt = import "core/fmt"
 
 --@ [4]i32
 nums = [10 20 30 40]
@@ -1072,11 +1049,11 @@ main =
         (= blank[1] 0)
         (= (len fresh) 2)
         (= fresh[1] 8))
-    (fmt.println letters)
+    (println letters)
     if ok
-        (fmt.println "fixed arrays ok")
+        (println "fixed arrays ok")
     else
-        (fmt.println "fixed arrays bad")
+        (println "fixed arrays bad")
     end
 end
 "#,

@@ -648,7 +648,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
     }
 
-    fn canonicalize_int_val(&mut self, val: Val, ty: &Ty) -> Val {
+    pub(super) fn canonicalize_int_val(&mut self, val: Val, ty: &Ty) -> Val {
         if let Some(QTy::W) = scalar_qty(ty) {
             if is_unsigned_int(ty) || is_signed_int(ty) {
                 let w = self.ensure_word(&val);
@@ -799,7 +799,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         Ok(left.clone())
     }
 
-    fn emit_compare(&mut self, name: &str, left: Val, right: Val, ty: &Ty) -> Result<Val, String> {
+    pub(super) fn emit_compare(&mut self, name: &str, left: Val, right: Val, ty: &Ty) -> Result<Val, String> {
         if let Some(q) = scalar_qty(ty) {
             if matches!(ty, Ty::Bool) {
                 let a = self.ensure_word(&left);

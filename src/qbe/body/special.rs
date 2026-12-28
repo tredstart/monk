@@ -2,7 +2,13 @@ use std::collections::HashSet;
 
 use super::super::*;
 use super::FnBuilder;
-use crate::check::Ty;
+use crate::check::{Float, Int, Ty};
+use crate::template::{parse_template, TemplatePart};
+
+enum FormatPiece {
+    Static(String, u64),
+    Value(Ty, Val),
+}
 
 impl<'m, 'a> FnBuilder<'m, 'a> {
     pub(super) fn lower_call(
@@ -14,6 +20,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         if let ExprKind::Name(name) = &callee.kind {
             match name.as_str() {
                 "new" => return self.lower_new(expr, args),
+                "print" => return self.lower_print(false, args),
+                "println" => return self.lower_print(true, args),
+                "format" => return self.lower_format(args),
+                "abs" | "min" | "max" | "clamp" | "mod" => {
+                    return self.lower_numeric_builtin(expr, name, args)
+                }
                 "copy" => return self.lower_copy(args),
                 "clone" => return self.lower_clone(args),
                 "transmute" => return self.lower_transmute(args),
@@ -1617,6 +1629,366 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let env_ptr = self.temp_ptr_offset(&record, 8);
         self.b.emit(format!("storel {env_slot}, {env_ptr}"));
         Ok(Val::Long(record))
+    }
+
+    fn lower_print(&mut self, newline: bool, args: &[Expr]) -> Result<Val, String> {
+        let pieces = self.build_format_pieces(args)?;
+        let (piece_slot, count) = self.store_format_pieces(pieces)?;
+        let id = self.call_l("$bamm_subarena_open", &["l 0".to_string()]);
+        let id_slot = self.alloc_slot(8);
+        self.b.emit(format!("storel {id}, {id_slot}"));
+        let dest = self.load_raw_l(&id_slot, 0);
+        let out = self.alloc_slot(24);
+        let pieces_ptr = if count == 0 {
+            "0".to_string()
+        } else {
+            self.ptr_reg(&piece_slot)
+        };
+        let out_ptr = self.ptr_reg(&out);
+        self.call_void(
+            "$bamm_format",
+            &[
+                format!("l {dest}"),
+                format!("l {pieces_ptr}"),
+                format!("l {count}"),
+                format!("l {out_ptr}"),
+            ],
+        );
+        let out_ptr = self.ptr_reg(&out);
+        let nl = if newline { "w 1" } else { "w 0" };
+        self.call_void(
+            "$bamm_write_stdout",
+            &[format!("l {out_ptr}"), nl.to_string()],
+        );
+        let close_id = self.load_raw_l(&id_slot, 0);
+        self.call_void("$bamm_subarena_close", &[format!("l {close_id}")]);
+        Ok(Val::Void)
+    }
+
+    fn lower_format(&mut self, args: &[Expr]) -> Result<Val, String> {
+        let pieces = self.build_format_pieces(args)?;
+        let (piece_slot, count) = self.store_format_pieces(pieces)?;
+        let target = self.target_id();
+        let out = self.alloc_slot(24);
+        let pieces_ptr = if count == 0 {
+            "0".to_string()
+        } else {
+            self.ptr_reg(&piece_slot)
+        };
+        let out_ptr = self.ptr_reg(&out);
+        self.call_void(
+            "$bamm_format",
+            &[
+                format!("l {target}"),
+                format!("l {pieces_ptr}"),
+                format!("l {count}"),
+                format!("l {out_ptr}"),
+            ],
+        );
+        Ok(Val::Slice(out))
+    }
+
+    fn build_format_pieces(&mut self, args: &[Expr]) -> Result<Vec<FormatPiece>, String> {
+        if args.is_empty() {
+            return Err("format requires at least one argument".to_string());
+        }
+        if let ExprKind::Str(template) = &args[0].kind {
+            let parts = parse_template(template)?;
+            let mut values = Vec::with_capacity(args.len().saturating_sub(1));
+            for arg in &args[1..] {
+                let ty = self.expr_ty(arg.span)?;
+                let val = self.lower_expr(arg)?;
+                values.push((ty, val));
+            }
+            let mut pieces = Vec::new();
+            let mut next = 0usize;
+            for part in parts {
+                match part {
+                    TemplatePart::Literal(text) => {
+                        let len = text.len() as u64;
+                        if len == 0 {
+                            continue;
+                        }
+                        let label = self.md.intern_string(&text);
+                        pieces.push(FormatPiece::Static(label, len));
+                    }
+                    TemplatePart::Placeholder => {
+                        let Some((ty, val)) = values.get(next).cloned() else {
+                            return Err(
+                                "format template has more placeholders than arguments".to_string()
+                            );
+                        };
+                        pieces.push(FormatPiece::Value(ty, val));
+                        next += 1;
+                    }
+                }
+            }
+            if next != values.len() {
+                return Err("format template has fewer placeholders than arguments".to_string());
+            }
+            Ok(pieces)
+        } else {
+            if args.len() != 1 {
+                return Err(
+                    "format template must be a string literal when multiple arguments are given"
+                        .to_string(),
+                );
+            }
+            let ty = self.expr_ty(args[0].span)?;
+            let val = self.lower_expr(&args[0])?;
+            Ok(vec![FormatPiece::Value(ty, val)])
+        }
+    }
+
+    fn store_format_pieces(
+        &mut self,
+        pieces: Vec<FormatPiece>,
+    ) -> Result<(String, u64), String> {
+        let count = pieces.len() as u64;
+        let slot = self.alloc_slot(count.saturating_mul(32));
+        for (index, piece) in pieces.into_iter().enumerate() {
+            let off = (index as u64) * 32;
+            match piece {
+                FormatPiece::Static(label, len) => {
+                    let ptr = self.ptr_reg(&label);
+                    self.store_piece_l(&slot, off, "0");
+                    self.store_piece_l(&slot, off + 8, &ptr);
+                    self.store_piece_l(&slot, off + 16, &len.to_string());
+                    self.store_piece_l(&slot, off + 24, "0");
+                }
+                FormatPiece::Value(ty, val) => {
+                    self.store_value_piece(&slot, off, &ty, &val)?;
+                }
+            }
+        }
+        Ok((slot, count))
+    }
+
+    fn store_piece_l(&mut self, base: &str, offset: u64, value: &str) {
+        let p = self.temp_ptr_offset(base, offset);
+        self.b.emit(format!("storel {value}, {p}"));
+    }
+
+    fn store_value_piece(
+        &mut self,
+        base: &str,
+        off: u64,
+        ty: &Ty,
+        val: &Val,
+    ) -> Result<(), String> {
+        match ty {
+            Ty::Bool => {
+                let w = self.ensure_word(val);
+                let norm = self.b.temp();
+                self.b.emit(format!("{norm} =w cnew {w}, 0"));
+                let bits = self.b.temp();
+                self.b.emit(format!("{bits} =l extuw {norm}"));
+                self.store_piece_l(base, off, "6");
+                self.store_piece_l(base, off + 8, &bits);
+                self.store_piece_l(base, off + 16, "0");
+                self.store_piece_l(base, off + 24, "0");
+                Ok(())
+            }
+            _ if is_signed_int(ty) => {
+                let v = self.coerce_to(val.clone(), ty, &Ty::Int(Int::I64))?;
+                self.store_piece_l(base, off, "2");
+                self.store_piece_l(base, off + 8, v.str());
+                self.store_piece_l(base, off + 16, "0");
+                self.store_piece_l(base, off + 24, "0");
+                Ok(())
+            }
+            _ if is_unsigned_int(ty) => {
+                let v = self.coerce_to(val.clone(), ty, &Ty::Int(Int::U64))?;
+                self.store_piece_l(base, off, "3");
+                self.store_piece_l(base, off + 8, v.str());
+                self.store_piece_l(base, off + 16, "0");
+                self.store_piece_l(base, off + 24, "0");
+                Ok(())
+            }
+            Ty::Float(Float::F32) => {
+                let slot = self.alloc_slot(4);
+                self.store_to_ptr(&slot, 0, ty, val)?;
+                let ptr = self.ptr_reg(&slot);
+                self.store_piece_l(base, off, "4");
+                self.store_piece_l(base, off + 8, &ptr);
+                self.store_piece_l(base, off + 16, "0");
+                self.store_piece_l(base, off + 24, "0");
+                Ok(())
+            }
+            Ty::Float(Float::F64) => {
+                let slot = self.alloc_slot(8);
+                self.store_to_ptr(&slot, 0, ty, val)?;
+                let ptr = self.ptr_reg(&slot);
+                self.store_piece_l(base, off, "5");
+                self.store_piece_l(base, off + 8, &ptr);
+                self.store_piece_l(base, off + 16, "0");
+                self.store_piece_l(base, off + 24, "0");
+                Ok(())
+            }
+            Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..) => {
+                let src = match val {
+                    Val::Slice(slot) => slot.clone(),
+                    _ => return Err(format!("expected slice value for {ty}")),
+                };
+                let storage = self.load_raw_l(&src, 0);
+                let offset = self.load_raw_l(&src, 8);
+                let len = self.load_raw_l(&src, 16);
+                self.store_piece_l(base, off, "1");
+                self.store_piece_l(base, off + 8, &storage);
+                self.store_piece_l(base, off + 16, &offset);
+                self.store_piece_l(base, off + 24, &len);
+                Ok(())
+            }
+            other => Err(format!("cannot format value of type {other}")),
+        }
+    }
+
+    fn scalar_zero(ty: &Ty) -> Val {
+        match ty {
+            Ty::Float(Float::F32) => Val::Single("s_0.0".to_string()),
+            Ty::Float(Float::F64) => Val::Double("d_0.0".to_string()),
+            Ty::Int(Int::I64 | Int::U64) | Ty::Ptr => Val::Long("0".to_string()),
+            _ => Val::Word("0".to_string()),
+        }
+    }
+
+    fn emit_numeric_binary(
+        &mut self,
+        instr: &str,
+        left: &Val,
+        right: &Val,
+        ty: &Ty,
+    ) -> Result<Val, String> {
+        let q = scalar_qty(ty).ok_or_else(|| format!("non-numeric {ty}"))?;
+        let t = self.b.temp();
+        self.b.emit(format!(
+            "{t} ={} {instr} {}, {}",
+            q.as_str(),
+            left.str(),
+            right.str()
+        ));
+        let val = Val::typed_qty(&t, q);
+        if matches!(ty, Ty::Float(_)) {
+            Ok(val)
+        } else {
+            Ok(self.canonicalize_int_val(val, ty))
+        }
+    }
+
+    fn lower_numeric_builtin(
+        &mut self,
+        expr: &Expr,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Val, String> {
+        let arity = match name {
+            "abs" => 1,
+            "min" | "max" | "mod" => 2,
+            "clamp" => 3,
+            _ => return Err(format!("unknown numeric builtin `{name}`")),
+        };
+        if args.len() != arity {
+            return Err(format!("`{name}` takes {arity} argument(s), not {}", args.len()));
+        }
+        let result_ty = self.expr_ty(expr.span)?;
+        let mut vals = Vec::with_capacity(args.len());
+        for arg in args {
+            let actual = self.expr_ty(arg.span)?;
+            let val = self.lower_expr(arg)?;
+            let val = self.coerce_to(val, &actual, &result_ty)?;
+            vals.push(val);
+        }
+        match name {
+            "abs" => self.lower_abs(&vals[0], &result_ty),
+            "min" => self.lower_minmax(false, &vals[0], &vals[1], &result_ty),
+            "max" => self.lower_minmax(true, &vals[0], &vals[1], &result_ty),
+            "clamp" => {
+                let inner = self.lower_minmax(false, &vals[2], &vals[0], &result_ty)?;
+                self.lower_minmax(true, &vals[1], &inner, &result_ty)
+            }
+            "mod" => self.lower_mod(&vals[0], &vals[1], &result_ty),
+            _ => unreachable!(),
+        }
+    }
+
+    fn lower_abs(&mut self, val: &Val, ty: &Ty) -> Result<Val, String> {
+        let zero = Self::scalar_zero(ty);
+        let cmp = self.emit_compare("<", val.clone(), zero.clone(), ty)?;
+        let cond = self.ensure_word(&cmp);
+        let size = self.md.value_layout(ty).size.max(1);
+        let slot = self.alloc_slot(size);
+        self.store_to_ptr(&slot, 0, ty, val)?;
+        let neg_lbl = self.b.label("abs_neg");
+        let done_lbl = self.b.label("abs_done");
+        self.b.branch(&cond, &neg_lbl, &done_lbl);
+        self.b.start_label(&neg_lbl);
+        let neg = self.emit_numeric_binary("sub", &zero, val, ty)?;
+        self.store_to_ptr(&slot, 0, ty, &neg)?;
+        self.b.jump(&done_lbl);
+        self.b.start_label(&done_lbl);
+        self.load_from_ptr(&slot, 0, ty)
+    }
+
+    fn lower_minmax(
+        &mut self,
+        is_max: bool,
+        left: &Val,
+        right: &Val,
+        ty: &Ty,
+    ) -> Result<Val, String> {
+        let op = if is_max { ">" } else { "<" };
+        let cmp = self.emit_compare(op, left.clone(), right.clone(), ty)?;
+        let cond = self.ensure_word(&cmp);
+        let size = self.md.value_layout(ty).size.max(1);
+        let slot = self.alloc_slot(size);
+        self.store_to_ptr(&slot, 0, ty, right)?;
+        let pick_left = self
+            .b
+            .label(if is_max { "max_left" } else { "min_left" });
+        let done_lbl = self
+            .b
+            .label(if is_max { "max_done" } else { "min_done" });
+        self.b.branch(&cond, &pick_left, &done_lbl);
+        self.b.start_label(&pick_left);
+        self.store_to_ptr(&slot, 0, ty, left)?;
+        self.b.jump(&done_lbl);
+        self.b.start_label(&done_lbl);
+        self.load_from_ptr(&slot, 0, ty)
+    }
+
+    fn lower_mod(&mut self, left: &Val, right: &Val, ty: &Ty) -> Result<Val, String> {
+        if is_unsigned_int(ty) {
+            return self.emit_numeric_binary("urem", left, right, ty);
+        }
+        let rem = self.emit_numeric_binary("rem", left, right, ty)?;
+        let zero = Self::scalar_zero(ty);
+        let nonzero_cmp = self.emit_compare("not=", rem.clone(), zero.clone(), ty)?;
+        let nonzero = self.ensure_word(&nonzero_cmp);
+        let q = scalar_qty(ty).ok_or_else(|| format!("non-numeric {ty}"))?;
+        let x = self.b.temp();
+        self.b.emit(format!(
+            "{x} ={} xor {}, {}",
+            q.as_str(),
+            rem.str(),
+            right.str()
+        ));
+        let x_val = self.canonicalize_int_val(Val::typed_qty(&x, q), ty);
+        let sign_cmp = self.emit_compare("<", x_val, zero, ty)?;
+        let signs = self.ensure_word(&sign_cmp);
+        let cond = self.b.temp();
+        self.b.emit(format!("{cond} =w and {nonzero}, {signs}"));
+        let size = self.md.value_layout(ty).size.max(1);
+        let slot = self.alloc_slot(size);
+        self.store_to_ptr(&slot, 0, ty, &rem)?;
+        let fix_lbl = self.b.label("mod_fix");
+        let done_lbl = self.b.label("mod_done");
+        self.b.branch(&cond, &fix_lbl, &done_lbl);
+        self.b.start_label(&fix_lbl);
+        let fixed = self.emit_numeric_binary("add", &rem, right, ty)?;
+        self.store_to_ptr(&slot, 0, ty, &fixed)?;
+        self.b.jump(&done_lbl);
+        self.b.start_label(&done_lbl);
+        self.load_from_ptr(&slot, 0, ty)
     }
 }
 

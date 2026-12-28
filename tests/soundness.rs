@@ -429,3 +429,95 @@ main =
   end
 end"#);
 }
+
+#[test]
+fn invalidate_outer_binding_in_loop_is_rejected() {
+    rejects(r#"
+main =
+  mut v := (list .none)
+  mut i := 0
+  while (< i 2)
+    (invalidate v)
+    i = (+ i 1)
+  end
+end"#);
+}
+
+#[test]
+fn consume_outer_binding_in_loop_is_rejected() {
+    rejects(r#"
+--@ list void
+release (consume v) =
+  (invalidate v)
+end
+
+main =
+  mut v := (list .none)
+  mut i := 0
+  while (< i 2)
+    (release v)
+    i = (+ i 1)
+  end
+end"#);
+}
+
+#[test]
+fn format_stored_into_longer_region_is_rejected() {
+    rejects(r#"
+main =
+  region long
+    mut o := (new node)
+    region short
+      o.name = (format "{}" 1)
+    end
+  end
+end"#);
+}
+
+#[test]
+fn format_via_callee_stored_into_caller_outer_field_is_rejected() {
+    rejects(r#"
+--@ node void
+set-name o =
+  o.name = (format "{}" 7)
+end
+
+main =
+  region long
+    mut o := (new node)
+    region short
+      (set-name o)
+    end
+  end
+end"#);
+}
+
+#[test]
+fn format_returned_from_function_stored_into_longer_region_is_rejected() {
+    rejects(r#"
+--@ []u8
+make-bytes =
+  (format "{}" 1)
+end
+
+main =
+  region long
+    mut o := (new node)
+    region short
+      o.name = (make-bytes)
+    end
+  end
+end"#);
+}
+
+#[test]
+fn format_into_field_in_same_region_is_accepted() {
+    accepts(r#"
+main =
+  region same
+    mut o := (new node)
+    o.name = (format "{}" 1)
+    (println o.name)
+  end
+end"#);
+}

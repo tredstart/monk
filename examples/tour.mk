@@ -1,7 +1,5 @@
 // first, this is a comment as you might have noticed
 
-fmt = import "core/fmt"
-
 // then we have some constants
 
 t = true
@@ -178,10 +176,10 @@ end
 delete-students (consume l) =
   match l.head
   .none
-    (fmt.println "finished")
+    (println "finished")
 	(invalidate l)
   .some n
-    (fmt.println n.s.name)
+    (println n.s.name)
     match n.next
     .some next
       l.head = next
@@ -386,9 +384,10 @@ first-table-value n =
   end
 end
 
-// `fmt.println` writes a []u8 slice plus a newline to stdout.
+// `println` writes a []u8 slice plus a newline to stdout.
+--@ []u8 void
 print-bytes bytes =
-  (fmt.println bytes)
+  (println bytes)
 end
 
 // ---------------------------------------------------------------------------
@@ -615,7 +614,7 @@ main =
   (add-student lst 25 "Grandpa")
   (add-student lst 30 "Someone Else")
   st := (pop-student lst)
-  (fmt.println st.name)
+  (println st.name)
   (delete-students lst)
 end
 

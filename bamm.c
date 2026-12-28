@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "bamm.h"
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1318,6 +1319,152 @@ size_t bamm_table_find(const bamm_slice *keys, size_t key_size, int key_kind,
         if (memcmp(entry, key, key_size) == 0) return i;
     }
     return len;
+}
+
+
+// --- builtin formatting and stdout -----------------------------------------
+
+static int format_piece_text(const bamm_piece *p, char *buf, size_t cap) {
+    switch (p->kind) {
+    case BAMM_PIECE_STATIC: {
+        size_t len = (size_t)p->b;
+        if (len != 0 && !p->a) bamm_panic("format: null static piece");
+        if (buf) {
+            if (len > cap) bamm_panic("format: length mismatch");
+            if (len) memcpy(buf, (const void *)(uintptr_t)p->a, len);
+        }
+        if (len > (size_t)INT32_MAX) bamm_panic("format: piece too long");
+        return (int)len;
+    }
+    case BAMM_PIECE_SLICE: {
+        bamm_slice s;
+        s.storage = (bamm_handle)p->a;
+        s.offset = (size_t)p->b;
+        s.len = (size_t)p->c;
+        slice_validate(&s, 1, "format");
+        if (s.len > (size_t)INT32_MAX) bamm_panic("format: piece too long");
+        if (buf) {
+            const void *src = bamm_handle_at(s.storage, s.offset, s.len);
+            if (s.len) memcpy(buf, src, s.len);
+        }
+        return (int)s.len;
+    }
+    case BAMM_PIECE_SIGNED: {
+        long long v = (long long)(int64_t)p->a;
+        char tmp[64];
+        int n = snprintf(tmp, sizeof tmp, "%lld", v);
+        if (n < 0) bamm_panic("format: signed conversion failed");
+        if (buf) {
+            if ((size_t)n > cap) bamm_panic("format: length mismatch");
+            memcpy(buf, tmp, (size_t)n);
+        }
+        return n;
+    }
+    case BAMM_PIECE_UNSIGNED: {
+        unsigned long long v = (unsigned long long)p->a;
+        char tmp[64];
+        int n = snprintf(tmp, sizeof tmp, "%llu", v);
+        if (n < 0) bamm_panic("format: unsigned conversion failed");
+        if (buf) {
+            if ((size_t)n > cap) bamm_panic("format: length mismatch");
+            memcpy(buf, tmp, (size_t)n);
+        }
+        return n;
+    }
+    case BAMM_PIECE_F32: {
+        float f = 0.0f;
+        if (!p->a) bamm_panic("format: null f32 slot");
+        memcpy(&f, (const void *)(uintptr_t)p->a, sizeof f);
+        double d = (double)f;
+        char tmp[128];
+        int n = snprintf(tmp, sizeof tmp, "%g", d);
+        if (n < 0) bamm_panic("format: float conversion failed");
+        if (buf) {
+            if ((size_t)n > cap) bamm_panic("format: length mismatch");
+            memcpy(buf, tmp, (size_t)n);
+        }
+        return n;
+    }
+    case BAMM_PIECE_F64: {
+        double d = 0.0;
+        if (!p->a) bamm_panic("format: null f64 slot");
+        memcpy(&d, (const void *)(uintptr_t)p->a, sizeof d);
+        char tmp[128];
+        int n = snprintf(tmp, sizeof tmp, "%g", d);
+        if (n < 0) bamm_panic("format: float conversion failed");
+        if (buf) {
+            if ((size_t)n > cap) bamm_panic("format: length mismatch");
+            memcpy(buf, tmp, (size_t)n);
+        }
+        return n;
+    }
+    case BAMM_PIECE_BOOL: {
+        const char *text = p->a ? "true" : "false";
+        size_t len = strlen(text);
+        if (buf) {
+            if (len > cap) bamm_panic("format: length mismatch");
+            memcpy(buf, text, len);
+        }
+        return (int)len;
+    }
+    default:
+        bamm_panic("format: unknown piece kind");
+    }
+}
+
+static size_t format_piece_len(const bamm_piece *p) {
+    int n = format_piece_text(p, NULL, 0);
+    if (n < 0) bamm_panic("format: length computation failed");
+    return (size_t)n;
+}
+
+void bamm_format(bamm_arena_id dest, const bamm_piece *pieces, size_t count,
+                 bamm_slice *out) {
+    require_init();
+    if (!out || (count != 0 && !pieces))
+        bamm_panic("format: invalid argument");
+    arena_required(dest, "format");
+    size_t total = 0;
+    for (size_t i = 0; i < count; i++)
+        total = checked_add(total, format_piece_len(&pieces[i]));
+    bamm_handle h = bamm_alloc_in(dest, total, 1);
+    char *dst = total ? (char *)bamm_handle_at(h, 0, total) : NULL;
+    size_t pos = 0;
+    for (size_t i = 0; i < count; i++) {
+        size_t len = format_piece_len(&pieces[i]);
+        if (len == 0) continue;
+        int n = format_piece_text(&pieces[i], dst + pos, len);
+        if (n < 0 || (size_t)n != len)
+            bamm_panic("format: formatting failed");
+        pos += len;
+    }
+    BAMM_ASSERT(pos == total, "format length mismatch");
+    out->storage = h;
+    out->offset = 0;
+    out->len = total;
+}
+
+void bamm_write_stdout(const bamm_slice *s, int newline) {
+    require_init();
+    if (!s) bamm_panic("write_stdout: null slice");
+    slice_validate(s, 1, "write_stdout");
+    const uint8_t *src =
+        (const uint8_t *)bamm_handle_at(s->storage, s->offset, s->len);
+    size_t written = 0;
+    while (written < s->len) {
+        ssize_t n = write(STDOUT_FILENO, src + written, s->len - written);
+        if (n <= 0) break;
+        written += (size_t)n;
+    }
+    if (newline) {
+        const char nl = '\n';
+        size_t done = 0;
+        while (done < 1) {
+            ssize_t n = write(STDOUT_FILENO, &nl + done, 1 - done);
+            if (n <= 0) break;
+            done += (size_t)n;
+        }
+    }
 }
 
 // --- non-owning slices ------------------------------------------------------

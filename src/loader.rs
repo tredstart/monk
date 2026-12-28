@@ -132,6 +132,7 @@ impl Loader {
             }
         };
         shift_program(&mut program, base);
+        validate_reserved_program(&program, &mut self.errors);
         if let Some(name) = &canonical {
             self.aliases.insert(name.clone(), path.to_path_buf());
         }
@@ -205,6 +206,188 @@ impl Loader {
             }
         }
         None
+    }
+}
+
+fn validate_reserved_name(name: &str, span: Span, errors: &mut Vec<Error>) {
+    if crate::check::is_reserved_name(name) {
+        errors.push(Error::new(
+            format!("`{name}` is reserved and cannot be defined or bound"),
+            span,
+        ));
+    }
+}
+
+fn validate_reserved_program(program: &Program, errors: &mut Vec<Error>) {
+    for item in &program.items {
+        match &item.kind {
+            ItemKind::Import { alias, .. } => {
+                validate_reserved_name(alias, item.span, errors);
+            }
+            ItemKind::Let { name, value } => {
+                validate_reserved_name(name, item.span, errors);
+                validate_reserved_expr(value, errors);
+            }
+            ItemKind::Fn { name, params, body } => {
+                validate_reserved_name(name, item.span, errors);
+                validate_reserved_params(params, errors);
+                validate_reserved_block(body, errors);
+            }
+            ItemKind::Type { head, body } => {
+                validate_reserved_name(&head.name, item.span, errors);
+                for param in &head.params {
+                    validate_reserved_name(param, item.span, errors);
+                }
+                let _ = body;
+            }
+            ItemKind::Union { head, variants } => {
+                validate_reserved_name(&head.name, item.span, errors);
+                for param in &head.params {
+                    validate_reserved_name(param, item.span, errors);
+                }
+                let _ = variants;
+            }
+            ItemKind::Enum { head, variants } => {
+                validate_reserved_name(&head.name, item.span, errors);
+                for param in &head.params {
+                    validate_reserved_name(param, item.span, errors);
+                }
+                let _ = variants;
+            }
+            ItemKind::Extern { name, params, .. } => {
+                validate_reserved_name(name, item.span, errors);
+                validate_reserved_params(params, errors);
+            }
+        }
+    }
+}
+
+fn validate_reserved_params(params: &[Param], errors: &mut Vec<Error>) {
+    for param in params {
+        validate_reserved_name(&param.name, param.span, errors);
+    }
+}
+
+fn validate_reserved_block(block: &Block, errors: &mut Vec<Error>) {
+    for stmt in &block.stmts {
+        validate_reserved_stmt(stmt, errors);
+    }
+}
+
+fn validate_reserved_stmt(stmt: &Stmt, errors: &mut Vec<Error>) {
+    match &stmt.kind {
+        StmtKind::Let { name, value, .. } => {
+            validate_reserved_name(name, stmt.span, errors);
+            validate_reserved_expr(value, errors);
+        }
+        StmtKind::Assign { target, value } => {
+            validate_reserved_expr(target, errors);
+            validate_reserved_expr(value, errors);
+        }
+        StmtKind::Expr(expr) => validate_reserved_expr(expr, errors),
+    }
+}
+
+fn validate_reserved_pattern(pattern: &Pattern, errors: &mut Vec<Error>) {
+    match &pattern.kind {
+        PatternKind::Bind(name) => validate_reserved_name(name, pattern.span, errors),
+        PatternKind::Variant { fields, .. } => {
+            for field in fields {
+                validate_reserved_pattern(field, errors);
+            }
+        }
+        PatternKind::Wildcard => {}
+    }
+}
+
+fn validate_reserved_expr(expr: &Expr, errors: &mut Vec<Error>) {
+    match &expr.kind {
+        ExprKind::Field { target, .. } => {
+            validate_reserved_expr(target, errors);
+        }
+        ExprKind::Variant { payload, .. } => {
+            for arg in payload {
+                validate_reserved_expr(arg, errors);
+            }
+        }
+        ExprKind::Call { callee, args } => {
+            validate_reserved_expr(callee, errors);
+            for arg in args {
+                validate_reserved_expr(arg, errors);
+            }
+        }
+        ExprKind::ExternCall { args, .. } => {
+            for arg in args {
+                validate_reserved_expr(arg, errors);
+            }
+        }
+        ExprKind::Index { target, index } => {
+            validate_reserved_expr(target, errors);
+            validate_reserved_expr(index, errors);
+        }
+        ExprKind::Slice { target, start, end } => {
+            validate_reserved_expr(target, errors);
+            if let Some(start) = start {
+                validate_reserved_expr(start, errors);
+            }
+            if let Some(end) = end {
+                validate_reserved_expr(end, errors);
+            }
+        }
+        ExprKind::NamedFields(fields) => {
+            for (_, value) in fields {
+                validate_reserved_expr(value, errors);
+            }
+        }
+        ExprKind::List(values) => {
+            for value in values {
+                validate_reserved_expr(value, errors);
+            }
+        }
+        ExprKind::Or { value, fallback } => {
+            validate_reserved_expr(value, errors);
+            validate_reserved_expr(fallback, errors);
+        }
+        ExprKind::If { branches, otherwise } => {
+            for branch in branches {
+                validate_reserved_expr(&branch.cond, errors);
+                validate_reserved_block(&branch.body, errors);
+            }
+            if let Some(otherwise) = otherwise {
+                validate_reserved_block(otherwise, errors);
+            }
+        }
+        ExprKind::While { cond, body } => {
+            validate_reserved_expr(cond, errors);
+            validate_reserved_block(body, errors);
+        }
+        ExprKind::Match { value, arms } => {
+            validate_reserved_expr(value, errors);
+            for arm in arms {
+                validate_reserved_pattern(&arm.pattern, errors);
+                validate_reserved_block(&arm.body, errors);
+            }
+        }
+        ExprKind::Region { body, .. } | ExprKind::Subregion { body, .. } => {
+            validate_reserved_block(body, errors);
+        }
+        ExprKind::Using { target, body } => {
+            validate_reserved_expr(target, errors);
+            validate_reserved_block(body, errors);
+        }
+        ExprKind::Fn { params, body } => {
+            validate_reserved_params(params, errors);
+            validate_reserved_block(body, errors);
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Char(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Null
+        | ExprKind::Name(_)
+        | ExprKind::Type(_)
+        | ExprKind::Fail => {}
     }
 }
 

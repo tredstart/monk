@@ -26,9 +26,7 @@ fn runs_core_library_program() {
     let source = r#"
 b = import "core/bytes"
 parse = import "core/parse"
-fmt = import "core/fmt"
 path = import "core/path"
-math = import "core/math"
 env = import "core/env"
 io = import "core/io"
 fs = import "core/fs"
@@ -43,19 +41,18 @@ main =
 
   match (parse.parse-int "-9223372036854775808")
   .ok value
-    ok = (and ok (b.equal (fmt.format-int value) "-9223372036854775808"))
+    ok = (and ok (b.equal (format "{}" value) "-9223372036854775808"))
   .err _
     ok = false
   end
   ok = (and ok (b.equal
-    (fmt.format "{{x}} {}" (new []fmt.format-arg [.int 3]))
+    (format "{{x}} {}" 3)
     "{x} 3"))
   match (parse.parse-uint "18446744073709551615")
   .ok value
-    ok = (and ok (b.equal (fmt.format-uint value) "18446744073709551615"))
+    ok = (and ok (b.equal (format "{}" value) "18446744073709551615"))
     ok = (and ok (b.equal
-      (fmt.format "n={} ok={} name={} u={}"
-        (new []fmt.format-arg [.int -7 .bool true .text "monk" .uint value]))
+      (format "n={} ok={} name={} u={}" -7 true "monk" value)
       "n=-7 ok=true name=monk u=18446744073709551615"))
   .err _
     ok = false
@@ -71,8 +68,8 @@ main =
   ok = (and ok (b.equal (path.dirname "/foo/bar") "/foo"))
   ok = (and ok (b.equal (path.basename "/foo/bar/") "bar"))
   ok = (and ok (b.equal (path.extension "a/b.txt") "txt"))
-  ok = (and ok (= (math.clamp-i64 10 0 5) 5))
-  ok = (and ok (= (math.abs-f64 -2.5) 2.5))
+  ok = (and ok (= (clamp 10 0 5) 5))
+  ok = (and ok (= (abs -2.5) 2.5))
 
   match (env.get "MONK_CORE_TEST")
   .some value
@@ -113,14 +110,10 @@ main =
     ok = false
   end
   if ok
-    match (fmt.print "core ")
-    .ok _
-      (fmt.println "ok")
-    .err _
-      (fmt.println "bad")
-    end
+    (print "core ")
+    (println "ok")
   else
-    (fmt.println "core bad")
+    (println "core bad")
   end
 end
 "#
