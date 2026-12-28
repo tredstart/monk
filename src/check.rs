@@ -19,6 +19,10 @@ pub fn check_typed(program: &Program) -> Result<Checked, Vec<Error>> {
     }
 }
 
+pub fn check_all(program: &Program) -> (Vec<Error>, Checked) {
+    Checker::new(program).run()
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Checked {
     pub types: HashMap<String, TypeDef>,

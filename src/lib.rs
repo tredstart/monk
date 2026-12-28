@@ -1,3 +1,4 @@
+pub mod analysis;
 pub mod ast;
 pub mod check;
 pub mod lexer;
@@ -9,9 +10,9 @@ pub mod summary;
 pub mod template;
 
 pub use ast::*;
-pub use check::{check, check_typed};
+pub use check::{check, check_all, check_typed};
 pub use lexer::{Token, TokenKind, lex};
-pub use loader::load_file;
+pub use loader::{Loaded, LoadedFile, load_file, load_file_with_sources};
 pub use parser::parse;
 pub use qbe::lower;
 pub use span::{Error, Span};

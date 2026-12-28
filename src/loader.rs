@@ -6,13 +6,57 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Debug)]
+pub struct LoadedFile {
+    pub path: PathBuf,
+    pub start: usize,
+    pub source: String,
+    pub entry: bool,
+}
+
+impl LoadedFile {
+    pub fn end(&self) -> usize {
+        self.start + self.source.len()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Loaded {
+    pub program: Program,
+    pub files: Vec<LoadedFile>,
+    pub errors: Vec<Error>,
+}
+
 pub fn load_file(path: &Path) -> Result<Program, Vec<Error>> {
-    let source = fs::read_to_string(path).map_err(|error| {
-        vec![Error::new(
-            format!("{}: {error}", path.display()),
-            Span::new(0, 0, 1, 1),
-        )]
-    })?;
+    let loaded = load_file_with_sources(path, None, &HashMap::new());
+    if loaded.errors.is_empty() {
+        Ok(loaded.program)
+    } else {
+        Err(loaded.errors)
+    }
+}
+
+pub fn load_file_with_sources(
+    path: &Path,
+    entry_source: Option<String>,
+    overlays: &HashMap<PathBuf, String>,
+) -> Loaded {
+    let source = match entry_source {
+        Some(source) => source,
+        None => match fs::read_to_string(path) {
+            Ok(source) => source,
+            Err(error) => {
+                return Loaded {
+                    program: Program { items: Vec::new() },
+                    files: Vec::new(),
+                    errors: vec![Error::new(
+                        format!("{}: {error}", path.display()),
+                        Span::new(0, 0, 1, 1),
+                    )],
+                };
+            }
+        },
+    };
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let root = canonical
         .parent()
@@ -24,13 +68,12 @@ pub fn load_file(path: &Path) -> Result<Program, Vec<Error>> {
         aliases: HashMap::new(),
         modules: Vec::new(),
         order: Vec::new(),
+        files: Vec::new(),
         errors: Vec::new(),
         next_offset: 0,
+        overlays,
     };
     loader.visit(&canonical, true, Some(source), Span::new(0, 0, 1, 1));
-    if !loader.errors.is_empty() {
-        return Err(loader.errors);
-    }
     let mut items = Vec::new();
     for index in loader.order {
         let module = loader.modules[index].take().expect("module slot");
@@ -42,10 +85,12 @@ pub fn load_file(path: &Path) -> Result<Program, Vec<Error>> {
         );
         items.append(&mut items_out);
     }
-    if !loader.errors.is_empty() {
-        return Err(loader.errors);
+    loader.files.sort_by_key(|file| file.start);
+    Loaded {
+        program: Program { items },
+        files: loader.files,
+        errors: loader.errors,
     }
-    Ok(Program { items })
 }
 
 enum VisitState {
@@ -59,17 +104,19 @@ struct Module {
     program: Program,
 }
 
-struct Loader {
+struct Loader<'a> {
     root: PathBuf,
     states: HashMap<PathBuf, VisitState>,
     aliases: HashMap<String, PathBuf>,
     modules: Vec<Option<Module>>,
     order: Vec<usize>,
+    files: Vec<LoadedFile>,
     errors: Vec<Error>,
     next_offset: usize,
+    overlays: &'a HashMap<PathBuf, String>,
 }
 
-impl Loader {
+impl Loader<'_> {
     fn visit(
         &mut self,
         path: &Path,
@@ -108,7 +155,7 @@ impl Loader {
         }
         let source = match source {
             Some(source) => source,
-            None => match fs::read_to_string(path) {
+            None => match self.read_source(path) {
                 Ok(source) => source,
                 Err(error) => {
                     self.errors.push(Error::new(
@@ -121,12 +168,17 @@ impl Loader {
         };
         let base = self.next_offset;
         self.next_offset += source.len() + 1;
+        self.files.push(LoadedFile {
+            path: path.to_path_buf(),
+            start: base,
+            source: source.clone(),
+            entry: is_entry,
+        });
         let mut program = match parse(&source) {
             Ok(program) => program,
             Err(mut error) => {
                 error.span.start += base;
                 error.span.end += base;
-                error.message = format!("{}: {}", path.display(), error.message);
                 self.errors.push(error);
                 return None;
             }
@@ -180,6 +232,13 @@ impl Loader {
             .insert(path.to_path_buf(), VisitState::Done(index));
         self.order.push(index);
         Some(index)
+    }
+
+    fn read_source(&self, path: &Path) -> std::io::Result<String> {
+        match self.overlays.get(path) {
+            Some(source) => Ok(source.clone()),
+            None => fs::read_to_string(path),
+        }
     }
 
     fn resolve_import(&self, from: &Path, import: &str) -> Option<PathBuf> {
