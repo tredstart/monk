@@ -12,6 +12,7 @@ pub enum Origin {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
     pub stores: BTreeSet<(Origin, Origin)>, // (destination, value)
+    pub fresh_stores: BTreeSet<(Origin, Origin)>, // inline fresh stores into (destination, value)
     pub returns: BTreeSet<Origin>,
     pub invalidates: BTreeSet<usize>,
 }
@@ -19,6 +20,8 @@ pub struct Summary {
 impl Summary {
     pub fn union(&mut self, other: &Summary) {
         self.stores.extend(other.stores.iter().copied());
+        self.fresh_stores
+            .extend(other.fresh_stores.iter().copied());
         self.returns.extend(other.returns.iter().copied());
         self.invalidates.extend(other.invalidates.iter().copied());
     }
@@ -26,6 +29,12 @@ impl Summary {
     pub fn add_store(&mut self, dest: Origin, value: Origin) {
         if dest != Origin::Local || value != Origin::Local {
             self.stores.insert((dest, value));
+        }
+    }
+
+    pub fn add_fresh_store(&mut self, dest: Origin, value: Origin) {
+        if dest != Origin::Local || value != Origin::Local {
+            self.fresh_stores.insert((dest, value));
         }
     }
 }

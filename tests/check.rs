@@ -2974,7 +2974,7 @@ main =
 end
 "#,
     );
-    assert_err(
+    assert_ok(
         r#"
 type holder =
     maybe (option i32)
@@ -2984,6 +2984,26 @@ main =
     mut h := (new holder)
     region scratch
         h.maybe = (.some 1)
+    end
+end
+"#,
+    );
+    assert_err(
+        r#"
+type node =
+    name []u8
+    next (option node)
+end
+
+type holder =
+    maybe (option node)
+end
+
+main =
+    mut h := (new holder)
+    n := (node "x" .none)
+    region scratch
+        h.maybe = (.some n)
     end
 end
 "#,

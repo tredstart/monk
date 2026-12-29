@@ -177,7 +177,6 @@ pub struct ValueDef {
 pub enum ReturnRegion {
     Main,
     Caller,
-    Stack,
     Required(String),
 }
 
@@ -293,9 +292,6 @@ pub struct FnSig {
     pub required_regions: BTreeSet<String>,
     pub param_names: Vec<String>,
     pub summary: crate::summary::Summary,
-    pub ret_stack_taint: bool,
-    pub ret_stack_copy: bool,
-    pub ret_stack_fresh: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -307,7 +303,6 @@ pub enum ParamTy {
 type RegionId = usize;
 const MAIN_REGION: RegionId = 0;
 const CALL_REGION: RegionId = 1;
-const STACK_REGION: RegionId = 2;
 const CLOSURE_PARAM_ORIGIN: &str = "\0closure-param:";
 
 #[derive(Clone)]
@@ -339,10 +334,6 @@ struct Var {
     summary_origins: BTreeSet<Origin>,
     invalidated: bool,
     self_ref: bool,
-    stack_taint: bool,
-    stack_copy: bool,
-    stack_fresh: bool,
-    local_owner: bool,
 }
 
 #[derive(Clone)]
@@ -364,9 +355,7 @@ struct RegionDeps {
     origins: Vec<String>,
     origin_exact: bool,
     summary_origins: BTreeSet<Origin>,
-    stack_taint: bool,
-    stack_copy: bool,
-    stack_fresh: bool,
+    inline_fresh: bool,
 }
 
 struct RegionDepsSeed {
@@ -391,9 +380,6 @@ struct PatternBinding {
     field_places: HashMap<String, Vec<RegionId>>,
     elem_places: Vec<RegionId>,
     sources: Vec<String>,
-    stack_taint: bool,
-    stack_copy: bool,
-    local_owner: bool,
 }
 
 #[derive(Clone, Default)]
@@ -418,7 +404,7 @@ struct MappedStoreDest {
 enum RegionKind {
     Root,
     Caller,
-    Stack,
+    Block,
     Region,
     Subregion,
     Required,
@@ -477,6 +463,7 @@ struct Checker<'a> {
     error_ty: Option<Ty>,
     regions: Vec<RegionNode>,
     region_stack: Vec<RegionId>,
+    lifetime_stack: Vec<RegionId>,
     region_names: Vec<(String, RegionId)>,
     subregions: Vec<SubregionFrame>,
     closure_frames: Vec<ClosureFrame>,
@@ -493,8 +480,7 @@ struct Checker<'a> {
     last_origins: Vec<String>,
     last_origins_exact: bool,
     last_summary_origins: BTreeSet<Origin>,
-    last_stack_taint: bool,
-    last_stack_copy: bool,
+    dest: Option<Vec<RegionId>>,
     summary_using: Vec<Option<usize>>,
     current_summary: Option<Summary>,
     report: bool,
@@ -568,14 +554,9 @@ impl<'a> Checker<'a> {
                     name: None,
                     kind: RegionKind::Caller,
                 },
-                RegionNode {
-                    parent: Some(CALL_REGION),
-                    depth: 2,
-                    name: None,
-                    kind: RegionKind::Stack,
-                },
             ],
             region_stack: vec![MAIN_REGION],
+            lifetime_stack: vec![MAIN_REGION],
             region_names: vec![("main".to_string(), MAIN_REGION)],
             subregions: Vec::new(),
             closure_frames: Vec::new(),
@@ -592,8 +573,7 @@ impl<'a> Checker<'a> {
             last_origins: Vec::new(),
             last_origins_exact: false,
             last_summary_origins: BTreeSet::new(),
-            last_stack_taint: false,
-            last_stack_copy: false,
+            dest: None,
             summary_using: Vec::new(),
             current_summary: None,
             report: true,
@@ -1638,9 +1618,6 @@ impl<'a> Checker<'a> {
             required_regions: BTreeSet::new(),
             param_names: params.iter().map(|param| param.name.clone()).collect(),
             summary: crate::summary::Summary::default(),
-            ret_stack_taint: false,
-            ret_stack_copy: false,
-            ret_stack_fresh: false,
         }
     }
 
@@ -1701,15 +1678,8 @@ impl<'a> Checker<'a> {
             }
             self.instantiate_sig_for_body(&mut sig);
             self.declared_regions = self.item_declared.get(index).cloned().unwrap_or_default();
-            let (
-                ret,
-                ret_region,
-                required,
-                summary,
-                ret_stack_taint,
-                ret_stack_copy,
-                ret_stack_fresh,
-            ) = self.check_fn(&name, &params, &body, &sig);
+            let (ret, ret_region, required, summary) =
+                self.check_fn(&name, &params, &body, &sig);
             let mut merged_summary = sig.summary.clone();
             merged_summary.union(&summary);
             let mark = self.infer.checkpoint();
@@ -1767,9 +1737,6 @@ impl<'a> Checker<'a> {
             sig.ret_region = ret_region;
             sig.required_regions = required;
             sig.summary = merged_summary;
-            sig.ret_stack_taint = ret_stack_taint;
-            sig.ret_stack_copy = ret_stack_copy;
-            sig.ret_stack_fresh = ret_stack_fresh;
             let ty = sig_value_ty(&sig);
             if let Some(def) = self.values.get_mut(&name) {
                 def.ty = ty;
@@ -1866,7 +1833,7 @@ impl<'a> Checker<'a> {
         params: &[Param],
         body: &Block,
         sig: &FnSig,
-    ) -> (Ty, ReturnRegion, BTreeSet<String>, Summary, bool, bool, bool) {
+    ) -> (Ty, ReturnRegion, BTreeSet<String>, Summary) {
         self.reset_regions(CALL_REGION);
         let saved_summary = self.current_summary.replace(Summary::default());
         let saved_using = std::mem::take(&mut self.summary_using);
@@ -1918,10 +1885,6 @@ impl<'a> Checker<'a> {
                     },
                     invalidated: false,
                     self_ref: false,
-                    stack_taint: false,
-                    stack_copy: !self.has_handle(ty) && !self.has_owning(ty),
-                    stack_fresh: false,
-                    local_owner: false,
                 },
             );
         }
@@ -1938,7 +1901,6 @@ impl<'a> Checker<'a> {
         let infer_base = self.infer.clone();
         let mut seed = sig.summary.clone();
         let (mut ty, mut result_regions, mut result_summary_origins);
-        let mut result_stack_flags;
         loop {
             self.infer = infer_base.clone();
             self.reset_regions(CALL_REGION);
@@ -1952,11 +1914,11 @@ impl<'a> Checker<'a> {
             self.early_returns.clear();
             self.fn_requirements = sig.required_regions.clone();
             self.value_regions.clear();
-            let block_ty = self.block(body, &sig.ret);
+            let block_ty =
+                self.block_with_dest(body, &sig.ret, Some(vec![CALL_REGION]));
             let block_ty = self.resolved(&block_ty);
             result_regions = self.last_regions.clone();
             result_summary_origins = self.last_summary_origins.clone();
-            result_stack_flags = self.last_stack_flags();
             let mut next = self.current_summary.clone().unwrap_or_default();
             if !is_void(&block_ty) && self.has_handle(&block_ty) {
                 next.returns.extend(result_summary_origins.iter().copied());
@@ -1975,40 +1937,22 @@ impl<'a> Checker<'a> {
                 "capturing closure cannot outlive the scope that created it",
             );
         }
-        let (result_stack_taint, result_stack_copy) =
-            if !is_void(&ty) && self.region_value_ty(&ty) {
-                result_stack_flags
-            } else {
-                (false, false)
-            };
-        let placeable_return = self.block_placeable(body);
-        let result_stack_fresh =
-            result_stack_taint && !result_stack_copy && placeable_return;
-        if result_stack_taint
-            && !result_stack_copy
-            && !placeable_return
-            && result_regions
-                .iter()
-                .any(|region| *region != STACK_REGION && *region != MAIN_REGION)
-        {
-            self.error(
-                body.span,
-                "cannot return a value containing stack data that may outlive the current stack frame",
-            );
-        }
+        let copyable = !is_void(&ty)
+            && self.is_copyable_value_ty(&ty, &mut Vec::new());
         let ret_region = if is_void(&ty) || is_void(&self.resolved(&sig.ret)) {
             ReturnRegion::Caller
         } else {
             let mut mapped: Vec<ReturnRegion> = Vec::new();
             for region in &result_regions {
+                let kind = self.regions.get(*region).map(|node| node.kind);
                 let mapped_region = if *region == MAIN_REGION {
                     ReturnRegion::Main
                 } else if *region == CALL_REGION {
                     ReturnRegion::Caller
-                } else if *region == STACK_REGION {
-                    ReturnRegion::Stack
                 } else if let Some(required) = self.required_region_name(*region) {
                     ReturnRegion::Required(required)
+                } else if kind == Some(RegionKind::Block) && copyable {
+                    ReturnRegion::Caller
                 } else {
                     let label = self.region_label(*region);
                     self.error(
@@ -2065,40 +2009,55 @@ impl<'a> Checker<'a> {
         self.ret = saved_ret;
         self.error_ty = saved_error;
         self.scopes.pop();
-        (
-            ty,
-            ret_region,
-            requirements,
-            summary,
-            result_stack_taint,
-            result_stack_taint && result_stack_copy,
-            result_stack_fresh,
-        )
+        (ty, ret_region, requirements, summary)
     }
 
     fn block(&mut self, block: &Block, expected: &Ty) -> Ty {
+        self.block_with_dest(block, expected, None)
+    }
+
+    fn block_with_dest(
+        &mut self,
+        block: &Block,
+        expected: &Ty,
+        dest: Option<Vec<RegionId>>,
+    ) -> Ty {
         self.scopes.push(HashMap::new());
-        let ty = self.block_contents(block, expected);
+        self.push_block_lifetime();
+        let ty = self.block_contents(block, expected, dest);
+        self.pop_block_lifetime();
         self.scopes.pop();
         ty
     }
 
-    fn block_in_place(&mut self, block: &Block, expected: &Ty) -> Ty {
-        self.block_contents(block, expected)
+    fn block_in_place_with_dest(
+        &mut self,
+        block: &Block,
+        expected: &Ty,
+        dest: Option<Vec<RegionId>>,
+    ) -> Ty {
+        self.push_block_lifetime();
+        let ty = self.block_contents(block, expected, dest);
+        self.pop_block_lifetime();
+        ty
     }
 
-    fn block_contents(&mut self, block: &Block, expected: &Ty) -> Ty {
-        self.set_last_region(self.current_region());
+    fn block_contents(
+        &mut self,
+        block: &Block,
+        expected: &Ty,
+        dest: Option<Vec<RegionId>>,
+    ) -> Ty {
+        self.set_last_region(self.current_lifetime());
         self.last_origins.clear();
         self.last_origins_exact = false;
         self.last_summary_origins.clear();
-        self.last_stack_taint = false;
-        self.last_stack_copy = false;
         let expected = self.resolved(expected);
         let mut ty = Ty::Void;
         for (index, stmt) in block.stmts.iter().enumerate() {
             let last = index + 1 == block.stmts.len();
-            ty = self.stmt(stmt, if last { &expected } else { &Ty::Unknown });
+            let dest = if last { dest.clone() } else { None };
+            ty = self.stmt(stmt, if last { &expected } else { &Ty::Unknown }, dest);
         }
         ty = self.resolved(&ty);
         let expected_now = self.resolved(&expected);
@@ -2179,7 +2138,9 @@ impl<'a> Checker<'a> {
         expected_ty: Ty,
     ) {
         self.reject_reserved(name, stmt_span);
-        let value_ty = self.expr(value, &expected_ty);
+        let home = self.current_lifetime();
+        let value_ty =
+            self.expr_with_dest(value, &expected_ty, Some(vec![home]));
         self.mark_aliased(value, &value_ty);
         let ty = if matches!(self.whnf(&expected_ty), Ty::Unknown) {
             value_ty
@@ -2201,7 +2162,6 @@ impl<'a> Checker<'a> {
             }
         }
         let regions = self.last_regions.clone();
-        let home = self.current_region();
         self.ensure_store_outlives(value, &ty, home, None, "binding");
         let creator = creates_value(value);
         let primary_region = regions.first().copied().unwrap_or(home);
@@ -2232,10 +2192,6 @@ impl<'a> Checker<'a> {
         let summary_origins = self.summary_origins_of(value, Some(&ty));
         let self_ref = self.expr_self_ref(value);
         let callee_alloc = self.callee_alloc_expr(value, &ty);
-        let (value_stack_taint, value_stack_copy) = self
-            .value_regions
-            .get(&value.span)
-            .map_or((false, false), |info| (info.stack_taint, info.stack_copy));
         let (ty, generalized) = if mutable {
             (ty, Vec::new())
         } else {
@@ -2276,19 +2232,17 @@ impl<'a> Checker<'a> {
             summary_origins,
             invalidated: false,
             self_ref,
-            stack_taint: value_stack_taint,
-            stack_copy: value_stack_copy,
-            stack_fresh: self
-                .value_regions
-                .get(&value.span)
-                .map_or(false, |info| info.stack_fresh),
-            local_owner: true,
         };
         self.bind(name, var, stmt_span);
-        self.set_last_region(self.current_region());
+        self.set_last_region(self.current_lifetime());
     }
 
-    fn stmt(&mut self, stmt: &Stmt, expected: &Ty) -> Ty {
+    fn stmt(
+        &mut self,
+        stmt: &Stmt,
+        expected: &Ty,
+        dest: Option<Vec<RegionId>>,
+    ) -> Ty {
         if !stmt.annotations.is_empty()
             && !matches!(
                 stmt.kind,
@@ -2358,28 +2312,6 @@ impl<'a> Checker<'a> {
                         );
                     }
                 }
-                let value_ty = self.expr(value, &ty);
-                let value_ptr_ty = self.resolved(&value_ty);
-                if has_ptr(&value_ptr_ty) {
-                    if value_ptr_ty != Ty::Ptr {
-                        self.error(
-                            value.span,
-                            "`ptr` cannot be stored inside a container, composite, or function type",
-                        );
-                    } else if !expr_fresh_ptr(value) {
-                        self.error(
-                            value.span,
-                            "`ptr` values cannot be aliased; assign directly from an extern call, `cstr`, or `null`",
-                        );
-                    }
-                }
-                self.mark_aliased(value, &value_ty);
-                let regions = self.last_regions.clone();
-                let creator = creates_value(value);
-                self.typed_handle_value(value, &ty);
-                self.refine(target, &value_ty);
-                let primary_region = regions.first().copied().unwrap_or_else(|| self.current_region());
-                let (storage, refs) = self.binding_storage(value, &value_ty, primary_region);
                 let (dest_regions, owner_storage) = match &target.kind {
                     ExprKind::Name(name) => (
                         self.lookup_var(name)
@@ -2407,6 +2339,33 @@ impl<'a> Checker<'a> {
                     }
                     _ => (Vec::new(), None),
                 };
+                let value_dest = if dest_regions.is_empty() {
+                    None
+                } else {
+                    Some(dest_regions.clone())
+                };
+                let value_ty = self.expr_with_dest(value, &ty, value_dest);
+                let value_ptr_ty = self.resolved(&value_ty);
+                if has_ptr(&value_ptr_ty) {
+                    if value_ptr_ty != Ty::Ptr {
+                        self.error(
+                            value.span,
+                            "`ptr` cannot be stored inside a container, composite, or function type",
+                        );
+                    } else if !expr_fresh_ptr(value) {
+                        self.error(
+                            value.span,
+                            "`ptr` values cannot be aliased; assign directly from an extern call, `cstr`, or `null`",
+                        );
+                    }
+                }
+                self.mark_aliased(value, &value_ty);
+                let regions = self.last_regions.clone();
+                let creator = creates_value(value);
+                self.typed_handle_value(value, &ty);
+                self.refine(target, &value_ty);
+                let primary_region = regions.first().copied().unwrap_or_else(|| self.current_region());
+                let (storage, refs) = self.binding_storage(value, &value_ty, primary_region);
                 if !dest_regions.is_empty() {
                     self.ensure_store_outlives_many(
                         value,
@@ -2415,65 +2374,6 @@ impl<'a> Checker<'a> {
                         owner_storage,
                         "assignment",
                     );
-                }
-                let (value_stack_taint, value_stack_copy, value_stack_fresh) = self
-                    .value_regions
-                    .get(&value.span)
-                    .map_or((false, false, false), |info| {
-                        (info.stack_taint, info.stack_copy, info.stack_fresh)
-                    });
-                if value_stack_taint && !value_stack_copy && self.region_value_ty(&value_ty) {
-                    match &target.kind {
-                        ExprKind::Name(name) => {
-                            let rejected = self.lookup_var(name).map_or(true, |var| {
-                                !var.local_owner
-                                    && var.regions.iter().any(|region| *region != STACK_REGION)
-                            });
-                            if rejected {
-                                self.error(
-                                    target.span,
-                                    "cannot store stack data in a binding that may outlive the current stack frame",
-                                );
-                            }
-                        }
-                        ExprKind::Field { .. } | ExprKind::Index { .. } => {
-                            if let Some(root) = lvalue_root(target) {
-                                let info = self.lookup_var(&root).map(|var| {
-                                    (
-                                        var.local_owner,
-                                        var.regions
-                                            .iter()
-                                            .all(|region| *region == STACK_REGION),
-                                    )
-                                });
-                                match info {
-                                    Some((local_owner, on_stack))
-                                        if local_owner || on_stack =>
-                                    {
-                                        if let Some(var) = self.var_mut(&root) {
-                                            var.stack_taint = true;
-                                            var.stack_copy = false;
-                                        }
-                                    }
-                                    Some(_) => {
-                                        self.error(
-                                            target.span,
-                                            format!(
-                                                "cannot store stack data into `{root}` because it may outlive the current stack frame"
-                                            ),
-                                        );
-                                    }
-                                    None => {
-                                        self.error(
-                                            target.span,
-                                            "cannot store stack data in a value that may outlive the current stack frame",
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
                 }
                 if let (Some(key_expr), Some(key_ty)) = (key_expr, table_key_ty.as_ref()) {
                     self.mark_aliased(key_expr, key_ty);
@@ -2583,9 +2483,6 @@ impl<'a> Checker<'a> {
                             var.summary_origins.clear();
                         }
                         var.self_ref = value_self_ref;
-                        var.stack_taint = value_stack_taint;
-                        var.stack_copy = value_stack_copy;
-                        var.stack_fresh = value_stack_fresh;
                         if !var.handle_param {
                             var.handle_origin = value_handle_origin;
                             var.handle_loaded = value_handle_loaded;
@@ -2650,7 +2547,15 @@ impl<'a> Checker<'a> {
                 if let Some(dest_origins) = summary_dest {
                     if self.has_handle(&value_ty) {
                         let value_origins = self.summary_origins_of(value, Some(&value_ty));
-                        self.record_summary_store(&dest_origins, &value_origins);
+                        let fresh = self
+                            .value_regions
+                            .get(&value.span)
+                            .map_or(false, |info| info.inline_fresh);
+                        self.record_summary_store_pair(
+                            &dest_origins,
+                            &value_origins,
+                            fresh,
+                        );
                     }
                     if let (Some(key_expr), Some(key_ty)) = (key_expr, table_key_ty.as_ref()) {
                         if self.has_handle(key_ty) {
@@ -2666,7 +2571,7 @@ impl<'a> Checker<'a> {
                 Ty::Void
             }
             StmtKind::Expr(expr) => {
-                let ty = self.expr(expr, expected);
+                let ty = self.expr_with_dest(expr, expected, dest);
                 let resolved = self.resolved(&ty);
                 if has_unknown(&resolved) {
                     self.report_unresolved_type(expr.span, "expression", &resolved);
@@ -2920,8 +2825,22 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn expr_with_dest(
+        &mut self,
+        expr: &Expr,
+        expected: &Ty,
+        dest: Option<Vec<RegionId>>,
+    ) -> Ty {
+        let saved = self.dest.take();
+        self.dest = dest;
+        let ty = self.expr(expr, expected);
+        self.dest = saved;
+        ty
+    }
+
     fn expr(&mut self, expr: &Expr, expected: &Ty) -> Ty {
-        let actual = self.expr_inner(expr, expected);
+        let dest = self.dest.take();
+        let actual = self.expr_inner(expr, expected, dest.as_deref());
         let own_regions = self.last_regions.clone();
         let actual = self.resolved(&actual);
         self.expect(expr.span, expected, &actual);
@@ -2947,14 +2866,10 @@ impl<'a> Checker<'a> {
             self.last_origins = info.origins.clone();
             self.last_origins_exact = info.origin_exact;
             self.last_summary_origins = info.summary_origins.clone();
-            self.last_stack_taint = info.stack_taint;
-            self.last_stack_copy = info.stack_copy;
         } else {
             self.last_origins.clear();
             self.last_origins_exact = false;
             self.last_summary_origins.clear();
-            self.last_stack_taint = false;
-            self.last_stack_copy = false;
         }
         ty
     }
@@ -3046,14 +2961,110 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn inline_fresh_expr(&self, expr: &Expr, ty: &Ty) -> bool {
+        match &expr.kind {
+            ExprKind::Str(_) | ExprKind::List(_) => true,
+            ExprKind::Variant { name, payload } => {
+                if self.is_unboxed_option(ty) {
+                    if name == "none" {
+                        false
+                    } else {
+                        payload.first().map_or(false, |arg| {
+                            self.value_regions
+                                .get(&arg.span)
+                                .map_or(false, |info| info.inline_fresh)
+                        })
+                    }
+                } else {
+                    true
+                }
+            }
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::Name(name) => {
+                    if matches!(
+                        name.as_str(),
+                        "new" | "format" | "clone" | "transmute/deep" | "map"
+                    ) {
+                        false
+                    } else if self.types.contains_key(name) {
+                        true
+                    } else if matches!(name.as_str(), "copy" | "transmute") {
+                        false
+                    } else {
+                        false
+                    }
+                }
+                ExprKind::Type(_) => true,
+                _ => false,
+            },
+            ExprKind::If {
+                branches,
+                otherwise,
+            } => {
+                let mut results: Vec<&Expr> = Vec::new();
+                for branch in branches {
+                    match Self::block_result_expr(&branch.body) {
+                        Some(result) => results.push(result),
+                        None => return false,
+                    }
+                }
+                if let Some(otherwise) = otherwise {
+                    match Self::block_result_expr(otherwise) {
+                        Some(result) => results.push(result),
+                        None => return false,
+                    }
+                }
+                !results.is_empty()
+                    && results.iter().all(|result| {
+                        self.value_regions
+                            .get(&result.span)
+                            .map_or(false, |info| info.inline_fresh)
+                    })
+            }
+            ExprKind::Match { arms, .. } => {
+                let mut results: Vec<&Expr> = Vec::new();
+                for arm in arms {
+                    match Self::block_result_expr(&arm.body) {
+                        Some(result) => results.push(result),
+                        None => return false,
+                    }
+                }
+                !results.is_empty()
+                    && results.iter().all(|result| {
+                        self.value_regions
+                            .get(&result.span)
+                            .map_or(false, |info| info.inline_fresh)
+                    })
+            }
+            ExprKind::Or { value, fallback } => {
+                let value_fresh = self
+                    .value_regions
+                    .get(&value.span)
+                    .map_or(false, |info| info.inline_fresh);
+                if matches!(fallback.kind, ExprKind::Fail) {
+                    value_fresh
+                } else {
+                    value_fresh
+                        && self
+                            .value_regions
+                            .get(&fallback.span)
+                            .map_or(false, |info| info.inline_fresh)
+                }
+            }
+            ExprKind::Using { body, .. } => Self::block_result_expr(body).map_or(false, |result| {
+                self.value_regions
+                    .get(&result.span)
+                    .map_or(false, |info| info.inline_fresh)
+            }),
+            _ => false,
+        }
+    }
+
     fn record_value_regions(&mut self, expr: &Expr, ty: &Ty, own_regions: &[RegionId]) {
         if !self.region_value_ty(ty) {
             return;
         }
-        let stack_backed = !self.at_top_level;
-        let mut stack_taint = false;
-        let mut stack_copy = false;
-        let mut stack_fresh = false;
+        let inline_fresh = self.inline_fresh_expr(expr, ty);
         let mut owns = Vec::new();
         let mut refs = Vec::new();
         let mut places = Vec::new();
@@ -3068,9 +3079,6 @@ impl<'a> Checker<'a> {
             ExprKind::Name(name) => {
                 explicit_places = true;
                 if let Some(var) = self.lookup_var(name) {
-                    stack_taint = var.stack_taint;
-                    stack_copy = var.stack_copy;
-                    stack_fresh = var.stack_fresh;
                     for region in &var.refs {
                         Self::push_region(&mut refs, *region);
                     }
@@ -3094,8 +3102,6 @@ impl<'a> Checker<'a> {
                 explicit_places = true;
                 self.append_expr_full(target, &mut refs);
                 if let Some(info) = self.value_regions.get(&target.span).cloned() {
-                    stack_taint = info.stack_taint;
-                    stack_copy = info.stack_copy;
                     origins = info.origins.clone();
                     origin_exact = info.origin_exact;
                     if let Some(field_regions) = info.field_places.get(name) {
@@ -3134,8 +3140,6 @@ impl<'a> Checker<'a> {
                 explicit_places = true;
                 self.append_expr_full(target, &mut refs);
                 if let Some(info) = self.value_regions.get(&target.span).cloned() {
-                    stack_taint = info.stack_taint;
-                    stack_copy = info.stack_copy;
                     origins = info.origins.clone();
                     origin_exact = info.origin_exact;
                     if !info.elem_places.is_empty() {
@@ -3159,8 +3163,6 @@ impl<'a> Checker<'a> {
             ExprKind::Slice { target, .. } => {
                 explicit_places = true;
                 if let Some(info) = self.value_regions.get(&target.span).cloned() {
-                    stack_taint = info.stack_taint;
-                    stack_copy = false;
                     origins = info.origins.clone();
                     origin_exact = info.origin_exact;
                     for region in &info.refs {
@@ -3178,16 +3180,10 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Str(_) => {
                 explicit_places = true;
-                stack_taint = stack_backed;
-                stack_copy = stack_backed;
             }
             ExprKind::List(values) => {
                 explicit_places = true;
-                let mut all_copy = true;
-                let mut any_noncopy_taint = false;
-                let mut any_taint = false;
                 for value in values {
-                    let (v_taint, v_copy) = self.expr_stack_flags_any(value);
                     self.append_expr_full(value, &mut refs);
                     if let Some(info) = self.value_regions.get(&value.span).cloned() {
                         for region in info.places.iter().chain(info.stored.iter()) {
@@ -3195,19 +3191,6 @@ impl<'a> Checker<'a> {
                             Self::push_region(&mut stored, *region);
                         }
                     }
-                    any_taint |= v_taint;
-                    all_copy &= v_copy;
-                    if v_taint && !v_copy {
-                        any_noncopy_taint = true;
-                    }
-                }
-                if stack_backed {
-                    stack_taint = true;
-                    stack_copy = all_copy && !any_noncopy_taint;
-                    let _ = any_taint;
-                } else {
-                    stack_taint = false;
-                    stack_copy = false;
                 }
             }
             ExprKind::Variant { name, payload } => {
@@ -3215,22 +3198,6 @@ impl<'a> Checker<'a> {
                     self.append_expr_full(arg, &mut refs);
                 }
                 explicit_places = true;
-                let payload_flags = payload
-                    .first()
-                    .map(|arg| self.expr_stack_flags_any(arg))
-                    .unwrap_or((false, true));
-                if self.is_unboxed_option(ty) {
-                    if name != "none" {
-                        stack_taint = payload_flags.0;
-                        stack_copy = payload_flags.1;
-                    } else {
-                        stack_taint = false;
-                        stack_copy = false;
-                    }
-                } else {
-                    stack_taint = stack_backed || payload_flags.0;
-                    stack_copy = stack_backed && payload_flags.1;
-                }
                 let payload_info = payload
                     .first()
                     .and_then(|arg| self.value_regions.get(&arg.span).cloned());
@@ -3262,10 +3229,6 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::Call { callee, args } => {
-                let (call_taint, call_copy) = self.call_result_stack_flags(expr, ty, own_regions[0]);
-                stack_taint = call_taint;
-                stack_copy = call_copy;
-                stack_fresh = self.call_result_fresh(expr);
                 let ExprKind::Name(name) = &callee.kind else {
                     explicit_places = true;
                     for arg in args {
@@ -3280,9 +3243,7 @@ impl<'a> Checker<'a> {
                         expr,
                         ty,
                         own_regions,
-                        stack_taint,
-                        stack_copy,
-                        stack_fresh,
+                        inline_fresh,
                         RegionDepsSeed {
                             refs,
                             places,
@@ -3587,26 +3548,19 @@ impl<'a> Checker<'a> {
                 explicit_places = true;
                 self.append_expr_full(value, &mut refs);
                 self.append_expr_full(fallback, &mut refs);
-                let (value_taint, value_copy) = self.expr_stack_flags_any(value);
-                let (fallback_taint, fallback_copy) = if matches!(fallback.kind, ExprKind::Fail) {
-                    (false, true)
-                } else {
-                    self.expr_stack_flags_any(fallback)
-                };
-                let any = value_taint || fallback_taint;
-                stack_taint = any;
-                stack_copy = any
-                    && (!value_taint || value_copy)
-                    && (!fallback_taint || fallback_copy);
                 for part in [value.as_ref(), fallback] {
                     if let Some(info) = self.value_regions.get(&part.span).cloned() {
-                        Self::push_regions(&mut owns, &info.owns);
-                        for region in info.places.iter().chain(info.stored.iter()) {
+                        let payload_regions = if !info.stored.is_empty() {
+                            info.stored.clone()
+                        } else if !info.places.is_empty() {
+                            info.places.clone()
+                        } else {
+                            info.owns.clone()
+                        };
+                        Self::push_regions(&mut owns, &payload_regions);
+                        for region in &payload_regions {
                             Self::push_region(&mut places, *region);
                             Self::push_region(&mut stored, *region);
-                        }
-                        if info.places.is_empty() {
-                            Self::push_regions(&mut places, &info.owns);
                         }
                         for (field, regions) in info.field_places {
                             let entry = field_places.entry(field).or_default();
@@ -3672,8 +3626,6 @@ impl<'a> Checker<'a> {
                 }
                 origins = self.last_origins.clone();
                 origin_exact = self.last_origins_exact;
-                stack_taint = self.last_stack_taint;
-                stack_copy = self.last_stack_copy;
             }
             ExprKind::Match { arms, .. } => {
                 explicit_places = true;
@@ -3705,14 +3657,10 @@ impl<'a> Checker<'a> {
                 }
                 origins = self.last_origins.clone();
                 origin_exact = self.last_origins_exact;
-                stack_taint = self.last_stack_taint;
-                stack_copy = self.last_stack_copy;
             }
             ExprKind::Using { .. } => {
                 origins = self.last_origins.clone();
                 origin_exact = self.last_origins_exact;
-                stack_taint = self.last_stack_taint;
-                stack_copy = self.last_stack_copy;
             }
             _ => {}
         }
@@ -3758,9 +3706,7 @@ impl<'a> Checker<'a> {
                 origins,
                 origin_exact,
                 summary_origins,
-                stack_taint,
-                stack_copy,
-                stack_fresh,
+                inline_fresh,
             },
         );
     }
@@ -3770,9 +3716,7 @@ impl<'a> Checker<'a> {
         expr: &Expr,
         ty: &Ty,
         own_regions: &[RegionId],
-        stack_taint: bool,
-        stack_copy: bool,
-        stack_fresh: bool,
+        inline_fresh: bool,
         seed: RegionDepsSeed,
     ) {
         let RegionDepsSeed {
@@ -3823,9 +3767,7 @@ impl<'a> Checker<'a> {
                 origins,
                 origin_exact,
                 summary_origins,
-                stack_taint,
-                stack_copy,
-                stack_fresh,
+                inline_fresh,
             },
         );
     }
@@ -4086,12 +4028,24 @@ impl<'a> Checker<'a> {
     }
 
     fn record_summary_store(&mut self, dest: &BTreeSet<Origin>, value: &BTreeSet<Origin>) {
+        self.record_summary_store_pair(dest, value, false);
+    }
+
+    fn record_summary_store_pair(
+        &mut self,
+        dest: &BTreeSet<Origin>,
+        value: &BTreeSet<Origin>,
+        fresh: bool,
+    ) {
         let Some(summary) = self.current_summary.as_mut() else {
             return;
         };
         for dest in dest {
             for value in value {
                 summary.add_store(*dest, *value);
+                if fresh {
+                    summary.add_fresh_store(*dest, *value);
+                }
             }
         }
     }
@@ -4133,10 +4087,13 @@ impl<'a> Checker<'a> {
             .iter()
             .map(|arg| self.summary_origins_of(arg, None))
             .collect();
-        for &(dest, value) in &summary.stores {
-            let dest = self.rewrite_origin(dest, &arg_origins);
-            let value = self.rewrite_origin(value, &arg_origins);
-            self.record_summary_store(&dest, &value);
+        for &(dest_origin, value_origin) in &summary.stores {
+            let dest = self.rewrite_origin(dest_origin, &arg_origins);
+            let value = self.rewrite_origin(value_origin, &arg_origins);
+            let fresh = summary
+                .fresh_stores
+                .contains(&(dest_origin, value_origin));
+            self.record_summary_store_pair(&dest, &value, fresh);
         }
         let mut invalidates = BTreeSet::new();
         for &index in &summary.invalidates {
@@ -4218,9 +4175,6 @@ impl<'a> Checker<'a> {
     ) {
         for dest in dests {
             for dep in deps {
-                if *dep == STACK_REGION {
-                    continue;
-                }
                 if let Some(storage) = source_storage {
                     if self.is_ancestor(storage, *dep) {
                         continue;
@@ -4263,6 +4217,9 @@ impl<'a> Checker<'a> {
         what: &str,
     ) {
         if !self.region_value_ty(ty) {
+            return;
+        }
+        if self.is_copyable_value_ty(ty, &mut Vec::new()) {
             return;
         }
         let Some(info) = self.value_regions.get(&value.span) else {
@@ -4587,44 +4544,30 @@ impl<'a> Checker<'a> {
         let caller_region = self.current_region();
         for &(dest_origin, value_origin) in &sig.summary.stores {
             let dest = self.map_summary_dest(dest_origin, args, caller_region);
-            let value = self.map_summary_value(value_origin, args, caller_region);
+            let mut value = self.map_summary_value(value_origin, args, caller_region);
             let value_span = Self::summary_param_index(value_origin)
                 .and_then(|index| args.get(index))
                 .map_or(span, |arg| arg.span);
-            let (value_stack_taint, value_stack_copy) = if matches!(value_origin, Origin::Storage(_)) {
-                (false, false)
-            } else {
-                Self::summary_param_index(value_origin)
-                    .and_then(|index| args.get(index))
-                    .map(|arg| self.expr_stack_flags_any(arg))
-                    .unwrap_or((false, false))
-            };
-            if value_stack_taint && !value_stack_copy {
-                if let Some(root) = dest.root.as_deref() {
-                    let allowed = self.lookup_var(root).map_or(false, |var| {
-                        var.local_owner
-                            || var.regions.iter().all(|region| *region == STACK_REGION)
-                    });
-                    if allowed {
-                        if let Some(var) = self.var_mut(root) {
-                            var.stack_taint = true;
-                            var.stack_copy = false;
-                        }
-                    } else {
-                        self.error(
-                            value_span,
-                            format!(
-                                "call to `{name}` stores stack data into `{root}` which may outlive the current stack frame"
-                            ),
-                        );
-                    }
-                } else if !dest.regions.iter().any(|region| *region == STACK_REGION) {
+            let fresh = sig
+                .summary
+                .fresh_stores
+                .contains(&(dest_origin, value_origin));
+            if fresh && !dest.regions.is_empty() {
+                if dest
+                    .regions
+                    .iter()
+                    .any(|region| !self.is_dynamic_region(*region))
+                {
                     self.error(
                         value_span,
                         format!(
-                            "call to `{name}` stores stack data in a destination that may outlive the current stack frame"
+                            "call to `{name}` stores a fresh literal into a value in a non-dynamic region; pass a dynamic argument"
                         ),
                     );
+                } else {
+                    value.deps = dest.regions.clone();
+                    value.places = dest.regions.clone();
+                    value.refs = dest.regions.clone();
                 }
             }
             if !dest.regions.is_empty() {
@@ -4677,7 +4620,7 @@ impl<'a> Checker<'a> {
 
     fn size_expr(&mut self, expr: &Expr) -> Ty {
         let size = Ty::Int(Int::U64);
-        let actual = self.expr_inner(expr, &size);
+        let actual = self.expr_inner(expr, &size, None);
         let mut actual = self.resolved(&actual);
         if matches!(self.whnf(&actual), Ty::Infer(_)) && self.unify_types(&actual, &size) {
             actual = self.resolved(&actual);
@@ -4700,7 +4643,12 @@ impl<'a> Checker<'a> {
         ty
     }
 
-    fn expr_inner(&mut self, expr: &Expr, expected: &Ty) -> Ty {
+    fn expr_inner(
+        &mut self,
+        expr: &Expr,
+        expected: &Ty,
+        dest: Option<&[RegionId]>,
+    ) -> Ty {
         match &expr.kind {
             ExprKind::Int(_) => {
                 let expected = self.whnf(expected);
@@ -4715,7 +4663,8 @@ impl<'a> Checker<'a> {
                 ty
             }
             ExprKind::Str(_) => {
-                self.set_last_region(self.current_region());
+                let regions = self.fresh_regions(dest);
+                self.set_last_regions(&regions);
                 Ty::Slice(Box::new(Ty::Int(Int::U8)))
             }
             ExprKind::Char(_) => {
@@ -4739,9 +4688,11 @@ impl<'a> Checker<'a> {
                 result
             }
             ExprKind::Variant { name, payload } => {
-                self.variant_expr(name, payload, expected, expr.span)
+                self.variant_expr(name, payload, expected, expr.span, dest)
             }
-            ExprKind::Call { callee, args } => self.call(callee, args, expected, expr.span),
+            ExprKind::Call { callee, args } => {
+                self.call(callee, args, expected, expr.span, dest)
+            }
             ExprKind::ExternCall { name, args } => {
                 self.extern_call(name, args, expr.span)
             }
@@ -4767,7 +4718,9 @@ impl<'a> Checker<'a> {
             ExprKind::Slice { target, start, end } => {
                 self.slice_expr(target, start, end, expr.span)
             }
-            ExprKind::Or { value, fallback } => self.or_expr(value, fallback, expected),
+            ExprKind::Or { value, fallback } => {
+                self.or_expr(value, fallback, expected, dest)
+            }
             ExprKind::Fail => {
                 self.error(expr.span, "`fail` is only valid as `or fail`");
                 self.set_last_region(self.current_region());
@@ -4776,12 +4729,14 @@ impl<'a> Checker<'a> {
             ExprKind::If {
                 branches,
                 otherwise,
-            } => self.if_expr(branches, otherwise, expected),
+            } => self.if_expr(branches, otherwise, expected, dest),
             ExprKind::While { cond, body } => self.while_expr(cond, body),
-            ExprKind::Match { value, arms } => self.match_expr(value, arms, expected),
+            ExprKind::Match { value, arms } => {
+                self.match_expr(value, arms, expected, dest)
+            }
             ExprKind::Region { name, body } => self.region_expr(name, body, expr.span),
             ExprKind::Subregion { name, body } => self.subregion_expr(name, body, expr.span),
-            ExprKind::Using { target, body } => self.using_expr(target, body),
+            ExprKind::Using { target, body } => self.using_expr(target, body, dest),
             ExprKind::Fn { params, body } => {
                 let ty = self.closure_expr(params, body, expected);
                 if has_ptr(&self.resolved(&ty)) {
@@ -4808,11 +4763,17 @@ impl<'a> Checker<'a> {
                 self.set_last_region(self.current_region());
                 Ty::Unknown
             }
-            ExprKind::List(values) => self.list_expr(values, expected),
+            ExprKind::List(values) => self.list_expr(values, expected, dest),
         }
     }
 
-    fn list_expr(&mut self, values: &[Expr], expected: &Ty) -> Ty {
+    fn list_expr(
+        &mut self,
+        values: &[Expr],
+        expected: &Ty,
+        dest: Option<&[RegionId]>,
+    ) -> Ty {
+        let regions = self.fresh_regions(dest);
         let expected = self.resolved(expected);
         let (explicit_elem, result_array) = match &self.whnf(&expected) {
             Ty::Slice(item) | Ty::Growable(item) => (Some((**item).clone()), None),
@@ -4836,8 +4797,12 @@ impl<'a> Checker<'a> {
         let mut elem_ty = explicit_elem.clone();
         for value in values {
             let actual = match &explicit_elem {
-                Some(elem) => self.expr(value, elem),
-                None => self.expr(value, &Ty::Unknown),
+                Some(elem) => {
+                    self.expr_with_dest(value, elem, Some(regions.clone()))
+                }
+                None => {
+                    self.expr_with_dest(value, &Ty::Unknown, Some(regions.clone()))
+                }
             };
             let actual = self.resolved(&actual);
             if has_ptr(&actual) {
@@ -4847,8 +4812,13 @@ impl<'a> Checker<'a> {
             if let Some(elem) = &explicit_elem {
                 self.typed_handle_value(value, elem);
             }
-            let dest = self.current_region();
-            self.ensure_store_outlives(value, &actual, dest, None, "slice literal");
+            self.ensure_store_outlives_many(
+                value,
+                &actual,
+                &regions,
+                None,
+                "slice literal",
+            );
             self.record_alloc_summary_store(value, &actual);
             if explicit_elem.is_none() {
                 match &elem_ty {
@@ -4860,7 +4830,7 @@ impl<'a> Checker<'a> {
             }
         }
         let elem_ty = elem_ty.unwrap_or(Ty::Unknown);
-        self.set_last_region(self.current_region());
+        self.set_last_regions(&regions);
         if let Some(len) = result_array {
             Ty::Array(len, Box::new(elem_ty))
         } else if result_growable {
@@ -5209,11 +5179,22 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn or_expr(&mut self, value: &Expr, fallback: &Expr, _expected: &Ty) -> Ty {
-        let ty = self.expr(value, &Ty::Unknown);
+    fn or_expr(
+        &mut self,
+        value: &Expr,
+        fallback: &Expr,
+        _expected: &Ty,
+        dest: Option<&[RegionId]>,
+    ) -> Ty {
+        let ty = self.expr_with_dest(value, &Ty::Unknown, dest.map(|d| d.to_vec()));
         let ty = self.resolved(&ty);
         let value_regions = self.last_regions.clone();
-        let value_stack_flags = self.last_stack_flags();
+        let error_regions = self
+            .value_regions
+            .get(&value.span)
+            .filter(|info| !info.stored.is_empty())
+            .map(|info| info.stored.clone())
+            .unwrap_or_else(|| value_regions.clone());
         let value_state = self.capture_state();
         let fail = matches!(fallback.kind, ExprKind::Fail);
         let mut fallback_regions = None;
@@ -5227,7 +5208,7 @@ impl<'a> Checker<'a> {
                     );
                     self.early_returns.push(value_state.clone());
                 } else {
-                    self.expr(fallback, &item);
+                    self.expr_with_dest(fallback, &item, dest.map(|d| d.to_vec()));
                     fallback_regions = Some(self.last_regions.clone());
                     eval_fallback = true;
                 }
@@ -5237,13 +5218,13 @@ impl<'a> Checker<'a> {
                 if fail {
                     self.early_returns.push(value_state.clone());
                     self.check_error_propagation(&err, fallback.span);
-                    self.check_error_region(&err, &value_regions, fallback.span);
+                    self.check_error_region(&err, &error_regions, fallback.span);
                 } else {
                     self.error(
                         fallback.span,
                         "a result has no `or <expr>` form; use `or fail` or match",
                     );
-                    self.expr(fallback, &Ty::Unknown);
+                    self.expr_with_dest(fallback, &Ty::Unknown, dest.map(|d| d.to_vec()));
                     fallback_regions = Some(self.last_regions.clone());
                     eval_fallback = true;
                 }
@@ -5259,13 +5240,13 @@ impl<'a> Checker<'a> {
                     self.early_returns.push(value_state.clone());
                     self.check_error_propagation(&err, fallback.span);
                     let resolved = self.resolved(&err);
-                    self.check_error_region(&resolved, &value_regions, fallback.span);
+                    self.check_error_region(&resolved, &error_regions, fallback.span);
                     ok
                 } else {
                     let item = self.fresh();
                     let option = Ty::Option(Box::new(item.clone()));
                     self.unify_types(&receiver, &option);
-                    self.expr(fallback, &item);
+                    self.expr_with_dest(fallback, &item, dest.map(|d| d.to_vec()));
                     fallback_regions = Some(self.last_regions.clone());
                     eval_fallback = true;
                     item
@@ -5273,7 +5254,7 @@ impl<'a> Checker<'a> {
             }
             Ty::Unknown => {
                 if !fail {
-                    self.expr(fallback, &Ty::Unknown);
+                    self.expr_with_dest(fallback, &Ty::Unknown, dest.map(|d| d.to_vec()));
                     fallback_regions = Some(self.last_regions.clone());
                     eval_fallback = true;
                 } else {
@@ -5293,7 +5274,7 @@ impl<'a> Checker<'a> {
                         fallback.span,
                         format!("`or` needs an option, found {other}"),
                     );
-                    self.expr(fallback, &Ty::Unknown);
+                    self.expr_with_dest(fallback, &Ty::Unknown, dest.map(|d| d.to_vec()));
                     fallback_regions = Some(self.last_regions.clone());
                     eval_fallback = true;
                 }
@@ -5304,21 +5285,11 @@ impl<'a> Checker<'a> {
             let fallback_state = self.capture_state();
             self.merge_states(&value_state, &[value_state.clone(), fallback_state]);
         }
-        let fallback_stack_flags = if eval_fallback {
-            self.last_stack_flags()
-        } else {
-            (false, true)
-        };
         let mut result_regions = value_regions;
         if let Some(fallback_regions) = fallback_regions {
             Self::push_regions(&mut result_regions, &fallback_regions);
         }
         self.set_last_regions(&result_regions);
-        let any_stack = value_stack_flags.0 || fallback_stack_flags.0;
-        self.last_stack_taint = any_stack;
-        self.last_stack_copy = any_stack
-            && (!value_stack_flags.0 || value_stack_flags.1)
-            && (!fallback_stack_flags.0 || fallback_stack_flags.1);
         self.resolved(&result)
     }
 
@@ -5359,10 +5330,6 @@ impl<'a> Checker<'a> {
                 let mut summary_origins = BTreeSet::new();
                 let mut invalidated = false;
                 let mut self_ref = false;
-                let mut stack_taint = false;
-                let mut stack_copy = true;
-                let mut stack_fresh = true;
-                let mut local_owner = true;
                 let mut ty = merged[si][&name].ty.clone();
                 let mut storage = merged[si][&name].storage;
                 let mut first_storage = true;
@@ -5418,12 +5385,6 @@ impl<'a> Checker<'a> {
                             summary_origins.extend(var.summary_origins.iter().copied());
                             invalidated |= var.invalidated;
                             self_ref |= var.self_ref;
-                            if var.stack_taint {
-                                stack_taint = true;
-                                stack_copy &= var.stack_copy;
-                            }
-                            stack_fresh &= var.stack_fresh;
-                            local_owner &= var.local_owner;
                             if first_storage {
                                 storage = var.storage;
                                 first_storage = false;
@@ -5440,8 +5401,6 @@ impl<'a> Checker<'a> {
                             unique = false;
                             storage_matches = false;
                             origin_exact = false;
-                            stack_copy = false;
-                            stack_fresh = false;
                         }
                     }
                 }
@@ -5470,17 +5429,19 @@ impl<'a> Checker<'a> {
                     var.summary_origins = summary_origins;
                     var.invalidated = invalidated;
                     var.self_ref = self_ref;
-                    var.stack_taint = stack_taint;
-                    var.stack_copy = if stack_taint { stack_copy } else { false };
-                    var.stack_fresh = stack_fresh;
-                    var.local_owner = local_owner;
                 }
             }
         }
         self.scopes = merged;
     }
 
-    fn if_expr(&mut self, branches: &[IfBranch], otherwise: &Option<Block>, expected: &Ty) -> Ty {
+    fn if_expr(
+        &mut self,
+        branches: &[IfBranch],
+        otherwise: &Option<Block>,
+        expected: &Ty,
+        dest: Option<&[RegionId]>,
+    ) -> Ty {
         let base = self.capture_state();
         let mut states = Vec::new();
         let mut result = None;
@@ -5488,8 +5449,6 @@ impl<'a> Checker<'a> {
         let mut result_origins = Vec::new();
         let mut result_origins_exact = true;
         let mut result_summary_origins = BTreeSet::new();
-        let mut result_stack_taint = false;
-        let mut result_stack_copy = true;
         let expected = self.resolved(expected);
         let branch_expected = if matches!(self.whnf(&expected), Ty::Infer(_)) {
             Ty::Unknown
@@ -5501,32 +5460,32 @@ impl<'a> Checker<'a> {
             self.restore_state(&base);
             self.expr(&branch.cond, &Ty::Bool);
             let before = self.errors.len();
-            let ty = self.block(&branch.body, &branch_expected);
+            let ty = self.block_with_dest(
+                &branch.body,
+                &branch_expected,
+                dest.map(|d| d.to_vec()),
+            );
             failed |= self.errors.len() > before;
             Self::push_regions(&mut result_regions, &self.last_regions);
             result_origins.push(self.last_origins.clone());
             result_origins_exact &= self.last_origins_exact;
             result_summary_origins.extend(self.last_summary_origins.iter().copied());
-            if self.last_stack_taint {
-                result_stack_taint = true;
-                result_stack_copy &= self.last_stack_copy;
-            }
             states.push(self.capture_state());
             result = Some(self.join(result, ty, branch.body.span, !failed));
         }
         if let Some(otherwise) = otherwise {
             self.restore_state(&base);
             let before = self.errors.len();
-            let ty = self.block(otherwise, &branch_expected);
+            let ty = self.block_with_dest(
+                otherwise,
+                &branch_expected,
+                dest.map(|d| d.to_vec()),
+            );
             failed |= self.errors.len() > before;
             Self::push_regions(&mut result_regions, &self.last_regions);
             result_origins.push(self.last_origins.clone());
             result_origins_exact &= self.last_origins_exact;
             result_summary_origins.extend(self.last_summary_origins.iter().copied());
-            if self.last_stack_taint {
-                result_stack_taint = true;
-                result_stack_copy &= self.last_stack_copy;
-            }
             states.push(self.capture_state());
             result = Some(self.join(result, ty, otherwise.span, !failed));
         } else {
@@ -5561,8 +5520,6 @@ impl<'a> Checker<'a> {
         }
         self.last_origins_exact = result_origins_exact && !self.last_origins.is_empty();
         self.last_summary_origins = result_summary_origins;
-        self.last_stack_taint = result_stack_taint;
-        self.last_stack_copy = result_stack_taint && result_stack_copy;
         ty
     }
 
@@ -5611,7 +5568,13 @@ impl<'a> Checker<'a> {
         Ty::Void
     }
 
-    fn match_expr(&mut self, value: &Expr, arms: &[MatchArm], expected: &Ty) -> Ty {
+    fn match_expr(
+        &mut self,
+        value: &Expr,
+        arms: &[MatchArm],
+        expected: &Ty,
+        dest: Option<&[RegionId]>,
+    ) -> Ty {
         let mut ty = self.expr(value, &Ty::Unknown);
         ty = self.resolved(&ty);
         let value_regions = self.last_regions.clone();
@@ -5676,11 +5639,10 @@ impl<'a> Checker<'a> {
         let mut result_origins = Vec::new();
         let mut result_origins_exact = true;
         let mut result_summary_origins = BTreeSet::new();
-        let mut result_stack_taint = false;
-        let mut result_stack_copy = true;
         let mut failed = false;
         for arm in arms {
             self.restore_state(&base);
+            let arm_region = self.push_block_lifetime();
             self.scopes.push(HashMap::new());
             let mut bindings = Vec::new();
             let value_info = self.value_regions.get(&value.span).cloned();
@@ -5702,11 +5664,6 @@ impl<'a> Checker<'a> {
                 .as_ref()
                 .map(|info| info.sources.clone())
                 .unwrap_or_default();
-            let fresh_value = value_info.as_ref().map_or(false, |info| info.stack_fresh);
-            let binding_stack_taint = !fresh_value
-                && value_info.as_ref().map_or(false, |info| info.stack_taint);
-            let binding_stack_copy = !fresh_value
-                && value_info.as_ref().map_or(false, |info| info.stack_copy);
             self.bind_pattern(
                 &arm.pattern,
                 &ty,
@@ -5716,8 +5673,6 @@ impl<'a> Checker<'a> {
                 &binding_fields,
                 &binding_elem,
                 &binding_sources,
-                binding_stack_taint,
-                binding_stack_copy,
                 &mut bindings,
             );
             for binding in bindings {
@@ -5731,9 +5686,6 @@ impl<'a> Checker<'a> {
                     field_places,
                     elem_places,
                     sources,
-                    stack_taint,
-                    stack_copy,
-                    local_owner,
                 } = binding;
                 if self.report {
                     self.local_types
@@ -5762,7 +5714,7 @@ impl<'a> Checker<'a> {
                         alive: true,
                         dead: false,
                         unique: false,
-                        home: value_regions.first().copied().unwrap_or_else(|| self.current_region()),
+                        home: arm_region,
                         regions: value_regions.clone(),
                         storage: None,
                         refs,
@@ -5781,27 +5733,26 @@ impl<'a> Checker<'a> {
                         summary_origins,
                         invalidated: false,
                         self_ref,
-                        stack_taint,
-                        stack_copy,
-                        stack_fresh: false,
-                        local_owner,
                     },
                     span,
                 );
             }
+            self.scopes.push(HashMap::new());
             let before = self.errors.len();
-            let arm_ty = self.block(&arm.body, expected);
+            let arm_ty = self.block_contents(
+                &arm.body,
+                expected,
+                dest.map(|d| d.to_vec()),
+            );
             failed |= self.errors.len() > before;
             Self::push_regions(&mut result_regions, &self.last_regions);
             result_origins.push(self.last_origins.clone());
             result_origins_exact &= self.last_origins_exact;
             result_summary_origins.extend(self.last_summary_origins.iter().copied());
-            if self.last_stack_taint {
-                result_stack_taint = true;
-                result_stack_copy &= self.last_stack_copy;
-            }
             result = Some(self.join(result, arm_ty, arm.body.span, !failed));
             self.scopes.pop();
+            self.scopes.pop();
+            self.pop_block_lifetime();
             states.push(self.capture_state());
         }
         if states.is_empty() {
@@ -5830,8 +5781,6 @@ impl<'a> Checker<'a> {
             && !self.last_origins.is_empty()
             && !arms.is_empty();
         self.last_summary_origins = result_summary_origins;
-        self.last_stack_taint = result_stack_taint;
-        self.last_stack_copy = result_stack_taint && result_stack_copy;
         ty
     }
 
@@ -5845,8 +5794,6 @@ impl<'a> Checker<'a> {
         field_places: &HashMap<String, Vec<RegionId>>,
         elem_places: &[RegionId],
         sources: &[String],
-        stack_taint: bool,
-        stack_copy: bool,
         out: &mut Vec<PatternBinding>,
     ) {
         if self.report {
@@ -5871,9 +5818,6 @@ impl<'a> Checker<'a> {
                     field_places: field_places.clone(),
                     elem_places: elem_places.to_vec(),
                     sources: sources.to_vec(),
-                    stack_taint,
-                    stack_copy,
-                    local_owner: true,
                 })
             }
             PatternKind::Variant { name, fields } => {
@@ -5889,7 +5833,7 @@ impl<'a> Checker<'a> {
                     } else if owners.is_empty() {
                         self.error(pattern.span, format!("unknown variant `.{name}`"));
                         for field in fields {
-                            self.bind_pattern(field, &Ty::Unknown, refs, &[], &[], field_places, &[], sources, stack_taint, stack_copy, out);
+                            self.bind_pattern(field, &Ty::Unknown, refs, &[], &[], field_places, &[], sources, out);
                         }
                         return;
                     } else {
@@ -5898,7 +5842,7 @@ impl<'a> Checker<'a> {
                             format!("variant `.{name}` is ambiguous; annotate the value"),
                         );
                         for field in fields {
-                            self.bind_pattern(field, &Ty::Unknown, refs, &[], &[], field_places, &[], sources, stack_taint, stack_copy, out);
+                            self.bind_pattern(field, &Ty::Unknown, refs, &[], &[], field_places, &[], sources, out);
                         }
                         return;
                     }
@@ -5906,7 +5850,7 @@ impl<'a> Checker<'a> {
                 let Some(variants) = variants else {
                     if matches!(self.whnf(&ty), Ty::Unknown) {
                         for field in fields {
-                            self.bind_pattern(field, &Ty::Unknown, refs, &[], &[], field_places, &[], sources, stack_taint, stack_copy, out);
+                            self.bind_pattern(field, &Ty::Unknown, refs, &[], &[], field_places, &[], sources, out);
                         }
                     } else {
                         self.error(pattern.span, format!("cannot match `.{name}` on type {ty}"));
@@ -5949,8 +5893,6 @@ impl<'a> Checker<'a> {
                         field_places,
                         elem_places,
                         sources,
-                        stack_taint,
-                        stack_copy,
                         out,
                     ),
                     _ => {}
@@ -6153,17 +6095,13 @@ impl<'a> Checker<'a> {
                 name: None,
                 kind: RegionKind::Caller,
             },
-            RegionNode {
-                parent: Some(CALL_REGION),
-                depth: 2,
-                name: None,
-                kind: RegionKind::Stack,
-            },
         ];
         self.region_stack = vec![baseline];
+        self.lifetime_stack = vec![baseline];
         self.region_names = vec![("main".to_string(), MAIN_REGION)];
         self.required_nodes.clear();
         self.subregions.clear();
+        self.dest = None;
         self.set_last_region(baseline);
     }
 
@@ -6224,246 +6162,95 @@ impl<'a> Checker<'a> {
         *self.region_stack.last().unwrap_or(&MAIN_REGION)
     }
 
-    fn stack_region(&self) -> RegionId {
-        if self.at_top_level {
-            MAIN_REGION
-        } else {
-            STACK_REGION
+    fn current_lifetime(&self) -> RegionId {
+        *self.lifetime_stack.last().unwrap_or(&MAIN_REGION)
+    }
+
+    fn push_block_lifetime(&mut self) -> RegionId {
+        let parent = self.current_lifetime();
+        let id = self.push_region_node(parent, None, RegionKind::Block);
+        self.lifetime_stack.push(id);
+        id
+    }
+
+    fn pop_block_lifetime(&mut self) {
+        self.lifetime_stack.pop();
+    }
+
+    fn fresh_regions(&self, dest: Option<&[RegionId]>) -> Vec<RegionId> {
+        match dest {
+            Some(dest) if !dest.is_empty() => dest.to_vec(),
+            _ => vec![self.current_lifetime()],
+        }
+    }
+
+    fn is_dynamic_region(&self, id: RegionId) -> bool {
+        matches!(
+            self.regions.get(id).map(|node| node.kind),
+            Some(
+                RegionKind::Caller
+                    | RegionKind::Region
+                    | RegionKind::Subregion
+                    | RegionKind::Required
+                    | RegionKind::Storage
+            )
+        )
+    }
+
+    fn is_copyable_value_ty(&self, ty: &Ty, seen: &mut Vec<String>) -> bool {
+        match self.resolved(ty) {
+            Ty::Void
+            | Ty::Bool
+            | Ty::Int(_)
+            | Ty::IntLit
+            | Ty::Float(_) => true,
+            Ty::Array(_, item) => self.is_copyable_value_ty(&item, seen),
+            Ty::Option(item) => self.is_copyable_value_ty(&item, seen),
+            Ty::Result(ok, err) => {
+                self.is_copyable_value_ty(&ok, seen)
+                    && self.is_copyable_value_ty(&err, seen)
+            }
+            Ty::Named(name, args) => {
+                let Some(def) = self.types.get(&name) else {
+                    return false;
+                };
+                if def.owning {
+                    return false;
+                }
+                if seen.contains(&name) {
+                    return false;
+                }
+                seen.push(name.clone());
+                let subst = subst_for(&def.params, &args);
+                let result = match &def.shape {
+                    TypeShape::Product(fields) => fields.iter().all(|(_, field)| {
+                        self.is_copyable_value_ty(&substitute(field, &subst), seen)
+                    }),
+                    TypeShape::Union(variants) => variants.iter().all(|(_, payload)| {
+                        payload.as_ref().map_or(true, |payload| {
+                            self.is_copyable_value_ty(&substitute(payload, &subst), seen)
+                        })
+                    }),
+                    TypeShape::Enum(_) => true,
+                    TypeShape::Fn(_, _) => false,
+                };
+                seen.pop();
+                result
+            }
+            Ty::Slice(_)
+            | Ty::Growable(_)
+            | Ty::Ptr
+            | Ty::Fn(..)
+            | Ty::Closure(..)
+            | Ty::Unknown
+            | Ty::Infer(_)
+            | Ty::Param(_)
+            | Ty::Generic(_) => false,
         }
     }
 
     fn region_parent(&self) -> RegionId {
-        self.current_region()
-    }
-
-    fn block_placeable(&self, block: &Block) -> bool {
-        match block.stmts.last() {
-            Some(Stmt {
-                kind: StmtKind::Expr(expr),
-                ..
-            }) => self.expr_stack_safe(expr),
-            _ => false,
-        }
-    }
-
-    fn call_result_fresh(&self, expr: &Expr) -> bool {
-        let ExprKind::Call { callee, args } = &expr.kind else {
-            return false;
-        };
-        let ExprKind::Name(name) = &callee.kind else {
-            return false;
-        };
-        let Some(sig) = self.values.get(name).and_then(|def| def.sig.as_ref()) else {
-            return false;
-        };
-        if !sig.ret_stack_fresh {
-            return false;
-        }
-        for origin in &sig.summary.returns {
-            if let Some(index) = Self::summary_param_index(*origin) {
-                if let Some(arg) = args.get(index) {
-                    let (taint, copy) = self.expr_stack_flags_any(arg);
-                    if taint && !copy {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    fn expr_stack_safe(&self, expr: &Expr) -> bool {
-        let (taint, copy) = self.expr_stack_flags_any(expr);
-        if !taint || copy {
-            return true;
-        }
-        match &expr.kind {
-            ExprKind::Str(_) | ExprKind::List(_) => match &expr.kind {
-                ExprKind::List(values) => values.iter().all(|value| self.expr_stack_safe(value)),
-                _ => true,
-            },
-            ExprKind::Variant { payload, .. } => {
-                payload.iter().all(|arg| self.expr_stack_safe(arg))
-            }
-            ExprKind::Call { callee, args } => match &callee.kind {
-                ExprKind::Type(_) => args.iter().all(|arg| match &arg.kind {
-                    ExprKind::List(values) => {
-                        values.iter().all(|value| self.expr_stack_safe(value))
-                    }
-                    _ => self.expr_stack_safe(arg),
-                }),
-                ExprKind::Name(name) if self.types.contains_key(name) => {
-                    args.iter().all(|arg| self.expr_stack_safe(arg))
-                }
-                ExprKind::Name(name) if self.values.contains_key(name) => {
-                    self.call_result_fresh(expr)
-                }
-                _ => false,
-            },
-            ExprKind::If {
-                branches,
-                otherwise,
-            } => {
-                branches
-                    .iter()
-                    .all(|branch| self.block_placeable(&branch.body))
-                    && otherwise
-                        .as_ref()
-                        .map_or(true, |body| self.block_placeable(body))
-            }
-            ExprKind::Match { arms, .. } => {
-                arms.iter().all(|arm| self.block_placeable(&arm.body))
-            }
-            ExprKind::Using { body, .. }
-            | ExprKind::Region { body, .. }
-            | ExprKind::Subregion { body, .. } => self.block_placeable(body),
-            ExprKind::Or { value, fallback } => {
-                self.expr_stack_safe(value)
-                    && (matches!(fallback.kind, ExprKind::Fail)
-                        || self.expr_stack_safe(fallback))
-            }
-            _ => false,
-        }
-    }
-
-    fn last_stack_flags(&self) -> (bool, bool) {
-        (self.last_stack_taint, self.last_stack_copy)
-    }
-
-    fn expr_stack_flags_any(&self, expr: &Expr) -> (bool, bool) {
-        if let Some(info) = self.value_regions.get(&expr.span) {
-            (info.stack_taint, info.stack_copy)
-        } else {
-            (false, true)
-        }
-    }
-
-    fn call_result_stack_flags(&self, expr: &Expr, ty: &Ty, own_region: RegionId) -> (bool, bool) {
-        let ExprKind::Call { callee, args } = &expr.kind else {
-            return (false, false);
-        };
-        let _ = own_region;
-        let stack_backed = !self.at_top_level;
-        if matches!(callee.kind, ExprKind::Type(_)) {
-            let array_ty = self.resolved(ty);
-            if !matches!(array_ty, Ty::Array(..)) {
-                return (false, false);
-            }
-            if !stack_backed {
-                return (false, false);
-            }
-            let mut copy = true;
-            for arg in args {
-                match &arg.kind {
-                    ExprKind::List(values) => {
-                        for value in values {
-                            let (taint, value_copy) = self.expr_stack_flags_any(value);
-                            if taint && !value_copy {
-                                copy = false;
-                            }
-                        }
-                    }
-                    _ => {
-                        let (taint, value_copy) = self.expr_stack_flags_any(arg);
-                        if taint && !value_copy {
-                            copy = false;
-                        }
-                    }
-                }
-            }
-            return (true, copy);
-        }
-        let ExprKind::Name(name) = &callee.kind else {
-            return (false, false);
-        };
-        match name.as_str() {
-            "new" => {
-                let mut taint = false;
-                let mut check_value = |value: &Expr| {
-                    let (v_taint, v_copy) = self.expr_stack_flags_any(value);
-                    if v_taint && !v_copy {
-                        taint = true;
-                    }
-                };
-                for arg in &args[1..] {
-                    match &arg.kind {
-                        ExprKind::NamedFields(fields) => {
-                            for (_, value) in fields {
-                                check_value(value);
-                            }
-                        }
-                        ExprKind::List(values) => {
-                            for value in values {
-                                check_value(value);
-                            }
-                        }
-                        _ => {
-                            if !matches!(
-                                self.resolved(ty),
-                                Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..)
-                            ) {
-                                check_value(arg);
-                            }
-                        }
-                    }
-                }
-                (taint, false)
-            }
-            "copy" | "transmute" | "transmute/deep" | "escape" => args
-                .first()
-                .map(|arg| self.expr_stack_flags_any(arg))
-                .unwrap_or((false, false)),
-            "clone" | "format" | "map" | "table-entries" | "ffi-copy" => (false, false),
-            _ if self.types.contains_key(name) => {
-                if !stack_backed {
-                    return (false, false);
-                }
-                let mut copy = !self.has_handle(ty) && !self.has_owning(ty);
-                if copy {
-                    for arg in args {
-                        let (arg_taint, arg_copy) = self.expr_stack_flags_any(arg);
-                        if arg_taint && !arg_copy {
-                            copy = false;
-                        }
-                    }
-                }
-                (true, copy)
-            }
-            _ => {
-                let Some(sig) = self
-                    .values
-                    .get(name)
-                    .and_then(|def| def.sig.as_ref())
-                else {
-                    return (false, false);
-                };
-                let mut any_stack = sig.ret_stack_taint;
-                let mut taint = sig.ret_stack_taint;
-                let mut copy = sig.ret_stack_copy;
-                if !any_stack {
-                    copy = true;
-                }
-                for origin in &sig.summary.returns {
-                    let index = match origin {
-                        Origin::Param(index) | Origin::Inside(index) => *index,
-                        _ => continue,
-                    };
-                    let Some(arg) = args.get(index) else {
-                        continue;
-                    };
-                    let (arg_taint, arg_copy) = self.expr_stack_flags_any(arg);
-                    if arg_taint {
-                        any_stack = true;
-                        taint = true;
-                        copy &= arg_copy;
-                    }
-                }
-                if !any_stack {
-                    return (false, false);
-                }
-                (taint, copy)
-            }
-        }
+        self.current_lifetime()
     }
 
     fn region_label(&self, id: RegionId) -> String {
@@ -6473,7 +6260,7 @@ impl<'a> Checker<'a> {
                 None => match node.kind {
                     RegionKind::Root => "main".to_string(),
                     RegionKind::Caller => "caller".to_string(),
-                    RegionKind::Stack => "stack".to_string(),
+                    RegionKind::Block => "block".to_string(),
                     RegionKind::Region => "region".to_string(),
                     RegionKind::Subregion => "subregion".to_string(),
                     RegionKind::Required => "required region".to_string(),
@@ -6676,17 +6463,20 @@ impl<'a> Checker<'a> {
             }
         }
         self.region_stack.push(id);
+        self.lifetime_stack.push(id);
         self.block(body, &Ty::Unknown);
+        self.lifetime_stack.pop();
         self.region_stack.pop();
         if pushed_name {
             self.region_names.retain(|(_, region)| *region != id);
         }
-        self.set_last_region(self.current_region());
+        self.set_last_region(self.current_lifetime());
         Ty::Void
     }
 
     fn subregion_expr(&mut self, name: &Option<String>, body: &Block, span: Span) -> Ty {
         let parent = self.region_parent();
+        let dynamic_parent = self.current_region();
         let label = name.clone().unwrap_or_else(|| "subregion".to_string());
         let id = self.push_region_node(parent, name.clone(), RegionKind::Subregion);
         if let Some(name) = name {
@@ -6709,12 +6499,14 @@ impl<'a> Checker<'a> {
             }
         }
         self.region_stack.push(id);
+        self.lifetime_stack.push(id);
         self.subregions.push(SubregionFrame {
             id,
-            parent,
+            parent: dynamic_parent,
             escaped: false,
         });
         let ty = self.block(body, &Ty::Unknown);
+        self.lifetime_stack.pop();
         let escaped = self.subregions.last().map_or(false, |frame| frame.escaped);
         self.subregions.pop();
         if !escaped {
@@ -6722,7 +6514,12 @@ impl<'a> Checker<'a> {
                 self.region_stack.pop();
             }
             self.region_names.retain(|(_, region)| *region != id);
-            if !is_void(&ty) && self.last_regions.contains(&id) {
+            if !is_void(&ty)
+                && self
+                    .last_regions
+                    .iter()
+                    .any(|region| self.is_ancestor(id, *region))
+            {
                 self.error(
                     body.span,
                     format!(
@@ -6740,20 +6537,25 @@ impl<'a> Checker<'a> {
         ty
     }
 
-    fn using_expr(&mut self, target: &Expr, body: &Block) -> Ty {
+    fn using_expr(
+        &mut self,
+        target: &Expr,
+        body: &Block,
+        dest: Option<&[RegionId]>,
+    ) -> Ty {
         let ExprKind::Name(name) = &target.kind else {
             self.error(
                 target.span,
                 "`using` takes an owning variable or region name",
             );
-            return self.block_in_place(body, &Ty::Unknown);
+            return self.block_in_place_with_dest(body, &Ty::Unknown, dest.map(|d| d.to_vec()));
         };
         if self.types.contains_key(name) || builtin_type_name(name) {
             self.error(
                 target.span,
                 format!("`using` takes an owning variable or region, not type `{name}`"),
             );
-            return self.block_in_place(body, &Ty::Unknown);
+            return self.block_in_place_with_dest(body, &Ty::Unknown, dest.map(|d| d.to_vec()));
         }
         let region = if let Some((index, var)) = self
             .lookup_var_at(name)
@@ -6800,7 +6602,7 @@ impl<'a> Checker<'a> {
         });
         self.summary_using.push(using_param);
         self.region_stack.push(region);
-        let ty = self.block_in_place(body, &Ty::Unknown);
+        let ty = self.block_in_place_with_dest(body, &Ty::Unknown, dest.map(|d| d.to_vec()));
         self.region_stack.pop();
         self.summary_using.pop();
         if is_void(&ty) {
@@ -6873,10 +6675,6 @@ impl<'a> Checker<'a> {
                     summary_origins: BTreeSet::new(),
                     invalidated: false,
                     self_ref: false,
-                    stack_taint: false,
-                    stack_copy: false,
-                    stack_fresh: false,
-                    local_owner: false,
                 },
             );
             tys.push(ty);
@@ -6986,7 +6784,7 @@ impl<'a> Checker<'a> {
             };
             match node.kind {
                 RegionKind::Root | RegionKind::Caller | RegionKind::Required => return true,
-                RegionKind::Stack | RegionKind::Region | RegionKind::Subregion => return false,
+                RegionKind::Block | RegionKind::Region | RegionKind::Subregion => return false,
                 RegionKind::Storage => match node.parent {
                     Some(parent) => region = parent,
                     None => return false,
@@ -7166,7 +6964,8 @@ impl<'a> Checker<'a> {
     }
 
     fn check_initializer_value(&mut self, value: &Expr, ty: &Ty) {
-        let actual = self.expr(value, ty);
+        let dest = self.current_region();
+        let actual = self.expr_with_dest(value, ty, Some(vec![dest]));
         let actual = self.resolved(&actual);
         if has_ptr(&actual) {
             self.error(
@@ -7176,8 +6975,7 @@ impl<'a> Checker<'a> {
         }
         self.mark_aliased(value, &actual);
         self.typed_handle_value(value, ty);
-        let dest = self.current_region();
-        self.ensure_store_outlives(value, &actual, dest, None, "initializer");
+        self.ensure_store_outlives_many(value, &actual, &[dest], None, "initializer");
         self.record_alloc_summary_store(value, &actual);
     }
 
@@ -7338,18 +7136,22 @@ impl<'a> Checker<'a> {
                     return ty;
                 }
                 let elem_ty = (**item).clone();
+                let alloc_region = self.current_region();
                 match &args[1].kind {
                     ExprKind::List(values) => {
                         for value in values {
-                            let actual = self.expr(value, &elem_ty);
+                            let actual = self.expr_with_dest(
+                                value,
+                                &elem_ty,
+                                Some(vec![alloc_region]),
+                            );
                             let actual = self.resolved(&actual);
                             self.mark_aliased(value, &actual);
                             self.typed_handle_value(value, &actual);
-                            let dest = self.current_region();
-                            self.ensure_store_outlives(
+                            self.ensure_store_outlives_many(
                                 value,
                                 &actual,
-                                dest,
+                                &[alloc_region],
                                 None,
                                 "slice initializer",
                             );
@@ -7358,7 +7160,7 @@ impl<'a> Checker<'a> {
                     }
                     ExprKind::Str(_) if matches!(elem_ty, Ty::Int(Int::U8)) => {
                         let bytes = Ty::Slice(Box::new(Ty::Int(Int::U8)));
-                        self.expr(&args[1], &bytes);
+                        self.expr_with_dest(&args[1], &bytes, Some(vec![alloc_region]));
                     }
                     _ => {
                         self.size_expr(&args[1]);
@@ -7662,8 +7464,26 @@ impl<'a> Checker<'a> {
                 None
             }
         };
+        let (dest_regions, owner_storage) = match &args[0].kind {
+            ExprKind::Name(_) => (self.possible_places_at(&args[0]), None),
+            ExprKind::Field { target: base, .. } => {
+                let root = lvalue_root(&args[0]);
+                let var = root.as_deref().and_then(|root| self.lookup_var(root));
+                (
+                    self.possible_places_at(base),
+                    var.and_then(|var| var.storage),
+                )
+            }
+            ExprKind::Index { target: base, .. } => (self.possible_places_at(base), None),
+            _ => (Vec::new(), None),
+        };
         let value_expected = elem_ty.clone().unwrap_or(Ty::Unknown);
-        let value_ty = self.expr(&args[1], &value_expected);
+        let value_dest = if dest_regions.is_empty() {
+            None
+        } else {
+            Some(dest_regions.clone())
+        };
+        let value_ty = self.expr_with_dest(&args[1], &value_expected, value_dest);
         let value_ty = self.resolved(&value_ty);
         if has_ptr(&value_ty) {
             self.error(args[1].span, "`ptr` cannot be stored in a slice element");
@@ -7671,56 +7491,6 @@ impl<'a> Checker<'a> {
         if let Some(elem_ty) = elem_ty {
             self.mark_aliased(&args[1], &value_ty);
             self.typed_handle_value(&args[1], &elem_ty);
-            let (value_stack_taint, value_stack_copy) = self
-                .value_regions
-                .get(&args[1].span)
-                .map_or((false, false), |info| (info.stack_taint, info.stack_copy));
-            if value_stack_taint && !value_stack_copy && self.region_value_ty(&value_ty) {
-                if let Some(root) = lvalue_root(&args[0]) {
-                    let allowed = self.lookup_var(&root).map_or(false, |var| {
-                        var.local_owner
-                            || var.regions.iter().all(|region| *region == STACK_REGION)
-                    });
-                    if allowed {
-                        if let Some(var) = self.var_mut(&root) {
-                            var.stack_taint = true;
-                            var.stack_copy = false;
-                        }
-                    } else {
-                        self.error(
-                            args[1].span,
-                            format!(
-                                "`append` cannot store stack data into `{root}` because it may outlive the current stack frame"
-                            ),
-                        );
-                    }
-                } else {
-                    self.error(
-                        args[1].span,
-                        "`append` cannot store stack data in a value that may outlive the current stack frame",
-                    );
-                }
-            }
-            let (dest_regions, owner_storage) = match &args[0].kind {
-                ExprKind::Name(name) => (
-                    self.lookup_var(name)
-                        .map(|var| vec![var.home])
-                        .unwrap_or_default(),
-                    None,
-                ),
-                ExprKind::Field { target: base, .. } => {
-                    let root = lvalue_root(&args[0]);
-                    let var = root.as_deref().and_then(|root| self.lookup_var(root));
-                    (
-                        self.possible_places_at(base),
-                        var.and_then(|var| var.storage),
-                    )
-                }
-                ExprKind::Index { target: base, .. } => {
-                    (self.possible_places_at(base), None)
-                }
-                _ => (Vec::new(), None),
-            };
             if !dest_regions.is_empty() {
                 self.ensure_store_outlives_many(
                     &args[1],
@@ -8190,7 +7960,11 @@ impl<'a> Checker<'a> {
                 format!("`escape` needs a handle-bearing or owning value, found {ty}"),
             );
         } else if let Some(var) = source {
-            if var.alive && var.regions.iter().any(|region| *region != frame.id) {
+            if var.alive
+                && var.regions.iter().any(|region| {
+                    *region != frame.id && !self.is_ancestor(frame.id, *region)
+                })
+            {
                 self.error(
                     args[0].span,
                     "cannot escape a value that was not created in this subregion",
@@ -8862,11 +8636,18 @@ impl<'a> Checker<'a> {
         def.ret
     }
 
-    fn call(&mut self, callee: &Expr, args: &[Expr], expected: &Ty, span: Span) -> Ty {
+    fn call(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        expected: &Ty,
+        span: Span,
+        dest: Option<&[RegionId]>,
+    ) -> Ty {
         if let ExprKind::Type(te) = &callee.kind {
             let params = self.type_params.clone();
             let ty = self.resolve_type(te, &params);
-            return self.array_constructor(&ty, args, span);
+            return self.array_constructor(&ty, args, span, dest);
         }
         if let ExprKind::Name(name) = &callee.kind {
             if name == "cstr" || name == "ffi-copy" {
@@ -8901,7 +8682,7 @@ impl<'a> Checker<'a> {
                 return self.call_value(&ty, args, span);
             }
             if self.types.contains_key(name) {
-                return self.construct(name, args, span);
+                return self.construct(name, args, span, dest);
             }
             if builtin_type_name(name) {
                 self.error(span, format!("`{name}` is a type, not a function"));
@@ -8935,12 +8716,19 @@ impl<'a> Checker<'a> {
         self.call_value(&callee_ty, args, span)
     }
 
-    fn array_constructor(&mut self, ty: &Ty, args: &[Expr], span: Span) -> Ty {
-        self.set_last_region(self.current_region());
+    fn array_constructor(
+        &mut self,
+        ty: &Ty,
+        args: &[Expr],
+        span: Span,
+        dest: Option<&[RegionId]>,
+    ) -> Ty {
+        let regions = self.fresh_regions(dest);
         match ty {
             Ty::Array(len, elem) => {
                 let array_ty = Ty::Array(*len, elem.clone());
                 if args.is_empty() {
+                    self.set_last_regions(&regions);
                     return array_ty;
                 }
                 if args.len() != 1 {
@@ -8954,10 +8742,11 @@ impl<'a> Checker<'a> {
                     for arg in args {
                         self.expr(arg, &Ty::Unknown);
                     }
+                    self.set_last_regions(&regions);
                     return array_ty;
                 }
                 if matches!(args[0].kind, ExprKind::List(_)) {
-                    self.expr(&args[0], &array_ty);
+                    self.expr_with_dest(&args[0], &array_ty, Some(regions.clone()));
                 } else {
                     self.error(
                         args[0].span,
@@ -8965,6 +8754,7 @@ impl<'a> Checker<'a> {
                     );
                     self.expr(&args[0], &Ty::Unknown);
                 }
+                self.set_last_regions(&regions);
                 array_ty
             }
             Ty::Slice(elem) => {
@@ -8979,6 +8769,7 @@ impl<'a> Checker<'a> {
                     for arg in args {
                         self.expr(arg, &Ty::Unknown);
                     }
+                    self.set_last_regions(&regions);
                     return Ty::Unknown;
                 }
                 let ExprKind::List(values) = &args[0].kind else {
@@ -8987,10 +8778,12 @@ impl<'a> Checker<'a> {
                         format!("slice array constructor `{ty}` needs a value list"),
                     );
                     self.expr(&args[0], &Ty::Unknown);
+                    self.set_last_regions(&regions);
                     return Ty::Unknown;
                 };
                 let array_ty = Ty::Array(values.len() as u64, elem.clone());
-                self.expr(&args[0], &array_ty);
+                self.expr_with_dest(&args[0], &array_ty, Some(regions.clone()));
+                self.set_last_regions(&regions);
                 array_ty
             }
             Ty::Growable(_) => {
@@ -9001,6 +8794,7 @@ impl<'a> Checker<'a> {
                 for arg in args {
                     self.expr(arg, &Ty::Unknown);
                 }
+                self.set_last_region(self.current_lifetime());
                 Ty::Unknown
             }
             _ => {
@@ -9008,7 +8802,7 @@ impl<'a> Checker<'a> {
                 for arg in args {
                     self.expr(arg, &Ty::Unknown);
                 }
-                self.set_last_region(self.current_region());
+                self.set_last_region(self.current_lifetime());
                 ty.clone()
             }
         }
@@ -9056,9 +8850,6 @@ impl<'a> Checker<'a> {
         args: &[Expr],
         caller_region: RegionId,
     ) -> Vec<RegionId> {
-        if matches!(sig.ret_region, ReturnRegion::Stack) {
-            return vec![self.stack_region()];
-        }
         if !sig.summary.returns.is_empty() {
             let mut regions = Vec::new();
             for origin in &sig.summary.returns {
@@ -9077,7 +8868,6 @@ impl<'a> Checker<'a> {
         match region {
             ReturnRegion::Main => MAIN_REGION,
             ReturnRegion::Caller => caller_region,
-            ReturnRegion::Stack => self.stack_region(),
             ReturnRegion::Required(name) => self
                 .active_region_id(name)
                 .unwrap_or_else(|| self.ensure_required_region(name)),
@@ -9367,7 +9157,14 @@ impl<'a> Checker<'a> {
         ok
     }
 
-    fn variant_expr(&mut self, name: &str, payload: &[Expr], expected: &Ty, span: Span) -> Ty {
+    fn variant_expr(
+        &mut self,
+        name: &str,
+        payload: &[Expr],
+        expected: &Ty,
+        span: Span,
+        dest: Option<&[RegionId]>,
+    ) -> Ty {
         let expected = self.resolved(expected);
         let data_ty = if matches!(self.whnf(&expected), Ty::Unknown | Ty::Infer(_)) {
             let owners = self.matching_variant_owners(std::slice::from_ref(&name.to_string()));
@@ -9407,12 +9204,14 @@ impl<'a> Checker<'a> {
             return Ty::Unknown;
         };
         let unboxed = self.is_unboxed_option(&data_ty);
-        let mut result_regions = vec![self.current_region()];
+        let fresh = self.fresh_regions(dest);
+        let mut result_regions = fresh.clone();
         match (payload_ty.as_ref(), payload.len()) {
             (None, 0) => {}
             (None, _) => self.error(span, format!("variant `.{name}` has no payload")),
             (Some(ty), 1) => {
-                let actual = self.expr(&payload[0], ty);
+                let actual =
+                    self.expr_with_dest(&payload[0], ty, Some(fresh.clone()));
                 let payload_regions = self.last_regions.clone();
                 if has_ptr(&self.resolved(&actual)) {
                     self.error(
@@ -9424,11 +9223,10 @@ impl<'a> Checker<'a> {
                 if unboxed {
                     result_regions = payload_regions;
                 } else {
-                    let dest = self.current_region();
-                    self.ensure_store_outlives(
+                    self.ensure_store_outlives_many(
                         &payload[0],
                         &actual,
-                        dest,
+                        &fresh,
                         None,
                         "variant payload",
                     );
@@ -9441,7 +9239,14 @@ impl<'a> Checker<'a> {
         self.resolved(&data_ty)
     }
 
-    fn construct(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
+    fn construct(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+        dest: Option<&[RegionId]>,
+    ) -> Ty {
+        let result_regions = self.fresh_regions(dest);
         if name == "table" {
             self.error(span, "`table` is a type, not a function; use `new (table k v)`");
             self.set_last_region(self.current_region());
@@ -9489,18 +9294,24 @@ impl<'a> Checker<'a> {
         let subst = subst_for(&def.params, &type_args);
         for ((_, field_ty), arg) in fields.iter().zip(args) {
             let expected = substitute(field_ty, &subst);
-            let actual = self.expr(arg, &expected);
+            let actual =
+                self.expr_with_dest(arg, &expected, Some(result_regions.clone()));
             let actual = self.resolved(&actual);
             if has_ptr(&actual) {
                 self.error(arg.span, "`ptr` cannot be stored in a product field");
             }
             self.mark_aliased(arg, &actual);
-            let dest = self.current_region();
-            self.ensure_store_outlives(arg, &actual, dest, None, "constructor field");
+            self.ensure_store_outlives_many(
+                arg,
+                &actual,
+                &result_regions,
+                None,
+                "constructor field",
+            );
             self.record_alloc_summary_store(arg, &actual);
         }
         let type_args: Vec<Ty> = type_args.iter().map(|ty| self.resolved(ty)).collect();
-        self.set_last_region(self.current_region());
+        self.set_last_regions(&result_regions);
         Ty::Named(name.to_string(), type_args)
     }
 }

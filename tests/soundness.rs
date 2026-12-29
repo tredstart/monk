@@ -608,7 +608,7 @@ end
 }
 
 #[test]
-fn stack_literal_stores_into_region_destinations_are_allowed() {
+fn fresh_literal_stores_build_in_region_destination() {
     accepts(r#"
 type card =
   name []u8
@@ -633,10 +633,173 @@ end
 main =
   mut l := (new list)
   using l
+    l.head = (.some (node "x" .none))
+  end
+  region outer
+    mut o := (new node)
+    o.next = (.some (node "x" .none))
+  end
+  (say "ok")
+end
+"#);
+}
+
+#[test]
+fn named_local_is_not_implicitly_stored_into_longer_lived_value() {
+    rejects(r#"
+main =
+  region long
+    mut o := (new node)
+    s := "tmp"
+    o.name = s
+  end
+end
+"#);
+    rejects(r#"
+main =
+  mut l := (new list)
+  using l
     mut n := (node "x" .none)
     l.head = (.some n)
   end
   (say "ok")
+end
+"#);
+    rejects(r#"
+--@ node
+bad =
+  n := (node "x" .none)
+  n
+end
+"#);
+}
+
+#[test]
+fn callee_fresh_literal_store_requires_dynamic_destination() {
+    accepts(r#"
+type card =
+  name []u8
+end
+
+--@ card void
+set-name c =
+  c.name = "fresh"
+end
+
+main =
+  mut c := (new card)
+  (set-name c)
+end
+"#);
+    rejects(r#"
+type card =
+  name []u8
+end
+
+--@ card void
+set-name c =
+  c.name = "fresh"
+end
+
+main =
+  c := (card "old")
+  (set-name c)
+end
+"#);
+}
+
+#[test]
+fn loop_body_bindings_do_not_outlive_iteration() {
+    rejects(r#"
+main =
+  mut o := (new node)
+  mut i := 0
+  while (< i 2)
+    s := "tmp"
+    o.name = s
+    i = (+ i 1)
+  end
+end
+"#);
+    accepts(r#"
+main =
+  mut i := 0
+  while (< i 2)
+    o := (node "tmp" .none)
+    (say o.name)
+    i = (+ i 1)
+  end
+end
+"#);
+}
+
+#[test]
+fn nested_lifetimes_allow_short_to_point_at_long() {
+    accepts(r#"
+main =
+  region outer
+    o := (node "x" .none)
+    region inner
+      mut h := (new node)
+      h.next = (.some o)
+    end
+  end
+end
+"#);
+    rejects(r#"
+main =
+  region outer
+    mut o := (new node)
+    region inner
+      n := (node "x" .none)
+      o.next = (.some n)
+    end
+  end
+end
+"#);
+    rejects(r#"
+main =
+  region outer
+    mut o := (new node)
+    if true
+      n := (node "x" .none)
+      o.next = (.some n)
+    end
+  end
+end
+"#);
+}
+
+#[test]
+fn copyable_stack_values_may_return_in_caller_space() {
+    accepts(r#"
+type pair2 =
+  a i32
+  b i32
+end
+
+--@ [2]i32
+copy-fixed =
+  xs := [1 2]
+  xs
+end
+
+--@ pair2
+copy-pair =
+  p := (pair2 1 2)
+  p
+end
+
+--@ []u8
+fresh =
+  "hi"
+end
+"#);
+    rejects(r#"
+--@ node
+bad =
+  n := (node "x" .none)
+  n
 end
 "#);
 }
