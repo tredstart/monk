@@ -657,3 +657,122 @@ main =
 end
 "#);
 }
+
+#[test]
+fn if_keeps_all_possible_regions() {
+    rejects(r#"
+main =
+  region long
+    mut o := (new node)
+    region short
+      o.name = if true
+        (new []u8 1)
+      else
+        o.name
+      end
+    end
+    (println o.name)
+  end
+end"#);
+    accepts(r#"
+main =
+  region long
+    mut o := (new node)
+    o.name = if true
+      (new []u8 1)
+    else
+      (new []u8 2)
+    end
+    (println o.name)
+  end
+end"#);
+}
+
+#[test]
+fn match_keeps_all_possible_regions() {
+    rejects(r#"
+enum pick =
+  tmp
+  keep
+end
+
+main =
+  region long
+    mut o := (new node)
+    region short
+      mut s := (new []u8 1)
+      c := .tmp
+      o.name = match c
+        .tmp
+          s
+        .keep
+          o.name
+      end
+    end
+    (println o.name)
+  end
+end"#);
+    accepts(r#"
+enum pick =
+  tmp
+  keep
+end
+
+main =
+  region long
+    mut o := (new node)
+    c := .tmp
+    o.name = match c
+      .tmp
+        (new []u8 1)
+      .keep
+        (new []u8 2)
+    end
+    (println o.name)
+  end
+end"#);
+}
+
+#[test]
+fn or_keeps_all_possible_regions() {
+    rejects(r#"
+main =
+  region long
+    mut o := (new node)
+    region short
+      mut s := (new []u8 1)
+      opt := (.some s)
+      o.name = opt or o.name
+    end
+    (println o.name)
+  end
+end"#);
+    accepts(r#"
+main =
+  region long
+    mut o := (new node)
+    opt := (.some (new []u8 1))
+    o.name = opt or (new []u8 2)
+    (println o.name)
+  end
+end"#);
+}
+
+#[test]
+fn store_into_multi_region_destination_must_outlive_every_region() {
+    rejects(r#"
+main =
+  region outer
+    mut fallback := (new node)
+    region inner
+      mut x := if true
+        (new node)
+      else
+        fallback
+      end
+      t := (new node)
+      x.next = (.some t)
+    end
+  end
+end"#);
+}
