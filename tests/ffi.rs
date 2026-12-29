@@ -557,7 +557,7 @@ bytes = ['a' 'b' 'c']
 
 main =
     --@ [..]i32
-    mut xs := [1 2 3]
+    mut xs := (new [..]i32 [1 2 3])
     xs[1] = 9
     (append xs 4)
     ok := (and
@@ -1021,10 +1021,10 @@ letters = ['a' 'b' 'c']
 words = ["hi" "yo"]
 
 --@ [4]i32
-blank = (new [4]i32)
+blank = ([4]i32)
 
 --@ [2]i32
-fresh = (new [2]i32 [7 8])
+fresh = ([2]i32 [7 8])
 
 --@ []i32 u64
 count slice =
@@ -1068,6 +1068,61 @@ end
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "abc\nfixed arrays ok\n"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn runs_stack_constructors_slice_parameters_and_literal_copies() {
+    let dir = temp_dir("stack-constructors");
+    write(
+        &dir,
+        "main.mk",
+        r#"
+--@ []i32 i32
+set-first xs =
+    xs[0] = 99
+    0
+end
+
+--@ []i32 u64
+int-count xs =
+    (len xs)
+end
+
+--@ []u8 u64
+byte-count bytes =
+    (len bytes)
+end
+
+main =
+    explicit := ([2]i32 [2 7])
+    inferred := ([]i32 [2 7])
+    blank := ([2]i32)
+    list := [2 7]
+    flex := (new []i32 2)
+    grow := (new [..]i32 2)
+    (set-first explicit)
+    (set-first flex)
+    (set-first grow)
+    mut a := "hi"
+    mut b := "hi"
+    a[0] = 'X'
+    (println "{} {} {} {} {} {} {} {} {} {}" explicit[0] explicit[1] inferred[0] inferred[1] blank[0] list[1] flex[0] grow[0] (byte-count "abc") (int-count explicit))
+    (println "{} {}" a b)
+end
+"#,
+    );
+    let exe = env!("CARGO_BIN_EXE_monk");
+    run_checked(Command::new(exe).current_dir(&dir).arg("main.mk"));
+    let output = Command::new(dir.join("build/main"))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "99 7 2 7 0 7 99 99 3 2\nXi hi\n"
     );
     fs::remove_dir_all(&dir).unwrap();
 }

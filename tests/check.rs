@@ -3904,10 +3904,10 @@ nums = [10 20 30 40]
 words = ["hi" "yo"]
 
 --@ [4]i32
-blank = (new [4]i32)
+blank = ([4]i32)
 
 --@ [2]i32
-fresh = (new [2]i32 [7 8])
+fresh = ([2]i32 [7 8])
 
 --@ []i32 u64
 count slice =
@@ -3940,34 +3940,42 @@ fn rejects_fixed_array_length_mismatches() {
         "needs exactly 4 elements",
     );
     assert_err(
-        "--@ [4]i32\nnums = (new [4]i32 [1 2 3])\n",
+        "--@ [4]i32\nnums = ([4]i32 [1 2 3])\n",
         "needs exactly 4 elements",
     );
     assert_err(
+        "main =\n    nums := (new [4]i32 4)\n    0\nend\n",
+        "fixed arrays are stack or static values",
+    );
+    assert_err(
         "--@ [4]i32\nnums = (new [4]i32 4)\n",
-        "initializer must be a list of 4 elements",
+        "top-level values cannot allocate",
     );
 }
 
 #[test]
-fn restricts_fixed_arrays_to_top_level_values() {
-    let only = "only allowed as a top-level value type";
-    assert_err("--@ [4]i32 void\nf xs =\n    0\nend\n", only);
-    assert_err("--@ [4]i32\nf =\n    0\nend\n", only);
-    assert_err("type holder =\n    items [4]i32\nend\n", only);
-    assert_err("--@ [4]i32 void\nextern bad x = \"bad\"\n", only);
-    assert_err("--@ [2][3]i32\narr = (new [2][3]i32)\n", only);
-    assert_err(
-        "main =\n    --@ [4]i32\n    xs := [1 2 3 4]\n    0\nend\n",
-        only,
+fn fixed_arrays_are_stack_and_static_values() {
+    assert_ok(
+        r#"
+--@ [4]i32 i32
+f xs =
+    xs[0]
+end
+
+--@ [4]i32
+f2 = ([4]i32)
+
+type holder =
+    items [4]i32
+end
+"#,
     );
     assert_err(
-        "main =\n    xs := (new [4]i32)\n    0\nend\n",
-        only,
+        "main =\n    --@ [4]i32\n    xs := (new [4]i32)\n    0\nend\n",
+        "fixed arrays are stack or static values",
     );
-    assert_err(
+    assert_ok(
         "--@ [4]i32\nnums = [1 2 3 4]\nmain =\n    xs := nums\n    0\nend\n",
-        "only be declared at top level",
     );
 }
 
@@ -4000,6 +4008,91 @@ fn rejects_fixed_array_moves_and_growth() {
             "    subregion scratch\n        (escape nums)\n    end",
         ),
         "`escape` is not supported for fixed array type",
+    );
+}
+
+#[test]
+fn checks_fixed_array_constructors_and_slice_parameters() {
+    assert_ok(
+        r#"
+type point =
+    x i32
+    y i32
+end
+
+--@ []i32 i32
+get-first xs =
+    xs[0]
+end
+
+--@ []i32 i32
+set-first xs =
+    xs[0] = 99
+    0
+end
+
+--@ []u8 u64
+byte-len bytes =
+    (len bytes)
+end
+
+main =
+    explicit := ([2]i32 [2 7])
+    inferred := ([]i32 [2 7])
+    blank := ([2]i32)
+    list := [2 7]
+    points := ([1]point [(point 1 2)])
+    fixed := [1 2 3]
+    flex := (new []i32 3)
+    grow := (new [..]i32 3)
+    (set-first fixed)
+    (set-first flex)
+    (set-first grow)
+    a := (get-first fixed)
+    b := (get-first flex)
+    c := (get-first grow)
+    d := (byte-len "abc")
+    (say "ok")
+    0
+end
+"#,
+    );
+}
+
+#[test]
+fn rejects_invalid_region_allocations_and_growable_initializers() {
+    for src in [
+        "x = (new i32 1)\n",
+        "x = (new []i32 2)\n",
+        "x = (new [..]i32 2)\n",
+    ] {
+        assert_err(src, "top-level values cannot allocate");
+    }
+    assert_err(
+        "main =\n    xs := (new [2]i32)\n    0\nend\n",
+        "fixed arrays are stack or static values",
+    );
+    assert_err(
+        "main =\n    xs := (new [2]i32 [1 2])\n    0\nend\n",
+        "fixed arrays are stack or static values",
+    );
+    assert_err(
+        "main =\n    xs := ([..]i32 [1 2 3])\n    0\nend\n",
+        "`[..]T` values can only be created with `new`",
+    );
+    assert_err(
+        r#"
+--@ [..]i32 i32
+consume-grow xs =
+    0
+end
+
+main =
+    (consume-grow [1 2 3])
+    0
+end
+"#,
+        "growable `[..]T` values must be created with `new`",
     );
 }
 

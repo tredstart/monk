@@ -35,6 +35,19 @@ answer =
     (+ x i)
 end
 
+// annotations also apply to local bindings inside blocks.
+--@ i32
+annotated-locals =
+    --@ i32
+    base := 10
+    --@ i32
+    mut total := base
+    --@ i32
+    next := (+ total 5)
+    total = next
+    total
+end
+
 // mutability is derived from assignment and belongs to bindings, not types.
 // `new` allocates; `mut` on the binder controls mutability. an immutable
 // binding cannot become mutable; a mutable binding can be aliased as
@@ -79,6 +92,124 @@ middle-bytes =
     bytes[1:3]
 end
 
+// slice literals can initialize from a value list or string.
+--@ []u8
+literal-bytes =
+    (new []u8 ['m' 'o' 'n' 'k'])
+end
+
+--@ []i32
+literal-numbers =
+    (new []i32 [1 2 3])
+end
+
+--@ []u8
+string-bytes =
+    (new []u8 "Alpha")
+end
+
+// fixed-size arrays are written [N]T. the length is part of the type and is
+// checked against the initializer. fixed arrays support len, indexing,
+// slicing, and passing to []T parameters, and can appear anywhere: top-level
+// values, locals, product fields, parameters, and return types.
+--@ [4]i32
+fixed-numbers = [10 20 30 40]
+
+--@ [2][]u8
+fixed-words = ["hi" "yo"]
+
+--@ [4]i32
+blank-fixed = ([4]i32)
+
+--@ [2]i32
+fresh-fixed = ([2]i32 [7 8])
+
+--@ [4]i32 u64
+fixed-length nums =
+    (len nums)
+end
+
+--@ i32 [4]i32
+filled-fixed value =
+    [value (+ value 1) (+ value 2) (+ value 3)]
+end
+
+type fixed-buffer =
+    values [4]i32
+end
+
+--@ u64
+local-fixed-count =
+    --@ [4]i32
+    local := [10 20 30 40]
+    buffer := (new fixed-buffer (.values local))
+    (+ (fixed-length local) (fixed-length buffer.values))
+end
+
+// [..]T is the explicit growable slice type. `new [..]T [v ...]` seeds
+// growable storage, and append mutates a mutable growable lvalue in place.
+--@ i32 [..]i32
+seed-growable value =
+    (new [..]i32 [value (+ value 1)])
+end
+
+// growable slices can also be product fields.
+type i32-row =
+    cells [..]i32
+end
+
+--@ i32 i32-row
+grow-row count =
+    mut row := (new i32-row)
+    row.cells = (new [..]i32 0)
+    (append row.cells count)
+    row
+end
+
+--@ i32 []i32
+append-numbers count =
+    --@ [..]i32
+    mut numbers := (new [..]i32 0)
+    mut i := 0
+    while (< i count)
+        (append numbers (* i 10))
+        i = (+ i 1)
+    end
+    numbers
+end
+
+// map applies a function to every element, returning a new slice.
+--@ []i32 []i32
+double-all numbers =
+    (map (fn x = (* x 2) end) numbers)
+end
+
+// (table k v) is an owning associative table. keys are scalars or []u8
+// (compared by contents); lookup yields (option v), assignment inserts or
+// updates, and len counts keys.
+--@ []u8 i32
+count-word word =
+    mut counts := (new (table []u8 i32))
+    n := counts[word] or 0
+    counts[word] = (+ n 1)
+    counts[word] or 0
+end
+
+// table-entries snapshots a table into a slice of .key/.value entries in
+// insertion order; the slice borrows the table.
+--@ i32 i32
+first-table-value n =
+    mut t := (new (table i32 i32))
+    t[1] = n
+    t[2] = (+ n 1)
+    entries := (table-entries t)
+    if (= (len entries) 2)
+        entries[0].value
+    else
+        0
+    end
+end
+
 // ---------------------------------------------------------------------------
 // 3. types
 // ---------------------------------------------------------------------------
@@ -97,6 +228,20 @@ end
 --@ point i32
 point-x p =
     p.x
+end
+
+// named field initializers only name the fields you want; omitted product
+// fields default to blank values.
+--@ i32 i32
+partial-point y =
+    p := (new point (.y y))
+    p.y
+end
+
+// scalar `new` initializes a scalar in the current region.
+--@ i32
+fresh-counter =
+    (new i32 0)
 end
 
 // generics use type application in parentheses.
@@ -177,6 +322,52 @@ truncate x =
     (as i32 x)
 end
 
+// `print` writes without a newline; `format` returns []u8. `{}` placeholders
+// consume scalar arguments, and `{{` / `}}` escape literal braces.
+--@ []u8 i32 []u8
+format-label text count =
+    (format "{}:{}" text count)
+end
+
+// abs, min, max, clamp, and mod require matching concrete numeric types.
+--@ i32 i32
+absolute-value x =
+    (abs x)
+end
+
+--@ i32 i32 i32
+minimum a b =
+    (min a b)
+end
+
+--@ i32 i32 i32
+maximum a b =
+    (max a b)
+end
+
+--@ i32 i32 i32 i32
+clamped value low high =
+    (clamp value low high)
+end
+
+--@ i32 i32 i32
+remainder a b =
+    (mod a b)
+end
+
+--@ []u8 void
+print-bytes bytes =
+    (println bytes)
+end
+
+--@ i32 void
+show-builtins x =
+    label := (format-label "abs" (abs x))
+    (print "{} " label)
+    (println "min={} max={} clamp={} mod={}"
+        (min x 10) (max x 0) (clamp x 0 10) (mod x 3))
+end
+
 // full positional annotation: parameter types in order, then return type.
 --@ []u8 i32 u8
 byte-at bytes index =
@@ -250,6 +441,18 @@ max-of a b =
         a
     else
         b
+    end
+end
+
+// `else if` chains are one conditional expression.
+--@ i32 []u8
+sign-name n =
+    if (> n 0)
+        "positive"
+    else if (< n 0)
+        "negative"
+    else
+        "zero"
     end
 end
 

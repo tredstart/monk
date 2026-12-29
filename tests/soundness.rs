@@ -521,3 +521,139 @@ main =
   end
 end"#);
 }
+
+
+#[test]
+fn stack_fresh_constructors_may_be_returned() {
+    accepts(r#"
+type pair-node =
+  a node
+  b node
+end
+
+--@ pair-node
+fresh-pair =
+  (pair-node (node "x" .none) (node "y" .none))
+end
+
+--@ node
+fresh-node =
+  (node "x" .none)
+end
+
+--@ i32 i32
+local-fixed-count n =
+  local := [1 2 3]
+  local[0]
+end
+"#);
+}
+
+#[test]
+fn stack_variable_escapes_are_rejected() {
+    rejects(r#"
+type pair-node =
+  a node
+  b node
+end
+
+--@ pair-node
+bad-var =
+  n := (node "x" .none)
+  (pair-node n n)
+end
+"#);
+    rejects(r#"
+--@ (option node)
+bad-option =
+  n := (node "x" .none)
+  (.some n)
+end
+"#);
+}
+
+#[test]
+fn stack_local_slice_view_escapes_are_rejected() {
+    rejects(r#"
+--@ []i32
+bad-view =
+  local := [1 2 3]
+  local[0:2]
+end
+"#);
+    rejects(r#"
+type box =
+  items []i32
+end
+
+--@ box
+bad-box =
+  local := [1 2 3]
+  mut b := (new box)
+  b.items = local[0:2]
+  b
+end
+"#);
+    rejects(r#"
+type box =
+  items []i32
+end
+
+--@ box void
+bad-param b =
+  local := [1 2 3]
+  b.items = local[0:2]
+end
+"#);
+}
+
+#[test]
+fn stack_literal_stores_into_region_destinations_are_allowed() {
+    accepts(r#"
+type card =
+  name []u8
+end
+
+--@ card
+make-card =
+  mut c := (new card)
+  c.name = "Hello"
+  c
+end
+
+--@ i32 []u8
+sign-name n =
+  if (= n 0)
+    "zero"
+  else
+    "nonzero"
+  end
+end
+
+main =
+  mut l := (new list)
+  using l
+    mut n := (node "x" .none)
+    l.head = (.some n)
+  end
+  (say "ok")
+end
+"#);
+}
+
+#[test]
+fn stack_values_stay_valid_while_in_scope() {
+    accepts(r#"
+--@ []i32 i32
+first xs =
+  xs[0]
+end
+
+main =
+  local := [1 2 3]
+  x := (first local)
+  (say "ok")
+  x
+end
+"#);
+}

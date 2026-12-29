@@ -17,6 +17,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         callee: &Expr,
         args: &[Expr],
     ) -> Result<Val, String> {
+        if matches!(callee.kind, ExprKind::Type(_)) {
+            let ty = self.expr_ty(expr.span)?;
+            return self.lower_array_constructor(expr, args, &ty);
+        }
         if let ExprKind::Name(name) = &callee.kind {
             match name.as_str() {
                 "new" => return self.lower_new(expr, args),
@@ -230,20 +234,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let val = self.coerce_to(val, &actual, field_ty)?;
             values.push((field_ty.clone(), val));
         }
-        let target = self.target_id();
-        let alloc = if info.owning {
-            "$bamm_alloc_owner_in"
-        } else {
-            "$bamm_alloc_in"
-        };
-        let handle = self.call_l(
-            alloc,
-            &[
-                format!("l {target}"),
-                format!("l {}", info.layout.size),
-                format!("l {}", info.layout.align),
-            ],
-        );
+        let handle = self.stack_handle(info.layout.size, info.layout.align);
         let buf = self.alloc_slot(info.layout.size);
         for ((_, offset, _), (field_ty, val)) in info.fields.iter().zip(values.iter()) {
             self.store_to_ptr(&buf, *offset, field_ty, val)?;
@@ -252,26 +243,167 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         Ok(Val::Long(handle))
     }
 
+    fn lower_array_constructor(
+        &mut self,
+        _expr: &Expr,
+        args: &[Expr],
+        ty: &Ty,
+    ) -> Result<Val, String> {
+        let Ty::Array(len, item) = ty else {
+            return Err(format!("type constructor did not produce a fixed array, found {ty}"));
+        };
+        if args.is_empty() {
+            let mut active = HashSet::new();
+            active.insert(type_key(ty));
+            return self.stack_array_blank(*len, item, &mut active);
+        }
+        if args.len() != 1 {
+            return Err("fixed array constructor takes at most one value list".to_string());
+        }
+        let ExprKind::List(values) = &args[0].kind else {
+            return Err("fixed array constructor needs a value list".to_string());
+        };
+        self.lower_slice_literal(values, item, None)
+    }
+
+    fn stack_array_blank(
+        &mut self,
+        len: u64,
+        elem_ty: &Ty,
+        active: &mut HashSet<String>,
+    ) -> Result<Val, String> {
+        let elem_lay = self.md.value_layout(elem_ty);
+        let elem_size = elem_lay.size.max(1);
+        let align = elem_lay.align.max(1);
+        let bytes = len.saturating_mul(elem_size);
+        let (ptr, handle) = self.stack_storage(bytes, align);
+        if !self.needs_blank_init(elem_ty) {
+            let mut off = 0;
+            while off < bytes {
+                let p = self.temp_ptr_offset(&ptr, off);
+                self.b.emit(format!("storel 0, {p}"));
+                off += 8;
+            }
+        } else {
+            let i_slot = self.alloc_slot(8);
+            self.b.emit(format!("storel 0, {i_slot}"));
+            let loop_lbl = self.b.label("stack_array_blank_loop");
+            let body_lbl = self.b.label("stack_array_blank_body");
+            let done_lbl = self.b.label("stack_array_blank_done");
+            self.b.start_label(&loop_lbl);
+            let i = self.load_raw_l(&i_slot, 0);
+            let more = self.b.temp();
+            self.b.emit(format!("{more} =w csltl {i}, {len}"));
+            self.b.branch(&more, &body_lbl, &done_lbl);
+            self.b.start_label(&body_lbl);
+            let val = self.stack_blank_value(elem_ty, active)?;
+            let offset = self.b.temp();
+            self.b.emit(format!("{offset} =l mul {i}, {elem_size}"));
+            self.write_to_handle_at(&handle, &offset, elem_ty, &val)?;
+            let next = self.b.temp();
+            self.b.emit(format!("{next} =l add {i}, 1"));
+            let i_ptr = self.ptr_reg(&i_slot);
+            self.b.emit(format!("storel {next}, {i_ptr}"));
+            self.b.jump(&loop_lbl);
+            self.b.start_label(&done_lbl);
+        }
+        let out = self.make_slice_header(&handle, "0", &len.to_string());
+        Ok(Val::Slice(out))
+    }
+
+    fn stack_blank_value(
+        &mut self,
+        ty: &Ty,
+        active: &mut HashSet<String>,
+    ) -> Result<Val, String> {
+        if self.md.is_unboxed_option(ty) {
+            return Ok(Val::Long("0".to_string()));
+        }
+        if let Some(info) = self.md.agg_info(ty) {
+            let handle = self.stack_handle(info.layout.size, info.layout.align);
+            let key = type_key(ty);
+            if !active.insert(key.clone()) {
+                return Ok(Val::Long(handle));
+            }
+            let buf = self.alloc_slot(info.layout.size);
+            for (_, offset, field_ty) in &info.fields {
+                let val = self.stack_blank_value(field_ty, active)?;
+                self.store_to_ptr(&buf, *offset, field_ty, &val)?;
+            }
+            if let Some((_, Some(payload_ty))) = info.variants.first() {
+                let val = self.stack_blank_value(payload_ty, active)?;
+                self.store_to_ptr(&buf, info.payload_offset, payload_ty, &val)?;
+            }
+            active.remove(&key);
+            self.write_bytes_to_handle(&handle, 0, &buf, info.layout.size);
+            return Ok(Val::Long(handle));
+        }
+        match ty {
+            Ty::Slice(item) | Ty::Growable(item) => {
+                let item_lay = self.md.value_layout(item);
+                let _ = item_lay;
+                let (_ptr, storage) = self.stack_storage(0, 1);
+                let slot = self.make_slice_header(&storage, "0", "0");
+                Ok(Val::Slice(slot))
+            }
+            Ty::Array(len, item) => self.stack_array_blank(*len, item, active),
+            Ty::Bool | Ty::Int(_) | Ty::IntLit => Ok(Val::Word("0".to_string())),
+            Ty::Float(crate::check::Float::F32) => Ok(Val::Single("s_0".to_string())),
+            Ty::Float(crate::check::Float::F64) => Ok(Val::Double("d_0".to_string())),
+            Ty::Fn(..) | Ty::Closure(..) => Ok(Val::Long("0".to_string())),
+            Ty::Named(..) => Ok(Val::Long("0".to_string())),
+            other => Err(format!("cannot initialize blank stack value {other}")),
+        }
+    }
+
     fn lower_new(&mut self, expr: &Expr, args: &[Expr]) -> Result<Val, String> {
         if args.is_empty() {
             return Err("`new` needs a type".to_string());
         }
         let ty = self.expr_ty(expr.span)?;
         let target = self.target_id();
-        if let Ty::Array(len, item) = &ty {
-            return self.lower_new_array(*len, item.as_ref(), args, &target);
+        if let Ty::Array(_, _) = &ty {
+            return Err("`new` cannot allocate a fixed array".to_string());
+        }
+        if matches!(
+            ty,
+            Ty::Bool | Ty::Int(_) | Ty::IntLit | Ty::Float(_) | Ty::Ptr
+        ) {
+            if args.len() > 2 {
+                return Err("`new` scalar initializer takes at most one value".to_string());
+            }
+            let lay = self.md.value_layout(&ty);
+            let size = lay.size.max(1);
+            let align = lay.align.max(1);
+            let alloc = self.call_l(
+                "$bamm_alloc_in",
+                &[
+                    format!("l {target}"),
+                    format!("l {size}"),
+                    format!("l {align}"),
+                ],
+            );
+            let val = if args.len() == 2 {
+                let val = self.lower_expr(&args[1])?;
+                let actual = self.expr_ty(args[1].span)?;
+                self.coerce_to(val, &actual, &ty)?
+            } else {
+                match &ty {
+                    Ty::Bool | Ty::Int(_) | Ty::IntLit => Val::Word("0".to_string()),
+                    Ty::Float(crate::check::Float::F32) => Val::Single("s_0".to_string()),
+                    Ty::Float(crate::check::Float::F64) => Val::Double("d_0".to_string()),
+                    Ty::Ptr => Val::Long("0".to_string()),
+                    _ => Val::Long("0".to_string()),
+                }
+            };
+            let slot = self.alloc_slot(size);
+            self.store_to_ptr(&slot, 0, &ty, &val)?;
+            self.write_bytes_to_handle(&alloc, 0, &slot, lay.size);
+            return Ok(val);
         }
         if args.len() == 1 {
             let mut active = HashSet::new();
             return self.blank_value(&ty, &target, &mut active);
-        }
-        if matches!(ty, Ty::Bool | Ty::Int(_) | Ty::IntLit | Ty::Float(_)) {
-            if args.len() != 2 {
-                return Err("`new` scalar initializer takes one value".to_string());
-            }
-            let val = self.lower_expr(&args[1])?;
-            let actual = self.expr_ty(args[1].span)?;
-            return self.coerce_to(val, &actual, &ty);
         }
         let (Ty::Slice(item) | Ty::Growable(item)) = &ty else {
             return self.lower_new_aggregate(&ty, args, &target);
@@ -283,10 +415,37 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         if matches!(args[1].kind, ExprKind::Str(_)) && matches!(elem_ty, Ty::Int(Int::U8)) {
             let val = self.lower_expr(&args[1])?;
             let actual = self.expr_ty(args[1].span)?;
-            return self.coerce_to(val, &actual, &ty);
+            let val = self.coerce_to(val, &actual, &ty)?;
+            let src_slot = match &val {
+                Val::Slice(p) => self.ptr_reg(p),
+                _ => return Err("string initializer did not produce a slice".to_string()),
+            };
+            let len = self.load_raw_l(&src_slot, 16);
+            let storage = self.call_l(
+                "$bamm_alloc_in",
+                &[format!("l {target}"), format!("l {len}"), "l 1".to_string()],
+            );
+            let out = self.alloc_slot(24);
+            self.call_void(
+                "$bamm_slice_all",
+                &[
+                    format!("l {storage}"),
+                    "l 1".to_string(),
+                    format!("l {out}"),
+                ],
+            );
+            self.call_void(
+                "$bamm_slice_copy",
+                &[
+                    format!("l {out}"),
+                    format!("l {src_slot}"),
+                    "l 1".to_string(),
+                ],
+            );
+            return Ok(Val::Slice(out));
         }
         if let ExprKind::List(values) = &args[1].kind {
-            return self.lower_slice_literal(values, &elem_ty, &target);
+            return self.lower_slice_literal(values, &elem_ty, Some(&target));
         }
         let elem_size = self.md.value_layout(&elem_ty).size.max(1);
         let align = self.md.value_layout(&elem_ty).align.max(1);
@@ -337,25 +496,6 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.b.start_label(&done_lbl);
         }
         Ok(Val::Slice(out))
-    }
-
-    fn lower_new_array(
-        &mut self,
-        len: u64,
-        elem_ty: &Ty,
-        args: &[Expr],
-        target: &str,
-    ) -> Result<Val, String> {
-        if args.len() == 1 {
-            return self.blank_array_value(len, elem_ty, target);
-        }
-        if args.len() != 2 {
-            return Err("`new` fixed array initializer takes one list".to_string());
-        }
-        if let ExprKind::List(values) = &args[1].kind {
-            return self.lower_slice_literal(values, elem_ty, target);
-        }
-        Err("`new` fixed array initializer must be a list".to_string())
     }
 
     fn blank_array_value(
@@ -416,46 +556,37 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         &mut self,
         values: &[Expr],
         elem_ty: &Ty,
-        target: &str,
+        target: Option<&str>,
     ) -> Result<Val, String> {
         let elem_size = self.md.value_layout(elem_ty).size.max(1);
         let align = self.md.value_layout(elem_ty).align.max(1);
         let bytes = (values.len() as u64).saturating_mul(elem_size);
-        let storage = self.call_l(
-            "$bamm_alloc_in",
-            &[
-                format!("l {target}"),
-                format!("l {bytes}"),
-                format!("l {align}"),
-            ],
-        );
-        let buf = if bytes > 0 {
-            Some(self.alloc_slot(bytes))
+        let (buf, storage, in_region) = if let Some(target) = target {
+            let storage = self.call_l(
+                "$bamm_alloc_in",
+                &[
+                    format!("l {target}"),
+                    format!("l {bytes}"),
+                    format!("l {align}"),
+                ],
+            );
+            (self.alloc_slot(bytes.max(1)), storage, true)
         } else {
-            None
+            let (ptr, storage) = self.stack_storage(bytes, align);
+            let buf = if bytes > 0 { ptr } else { self.alloc_slot(1) };
+            (buf, storage, false)
         };
         for (index, value) in values.iter().enumerate() {
             let actual = self.expr_ty(value.span)?;
             let val = self.lower_expr(value)?;
             let val = self.coerce_to(val, &actual, elem_ty)?;
-            if let Some(buf) = &buf {
-                let offset = (index as u64) * elem_size;
-                self.store_to_ptr(buf, offset, elem_ty, &val)?;
-            }
+            let offset = (index as u64) * elem_size;
+            self.store_to_ptr(&buf, offset, elem_ty, &val)?;
         }
-        if let Some(buf) = &buf {
-            let buf = buf.clone();
+        if in_region {
             self.write_bytes_to_handle(&storage, 0, &buf, bytes);
         }
-        let out = self.alloc_slot(24);
-        self.call_void(
-            "$bamm_slice_all",
-            &[
-                format!("l {storage}"),
-                format!("l {elem_size}"),
-                format!("l {out}"),
-            ],
-        );
+        let out = self.make_slice_header(&storage, "0", &values.len().to_string());
         Ok(Val::Slice(out))
     }
 
@@ -1490,15 +1621,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     "{result} ={} call {symbol}({arglist})",
                     qbe_type_name(&ret)
                 ));
-                let target = self.target_id();
-                let handle = self.call_l(
-                    "$bamm_alloc_in",
-                    &[
-                        format!("l {target}"),
-                        format!("l {}", layout.size),
-                        format!("l {}", layout.align),
-                    ],
-                );
+                let handle = self.stack_handle(layout.size, layout.align);
                 self.write_bytes_to_handle(&handle, 0, &result, layout.size);
                 Ok(Val::Long(handle))
             }

@@ -27,6 +27,48 @@ end
 
 All of the (available) language features are located in the [tour](/examples/tour.mk).
 
+# Memory and allocation
+
+`new` is the only ordinary way to allocate in a region. It works for scalars as
+well as aggregates, slices, and growable slices:
+
+```monk
+(new i32 7)
+(new student (.name "Salty" .age 25))
+(new []u8 32)
+(new [..]i32 0)
+```
+
+Every value created without `new` is stack-backed, and top-level values are
+static. That includes string-literal data, list literals, fixed arrays,
+products, unions, options, and results. Top-level values cannot use `new`; a
+top-level allocation is a compile-time error.
+
+Fixed arrays (`[N]T`) are always stack or static values. They can be created
+blank, from a value list, or inferred from a list:
+
+```monk
+a := ([2]i32)             // zero-filled [2]i32 on the stack
+b := ([2]i32 [2 7])       // explicit constructor
+c := ([]i32 [2 7])        // infers [2]i32
+d := [2 7]                // infers [2]i32
+```
+
+`new [N]T` is a compile error. Growable slices (`[..]T`) can only be created
+with `new`; bare list literals expected to be `[..]T` are rejected. A `[]T`
+parameter accepts `[]T`, `[..]T`, and `[N]T` arguments without copying their
+elements, so mutations through the parameter update the original storage.
+
+The checker rejects references to stack storage that could outlive its scope.
+Values that do not escape stay valid for their enclosing scope, and safe
+returns or assignments are placed directly into the destination storage
+(copying or inlining when needed). Storing literal bytes into region-owned
+storage may allocate hidden backing in that destination region.
+
+`format`, `map`, `table-entries`, and `ffi-copy` may allocate internally;
+`copy` and `clone` keep their existing semantics and return new handles in the
+named region; `append` grows a `[..]T` region.
+
 # Installation
 
 Requirements: Rust/Cargo, [QBE](https://c9x.me/compile/) (`qbe` on `PATH`), and a C compiler (`cc`).

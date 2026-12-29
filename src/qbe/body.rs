@@ -103,6 +103,40 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.b.alloc_slot(size)
     }
 
+    pub(crate) fn stack_storage(&mut self, size: u64, align: u64) -> (String, String) {
+        let align = align.max(1);
+        let alloc_size = size.max(1);
+        let ptr = self.call_l(
+            "$monk_stack_alloc",
+            &[format!("l {alloc_size}"), format!("l {align}")],
+        );
+        let handle = self.call_l(
+            "$bamm_handle_bind",
+            &[
+                format!("l {ptr}"),
+                format!("l {size}"),
+                format!("l {align}"),
+            ],
+        );
+        (ptr, handle)
+    }
+
+    pub(crate) fn stack_handle(&mut self, size: u64, align: u64) -> String {
+        self.stack_storage(size, align).1
+    }
+
+    pub(crate) fn make_slice_header(&mut self, handle: &str, offset: &str, len: &str) -> String {
+        let slot = self.alloc_slot(24);
+        let h = self.ptr_reg(handle);
+        let p0 = self.temp_ptr_offset(&slot, 0);
+        self.b.emit(format!("storel {h}, {p0}"));
+        let p1 = self.temp_ptr_offset(&slot, 8);
+        self.b.emit(format!("storel {offset}, {p1}"));
+        let p2 = self.temp_ptr_offset(&slot, 16);
+        self.b.emit(format!("storel {len}, {p2}"));
+        slot
+    }
+
     pub(crate) fn ptr_reg(&mut self, ptr: &str) -> String {
         if ptr.starts_with('%') {
             ptr.to_string()
@@ -344,10 +378,6 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     pub(crate) fn target_id(&mut self) -> String {
         let slot = self.ensure_target_slot();
         self.load_raw_l(&slot, 0)
-    }
-
-    pub(crate) fn entry_target_id(&mut self) -> String {
-        "%target".to_string()
     }
 
     pub(crate) fn main_arena_id(&mut self) -> String {
@@ -1044,6 +1074,11 @@ impl<'a> Lowerer<'a> {
 
     pub(crate) fn emit_wrapper(&mut self, main_symbol: &str) -> Result<String, String> {
         let mut b = Builder::new();
+        let stack_base = b.temp();
+        b.emit(format!("{stack_base} =l copy $monk_stack_mem"));
+        let stack_sp = b.temp();
+        b.emit(format!("{stack_sp} =l copy $monk_stack_sp"));
+        b.emit(format!("storel {stack_base}, {stack_sp}"));
         b.emit("call $bamm_init(w %argc, l %argv)");
         let main_arena = b.temp();
         b.emit(format!("{main_arena} =l call $bamm_main_arena()"));

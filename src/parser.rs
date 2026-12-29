@@ -672,6 +672,10 @@ impl Parser {
     }
 
     fn form_head(&mut self) -> Result<Expr, Error> {
+        if self.check(&TokenKind::LBracket) {
+            let start = self.peek().span;
+            return self.bracket_expr(start);
+        }
         let start = self.peek().span;
         let name = match self.peek().kind.clone() {
             TokenKind::Ident(name) => {

@@ -869,6 +869,18 @@ static void test_bound_handles(void) {
     CHECK(bamm_handle_is_alive(h2));
     bamm_handle_release(h2);
     CHECK(!bamm_handle_is_alive(h2));
+
+    bamm_handle h3 = bamm_handle_bind(buf, sizeof buf, 4);
+    CHECK(h3 != h2);
+    bamm_arena_id ta = bamm_arena_open("bound-transmute");
+    bamm_handle moved = bamm_transmute(h3, ta);
+    CHECK(!bamm_handle_is_alive(h3));
+    CHECK(bamm_handle_is_alive(moved));
+    int32_t tv = 0;
+    bamm_handle_read(moved, 0, &tv, sizeof tv);
+    CHECK(tv == 7);
+    bamm_arena_close(ta);
+    CHECK(!bamm_handle_is_alive(moved));
     check_clean("bound_handles");
 }
 

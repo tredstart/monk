@@ -416,7 +416,6 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 ));
             }
         };
-        let entry_target = self.entry_target_id();
         self.emit_cleanups_for_return()?;
         let wrapped = if &current_err == err_ty {
             err_val
@@ -430,17 +429,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 .iter()
                 .position(|(_, payload)| payload.as_ref() == Some(err_ty))
                 .ok_or_else(|| format!("error type {err_ty} is not part of {current_err}"))?;
-            let target = entry_target.clone();
-            let args = vec![
-                format!("l {target}"),
-                format!("l {}", info.layout.size),
-                format!("l {}", info.layout.align),
-            ];
-            let handle = if info.owning {
-                self.call_l("$bamm_alloc_owner_in", &args)
-            } else {
-                self.call_l("$bamm_alloc_in", &args)
-            };
+            let handle = self.stack_handle(info.layout.size, info.layout.align);
             let buf = self.alloc_slot(info.layout.size);
             self.store_to_ptr(
                 &buf,
@@ -456,15 +445,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             .md
             .agg_info(&ret_ty)
             .ok_or_else(|| format!("missing result layout for {ret_ty}"))?;
-        let target = self.entry_target_id();
-        let handle = self.call_l(
-            "$bamm_alloc_in",
-            &[
-                format!("l {target}"),
-                format!("l {}", ret_info.layout.size),
-                format!("l {}", ret_info.layout.align),
-            ],
-        );
+        let handle = self.stack_handle(ret_info.layout.size, ret_info.layout.align);
         let buf = self.alloc_slot(ret_info.layout.size);
         self.store_to_ptr(
             &buf,
@@ -648,6 +629,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
             let owner_val = self.lower_expr(target)?;
             let owner = self.ptr_reg(owner_val.str());
+            self.call_void("$bamm_owner_ensure_storage", &[format!("l {owner}")]);
             self.call_void("$bamm_using_open", &[format!("l {owner}")]);
             let prev_target_slot = self.alloc_slot(8);
             let old_target = self.target_id();

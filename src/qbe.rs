@@ -735,6 +735,11 @@ impl<'a> Lowerer<'a> {
             }
         }
         text.push('\n');
+        text.push_str("data $monk_stack_sp = { z 8 }\n");
+        text.push_str("data $monk_stack_mem = { z 67108864 }\n");
+        text.push_str(
+            "function l $monk_stack_alloc(l %size, l %align) {\n@start\n  %spaddr =l copy $monk_stack_sp\n  %p =l loadl %spaddr\n  %a0 =l sub %align, 1\n  %s =l add %p, %a0\n  %neg =l sub 0, %align\n  %aligned =l and %s, %neg\n  %end =l add %aligned, %size\n  storel %end, %spaddr\n  ret %aligned\n}\n\n",
+        );
         for out in &self.outputs {
             text.push_str(out);
             text.push('\n');

@@ -719,6 +719,17 @@ const char *bamm_get_argv(int index) {
 int bamm_shutdown(void) {
     require_init();
     int clean = bamm_leak_check(NULL);
+    for (uint32_t i = 1; i < g.handle_high; i++) {
+        if (!g.handles[i].alive || g.handles[i].kind != BAMM_KIND_BOUND)
+            continue;
+        bamm_arena *storage = g.handles[i].storage;
+        if (storage) {
+            BAMM_ASSERT(storage->kind == BAMM_ARENA_STORAGE,
+                        "tied arena is not storage");
+            storage->owner = BAMM_HANDLE_NONE;
+            g.handles[i].storage = NULL;
+        }
+    }
     for (uint32_t i = 1; i < g.arena_high; i++) {
         if (!g.arena_slots[i].alive) continue;
         bamm_arena *a = g.arena_slots[i].arena;
@@ -824,6 +835,16 @@ void bamm_subarena_close(bamm_arena_id id) {
     context_pop();
 }
 
+void bamm_owner_ensure_storage(bamm_handle owner) {
+    require_init();
+    bamm_handle_entry *e = entry_required(owner, "owner_ensure_storage");
+    if (e->storage) return;
+    if (e->kind != BAMM_KIND_OWNER && e->kind != BAMM_KIND_BOUND)
+        bamm_panic("owner_ensure_storage: value is not owning");
+    bamm_arena *storage = arena_new(BAMM_ARENA_STORAGE, "storage");
+    attach_storage(owner, storage);
+}
+
 void bamm_using_open(bamm_handle owner) {
     require_init();
     bamm_handle_entry *e = entry_required(owner, "using_open");
@@ -894,7 +915,15 @@ void bamm_handle_release(bamm_handle h) {
     bamm_handle_entry *e = entry_required(h, "handle_release");
     if (e->kind != BAMM_KIND_BOUND)
         bamm_panic("handle_release: not a bound handle");
+    bamm_arena *storage = e->storage;
+    if (storage) {
+        BAMM_ASSERT(storage->kind == BAMM_ARENA_STORAGE,
+                    "tied arena is not storage");
+        storage->owner = BAMM_HANDLE_NONE;
+        e->storage = NULL;
+    }
     handle_release_index(handle_index(h));
+    if (storage) arena_destroy(storage);
 }
 
 int bamm_handle_is_alive(bamm_handle h) {

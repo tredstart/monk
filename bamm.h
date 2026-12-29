@@ -85,6 +85,9 @@ bamm_arena_id bamm_outer_arena(bamm_arena_id dest);
 // Only one escape per subarena; a second call finds no active subarena.
 bamm_handle bamm_escape(bamm_handle value);
 
+// Ensures an owning or bound owning header has an attached storage arena.
+void bamm_owner_ensure_storage(bamm_handle owner);
+
 // Selects an owning value's storage arena for subsequent allocations.
 void bamm_using_open(bamm_handle owner);
 void bamm_using_close(void);

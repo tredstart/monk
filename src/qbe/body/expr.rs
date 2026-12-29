@@ -39,8 +39,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 let (Ty::Slice(item) | Ty::Growable(item) | Ty::Array(_, item)) = &ty else {
                     return Err("list literal needs a slice or array type".to_string());
                 };
-                let target = self.target_id();
-                self.lower_slice_literal(values, item.as_ref(), &target)
+                if matches!(ty, Ty::Growable(_)) {
+                    return Err("growable `[..]T` values must be created with `new`".to_string());
+                }
+                self.lower_slice_literal(values, item.as_ref(), None)
             }
         }
     }
@@ -68,30 +70,18 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     pub(super) fn lower_string(&mut self, value: &str) -> Result<Val, String> {
         let label = self.md.intern_string(value);
         let len = value.len() as u64;
-        let target = self.target_id();
-        let size_l = if len == 0 { 0 } else { len };
-        let args = vec![
-            format!("l {target}"),
-            format!("l {size_l}"),
-            "l 1".to_string(),
-        ];
-        let handle = self.call_l("$bamm_alloc_in", &args);
+        let (_ptr, handle) = self.stack_storage(len, 1);
         if len > 0 {
+            let src = self.ptr_reg(&label);
             let args = vec![
                 format!("l {handle}"),
                 "l 0".to_string(),
-                format!("l {label}"),
+                format!("l {src}"),
                 format!("l {len}"),
             ];
             self.call_void("$bamm_handle_write", &args);
         }
-        let slot = self.alloc_slot(24);
-        let args = vec![
-            format!("l {handle}"),
-            "l 1".to_string(),
-            format!("l {slot}"),
-        ];
-        self.call_void("$bamm_slice_all", &args);
+        let slot = self.make_slice_header(&handle, "0", &len.to_string());
         Ok(Val::Slice(slot))
     }
 
@@ -232,15 +222,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.b.start_label(&done);
             return Ok(Val::Long(self.load_raw_l(&out_slot, 0)));
         }
-        let target = self.target_id();
-        let out_handle = self.call_l(
-            "$bamm_alloc_in",
-            &[
-                format!("l {target}"),
-                format!("l {}", info.layout.size),
-                format!("l {}", info.layout.align),
-            ],
-        );
+        let out_handle = self.stack_handle(info.layout.size, info.layout.align);
         let buf = self.alloc_slot(info.layout.size);
         self.zero_slot(&buf, info.layout.size);
         self.b.branch(&found, &some, &done);
@@ -338,17 +320,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         } else {
             None
         };
-        let target = self.target_id();
-        let args = vec![
-            format!("l {target}"),
-            format!("l {}", info.layout.size),
-            format!("l {}", info.layout.align),
-        ];
-        let handle = if info.owning {
-            self.call_l("$bamm_alloc_owner_in", &args)
-        } else {
-            self.call_l("$bamm_alloc_in", &args)
-        };
+        let handle = self.stack_handle(info.layout.size, info.layout.align);
         let buf = self.alloc_slot(info.layout.size);
         let tag_val = Val::Word(format!("{idx}"));
         self.store_to_ptr(&buf, info.tag_offset, &Ty::Int(Int::U32), &tag_val)?;
@@ -380,15 +352,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     .md
                     .agg_info(to)
                     .ok_or_else(|| format!("missing option layout for {to}"))?;
-                let target = self.target_id();
-                let handle = self.call_l(
-                    "$bamm_alloc_in",
-                    &[
-                        format!("l {target}"),
-                        format!("l {}", info.layout.size),
-                        format!("l {}", info.layout.align),
-                    ],
-                );
+                let handle = self.stack_handle(info.layout.size, info.layout.align);
                 let buf = self.alloc_slot(info.layout.size);
                 let tag = Val::Word("1".to_string());
                 self.store_to_ptr(&buf, info.tag_offset, &Ty::Int(Int::U32), &tag)?;

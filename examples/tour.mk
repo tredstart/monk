@@ -13,6 +13,19 @@ zero/i32 = 0
 --@ u8
 zero/u8 = 0
 
+// annotations also apply to local bindings inside blocks.
+--@ i32
+annotated-locals =
+  --@ i32
+  base := 10
+  --@ i32
+  mut total := base
+  --@ i32
+  next := (+ total 5)
+  total = next
+  total
+end
+
 
 // generally you get integers from 8 to 64 (both (u)nsigned and (i)signed)
 // f32 and f64
@@ -281,6 +294,18 @@ max-of a b =
   end
 end
 
+// `else if` chains are one conditional expression.
+--@ i32 []u8
+sign-name n =
+  if (> n 0)
+    "positive"
+  else if (< n 0)
+    "negative"
+  else
+    "zero"
+  end
+end
+
 // `while` is the loop form; there is no `for`.
 --@ i32 i32
 countdown-sum n =
@@ -294,8 +319,45 @@ countdown-sum n =
 end
 
 // ---------------------------------------------------------------------------
-// first-class slices
+// slices, fixed arrays, and growable storage
 // ---------------------------------------------------------------------------
+
+// [N]T is a fixed-size array. Its length is part of the type; it supports
+// `len`, indexing, slicing, and passing to []T parameters. It can be used
+// anywhere: top-level values, locals, product fields, parameters, and returns.
+--@ [4]i32
+fixed-numbers = [10 20 30 40]
+
+--@ [2][]u8
+fixed-words = ["hi" "yo"]
+
+--@ [4]i32
+blank-fixed = ([4]i32)
+
+--@ [2]i32
+fresh-fixed = ([2]i32 [7 8])
+
+--@ [4]i32 u64
+fixed-length nums =
+  (len nums)
+end
+
+--@ i32 [4]i32
+filled-fixed value =
+  [value (+ value 1) (+ value 2) (+ value 3)]
+end
+
+type fixed-buffer =
+  values [4]i32
+end
+
+--@ u64
+local-fixed-count =
+  --@ [4]i32
+  local := [10 20 30 40]
+  buffer := (new fixed-buffer (.values local))
+  (+ (fixed-length local) (fixed-length buffer.values))
+end
 
 // []T is a non-owning slice with `len`, indexing, and range slicing.
 --@ []u8
@@ -339,10 +401,30 @@ middle-bytes bytes =
   bytes[1:3]
 end
 
-// append mutates a mutable growable slice lvalue in place, reusing spare
-// capacity or growing it.
+// [..]T is the explicit growable slice type; []T is the plain slice view.
+// `new [..]T` starts growable storage, and append mutates a mutable growable
+// slice lvalue in place, reusing spare capacity or growing it.
+--@ i32 [..]i32
+seed-growable value =
+  (new [..]i32 [value (+ value 1)])
+end
+
+// growable slices can also be product fields.
+type i32-row =
+  cells [..]i32
+end
+
+--@ i32 i32-row
+grow-row count =
+  mut row := (new i32-row)
+  row.cells = (new [..]i32 0)
+  (append row.cells count)
+  row
+end
+
 --@ i32 []i32
 append-numbers count =
+  --@ [..]i32
   mut numbers := (new [..]i32 0)
   mut i := 0
   while (< i count)
@@ -390,10 +472,52 @@ print-bytes bytes =
   (println bytes)
 end
 
+// `print` writes without a newline; `format` returns a []u8. `{}` placeholders
+// consume scalar arguments, and `{{` / `}}` escape literal braces.
+--@ []u8 i32 []u8
+format-label text count =
+  (format "{}:{}" text count)
+end
+
+// `abs`, `min`, `max`, `clamp`, and `mod` take matching concrete numeric types.
+--@ i32 i32
+absolute-value x =
+  (abs x)
+end
+
+--@ i32 i32 i32
+minimum a b =
+  (min a b)
+end
+
+--@ i32 i32 i32
+maximum a b =
+  (max a b)
+end
+
+--@ i32 i32 i32 i32
+clamped value low high =
+  (clamp value low high)
+end
+
+--@ i32 i32 i32
+remainder a b =
+  (mod a b)
+end
+
+--@ i32 void
+show-builtins x =
+  label := (format-label "abs" (abs x))
+  (print "{} " label)
+  (println "min={} max={} clamp={} mod={}"
+    (min x 10) (max x 0) (clamp x 0 10) (mod x 3))
+end
+
 // ---------------------------------------------------------------------------
 // product forms, generics, enums, unions, and match
 // ---------------------------------------------------------------------------
 
+// named field initializers only name the fields you want.
 // omitted product fields default to blank values.
 --@ u8 u8
 partial-student age =
@@ -590,6 +714,12 @@ end
 --@ i32 i32 point
 new-point x y =
   (point x y)
+end
+
+--@ i32 i32 point
+copy-point x y =
+  p := (point x y)
+  (copy p main)
 end
 
 // owning types carry storage tied to their header and use `using` for it.
