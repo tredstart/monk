@@ -88,16 +88,54 @@ static void trap_slice_bounds(void) {
     (void)bamm_slice_at(&s, 4, 2);
 }
 
-static void trap_bound_released(void) {
-    int32_t buf[2] = {1, 2};
-    bamm_handle h = bamm_handle_bind(buf, sizeof buf, 4);
-    bamm_handle_release(h);
-    (void)bamm_handle_size(h);
+enum {
+    TEST_KIND_STACK = 2,
+    TEST_KIND_STATIC = 3
+};
+
+typedef union {
+    max_align_t align;
+    uint8_t bytes[88];
+} test_entry_buf;
+
+// Matches bamm.c's private bamm_handle_entry layout. QBE writes the same
+// 88-byte stack/static entries directly.
+typedef struct test_entry {
+    uint8_t *base;
+    size_t size;
+    uint64_t serial;
+    void *region;
+    uint8_t alive;
+    uint8_t kind;
+    uint8_t pad[6];
+    uint64_t order;
+    void *storage;
+    size_t align;
+    void *prev;
+    void *next;
+    void *free_next;
+} test_entry;
+
+static bamm_handle test_local_handle(test_entry_buf *buf, void *base,
+                                     size_t size, size_t align, uint8_t kind) {
+    CHECK(sizeof(test_entry) == sizeof(buf->bytes));
+    test_entry e;
+    memset(&e, 0, sizeof e);
+    e.base = base;
+    e.size = size;
+    e.serial = 1;
+    e.alive = 1;
+    e.kind = kind;
+    e.align = align;
+    memcpy(buf->bytes, &e, sizeof e);
+    return (bamm_handle){ (bamm_handle_entry *)buf->bytes, 1 };
 }
 
-static void trap_bound_append(void) {
+static void trap_local_append(void) {
     int32_t buf[2] = {1, 2};
-    bamm_handle h = bamm_handle_bind(buf, sizeof buf, 4);
+    test_entry_buf storage;
+    bamm_handle h = test_local_handle(&storage, buf, sizeof buf, 4,
+                                      TEST_KIND_STACK);
     bamm_slice s;
     bamm_slice_all(h, sizeof(int32_t), &s);
     int32_t next = 3;
@@ -105,10 +143,12 @@ static void trap_bound_append(void) {
     bamm_slice_append(&s, &next, sizeof next, 4, &out);
 }
 
-static void trap_bound_escape(void) {
+static void trap_local_escape(void) {
     int32_t buf[2] = {1, 2};
-    bamm_handle h = bamm_handle_bind(buf, sizeof buf, 4);
-    bamm_arena_id sub = bamm_subarena_open("bound-escape");
+    test_entry_buf storage;
+    bamm_handle h = test_local_handle(&storage, buf, sizeof buf, 4,
+                                      TEST_KIND_STACK);
+    bamm_arena_id sub = bamm_subarena_open("local-escape");
     (void)sub;
     (void)bamm_escape(h);
 }
@@ -908,12 +948,18 @@ static void test_table_find(void) {
     check_clean("table_find");
 }
 
-static void test_bound_handles(void) {
+static void test_local_handles(void) {
     int32_t buf[4] = {1, 2, 3, 4};
-    bamm_handle h = bamm_handle_bind(buf, sizeof buf, 4);
+    test_entry_buf entry;
+    bamm_handle h = test_local_handle(&entry, buf, sizeof buf, 4,
+                                      TEST_KIND_STACK);
+    bamm_stats before;
+    bamm_stats_get(&before);
+    CHECK(before.live_handles == 0);
     CHECK(!is_none(h));
     CHECK(bamm_handle_is_alive(h));
     CHECK(bamm_handle_size(h) == sizeof buf);
+    CHECK(bamm_handle_region(h) == BAMM_ARENA_NONE);
     int32_t got = 0;
     bamm_handle_read(h, 2 * sizeof(int32_t), &got, sizeof got);
     CHECK(got == 3);
@@ -930,8 +976,14 @@ static void test_bound_handles(void) {
     *e0 = 7;
     CHECK(buf[0] == 7);
 
-    bamm_arena_id a = bamm_arena_open("bound-copy");
+    bamm_stats during;
+    bamm_stats_get(&during);
+    CHECK(during.live_handles == 0);
+    CHECK(during.live_bytes == 0);
+
+    bamm_arena_id a = bamm_arena_open("local-copy");
     bamm_handle c = bamm_copy(h, a);
+    CHECK(bamm_handle_region(c) == a);
     int32_t cv = 0;
     bamm_handle_read(c, 0, &cv, sizeof cv);
     CHECK(cv == 7);
@@ -943,27 +995,41 @@ static void test_bound_handles(void) {
     bamm_invalidate(cl);
     bamm_arena_close(a);
 
-    bamm_handle_release(h);
+    bamm_owner_ensure_storage(h);
+    bamm_arena_id st = bamm_owner_storage(h);
+    CHECK(st != BAMM_ARENA_NONE);
+    CHECK(bamm_handle_region(h) == st);
+    bamm_invalidate(h);
     CHECK(!bamm_handle_is_alive(h));
+    bamm_stats after;
+    bamm_stats_get(&after);
+    CHECK(after.storage_arenas == 0);
 
-    bamm_handle h2 = bamm_handle_bind(buf, sizeof buf, 4);
-    CHECK(!same_handle(h2, h));
-    CHECK(bamm_handle_is_alive(h2));
-    bamm_handle_release(h2);
+    int32_t buf2[4] = {7, 2, 3, 4};
+    test_entry_buf entry2;
+    bamm_handle h2 = test_local_handle(&entry2, buf2, sizeof buf2, 4,
+                                       TEST_KIND_STACK);
+    bamm_arena_id ta = bamm_arena_open("local-transmute");
+    bamm_handle moved = bamm_transmute(h2, ta);
     CHECK(!bamm_handle_is_alive(h2));
-
-    bamm_handle h3 = bamm_handle_bind(buf, sizeof buf, 4);
-    CHECK(!same_handle(h3, h2));
-    bamm_arena_id ta = bamm_arena_open("bound-transmute");
-    bamm_handle moved = bamm_transmute(h3, ta);
-    CHECK(!bamm_handle_is_alive(h3));
     CHECK(bamm_handle_is_alive(moved));
+    CHECK(bamm_handle_region(moved) == ta);
     int32_t tv = 0;
     bamm_handle_read(moved, 0, &tv, sizeof tv);
     CHECK(tv == 7);
     bamm_arena_close(ta);
     CHECK(!bamm_handle_is_alive(moved));
-    check_clean("bound_handles");
+
+    int32_t sbuf[2] = {9, 10};
+    test_entry_buf sentry;
+    bamm_handle stat = test_local_handle(&sentry, sbuf, sizeof sbuf, 4,
+                                         TEST_KIND_STATIC);
+    CHECK(bamm_handle_is_alive(stat));
+    CHECK(bamm_handle_region(stat) == BAMM_ARENA_NONE);
+    bamm_handle sc = bamm_copy(stat, bamm_main_arena());
+    CHECK(bamm_handle_is_alive(sc));
+    bamm_invalidate(sc);
+    check_clean("local_handles");
 }
 
 static void test_leak_tools(void) {
@@ -1133,7 +1199,7 @@ int main(int argc, char **argv) {
     test_slice_append();
     test_table_find();
     test_escape_slice_storage();
-    test_bound_handles();
+    test_local_handles();
     test_leak_tools();
     test_builtin_format();
     test_builtin_write_stdout();
@@ -1146,16 +1212,20 @@ int main(int argc, char **argv) {
     expect_trap(trap_deep_owning, "deep owning");
     expect_trap(trap_escape_outside, "escape outside subarena");
     expect_trap(trap_slice_bounds, "slice bounds");
-    expect_trap(trap_bound_released, "bound released");
-    expect_trap(trap_bound_append, "bound append");
-    expect_trap(trap_bound_escape, "bound escape");
+    expect_trap(trap_local_append, "local append");
+    expect_trap(trap_local_escape, "local escape");
     expect_trap(trap_format_dead_slice, "format dead slice");
 
     check_clean("before shutdown");
-    int32_t live_bound_buf[2] = {5, 6};
-    bamm_handle live_bound =
-        bamm_handle_bind(live_bound_buf, sizeof live_bound_buf, 4);
-    CHECK(bamm_handle_is_alive(live_bound));
+    int32_t live_local_buf[2] = {5, 6};
+    test_entry_buf live_local_entry;
+    bamm_handle live_local = test_local_handle(
+        &live_local_entry, live_local_buf, sizeof live_local_buf, 4,
+        TEST_KIND_STACK);
+    CHECK(bamm_handle_is_alive(live_local));
+    bamm_stats pre_shutdown;
+    bamm_stats_get(&pre_shutdown);
+    CHECK(pre_shutdown.live_handles == 0);
     int clean = bamm_shutdown();
     CHECK(clean == 1);
 

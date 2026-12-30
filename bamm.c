@@ -15,7 +15,8 @@ char **bamm_argv = NULL;
 enum {
     BAMM_KIND_RAW = 0,
     BAMM_KIND_OWNER = 1,
-    BAMM_KIND_BOUND = 2
+    BAMM_KIND_STACK = 2,
+    BAMM_KIND_STATIC = 3
 };
 
 enum {
@@ -50,16 +51,17 @@ typedef struct bamm_arena {
     struct bamm_arena *side;
 } bamm_arena;
 
+// Layout is shared with QBE-generated stack/static entries (88 bytes, align 8).
 struct bamm_handle_entry {
+    uint8_t *base;
+    size_t size;
     uint64_t serial;
+    bamm_arena *region;
     uint8_t alive;
     uint8_t kind;
     uint8_t pad[6];
     uint64_t order;
-    bamm_arena *arena;
     bamm_arena *storage;
-    uint8_t *base;
-    size_t size;
     size_t align;
     bamm_handle_entry *prev;
     bamm_handle_entry *next;
@@ -98,7 +100,6 @@ typedef struct bamm_state {
 
     bamm_entry_chunk *entry_chunks;
     bamm_handle_entry *free_entries;
-    bamm_handle_entry *bound_entries;
     size_t live_handles;
     size_t live_handle_bytes;
 
@@ -348,35 +349,32 @@ static bamm_handle_entry *entry_new(void) {
     return e;
 }
 
+static int entry_is_local(const bamm_handle_entry *e) {
+    return e->kind == BAMM_KIND_STACK || e->kind == BAMM_KIND_STATIC;
+}
+
 static void entry_link_arena(bamm_handle_entry *e, bamm_arena *a) {
-    e->arena = a;
+    e->region = a;
     e->prev = NULL;
     e->next = a->entries;
     if (a->entries) a->entries->prev = e;
     a->entries = e;
 }
 
-static void entry_link_bound(bamm_handle_entry *e) {
-    e->arena = NULL;
-    e->prev = NULL;
-    e->next = g.bound_entries;
-    if (g.bound_entries) g.bound_entries->prev = e;
-    g.bound_entries = e;
-}
-
 static void entry_unlink(bamm_handle_entry *e) {
+    BAMM_ASSERT(e->region != NULL, "unlinking an entry without a region");
     if (e->prev) {
         e->prev->next = e->next;
-    } else if (e->arena) {
-        e->arena->entries = e->next;
     } else {
-        g.bound_entries = e->next;
+        e->region->entries = e->next;
     }
     if (e->next) e->next->prev = e->prev;
 }
 
 static void entry_free(bamm_handle_entry *e) {
     BAMM_ASSERT(e->alive, "releasing non-live handle entry");
+    if (entry_is_local(e))
+        bamm_panic("entry_free: stack/static handle entry is not runtime-owned");
     entry_unlink(e);
     size_t size = e->size;
     uint64_t serial = e->serial + 1;
@@ -400,7 +398,6 @@ static void entry_chunks_free(void) {
     }
     g.entry_chunks = NULL;
     g.free_entries = NULL;
-    g.bound_entries = NULL;
 }
 
 static bamm_handle_entry *entry_of(bamm_handle h) {
@@ -570,7 +567,11 @@ static void invalidate_entry(bamm_handle_entry *e) {
         storage->owner = BAMM_HANDLE_NONE;
         e->storage = NULL;
     }
-    entry_free(e);
+    if (entry_is_local(e)) {
+        e->alive = 0;
+    } else {
+        entry_free(e);
+    }
     if (storage) arena_destroy(storage);
 }
 
@@ -733,21 +734,11 @@ const char *bamm_get_argv(int index) {
 int bamm_shutdown(void) {
     require_init();
     int clean = bamm_leak_check(NULL);
-    for (bamm_handle_entry *e = g.bound_entries; e; e = e->next) {
-        bamm_arena *storage = e->storage;
-        if (storage) {
-            BAMM_ASSERT(storage->kind == BAMM_ARENA_STORAGE,
-                        "tied arena is not storage");
-            storage->owner = BAMM_HANDLE_NONE;
-            e->storage = NULL;
-        }
-    }
     for (uint32_t i = 1; i < g.arena_high; i++) {
         if (!g.arena_slots[i].alive) continue;
         bamm_arena *a = g.arena_slots[i].arena;
         if (a) arena_destroy(a);
     }
-    while (g.bound_entries) entry_free(g.bound_entries);
     if (g.contexts)
         sys_free(g.contexts, checked_mul(g.context_cap, sizeof(bamm_context)));
     BAMM_ASSERT(g.live_handles == 0, "handles left after shutdown");
@@ -846,7 +837,7 @@ void bamm_owner_ensure_storage(bamm_handle owner) {
     require_init();
     bamm_handle_entry *e = entry_required(owner, "owner_ensure_storage");
     if (e->storage) return;
-    if (e->kind != BAMM_KIND_OWNER && e->kind != BAMM_KIND_BOUND)
+    if (e->kind != BAMM_KIND_OWNER && !entry_is_local(e))
         bamm_panic("owner_ensure_storage: value is not owning");
     bamm_arena *storage = arena_new(BAMM_ARENA_STORAGE, "storage");
     attach_storage(owner, storage);
@@ -898,38 +889,6 @@ bamm_handle bamm_alloc_owner_in(bamm_arena_id dest, size_t size, size_t align) {
     return alloc_owner_in(a, size, align, BAMM_KIND_OWNER);
 }
 
-bamm_handle bamm_handle_bind(void *ptr, size_t size, size_t align) {
-    require_init();
-    if (!ptr) bamm_panic("handle_bind: null pointer");
-    align = check_align(align);
-    bamm_handle_entry *e = entry_new();
-    e->kind = BAMM_KIND_BOUND;
-    e->order = ++g.next_order;
-    e->base = ptr;
-    e->size = size;
-    e->align = align;
-    entry_link_bound(e);
-    g.live_handles++;
-    g.live_handle_bytes += size;
-    return handle_make(e);
-}
-
-void bamm_handle_release(bamm_handle h) {
-    require_init();
-    bamm_handle_entry *e = entry_required(h, "handle_release");
-    if (e->kind != BAMM_KIND_BOUND)
-        bamm_panic("handle_release: not a bound handle");
-    bamm_arena *storage = e->storage;
-    if (storage) {
-        BAMM_ASSERT(storage->kind == BAMM_ARENA_STORAGE,
-                    "tied arena is not storage");
-        storage->owner = BAMM_HANDLE_NONE;
-        e->storage = NULL;
-    }
-    entry_free(e);
-    if (storage) arena_destroy(storage);
-}
-
 int bamm_handle_is_alive(bamm_handle h) {
     if (!g.initialized) return 0;
     return entry_of(h) ? 1 : 0;
@@ -938,6 +897,14 @@ int bamm_handle_is_alive(bamm_handle h) {
 size_t bamm_handle_size(bamm_handle h) {
     require_init();
     return entry_required(h, "handle_size")->size;
+}
+
+bamm_arena_id bamm_handle_region(bamm_handle h) {
+    require_init();
+    bamm_handle_entry *e = entry_required(h, "handle_region");
+    if (e->storage) return e->storage->id;
+    if (e->region) return e->region->id;
+    return BAMM_ARENA_NONE;
 }
 
 void *bamm_handle_at(bamm_handle h, size_t offset, size_t len) {
@@ -981,7 +948,7 @@ bamm_handle bamm_copy(bamm_handle src, bamm_arena_id dest) {
     require_init();
     bamm_handle_entry *se = entry_required(src, "copy");
     if (se->storage != NULL ||
-        (se->kind != BAMM_KIND_RAW && se->kind != BAMM_KIND_BOUND))
+        (se->kind != BAMM_KIND_RAW && !entry_is_local(se)))
         bamm_panic("copy: owning value; use clone");
     bamm_arena *a = arena_required(dest, "copy");
     size_t size = se->size;
@@ -1001,7 +968,7 @@ bamm_handle bamm_transmute(bamm_handle src, bamm_arena_id dest) {
     bamm_handle_entry *se = entry_required(src, "transmute");
     size_t size = se->size;
     size_t align = se->align;
-    int kind = se->kind == BAMM_KIND_BOUND ? BAMM_KIND_RAW : se->kind;
+    int kind = entry_is_local(se) ? BAMM_KIND_RAW : se->kind;
     bamm_arena *storage = se->storage;
     bamm_handle out = alloc_entry_in(a, size, align, kind);
     bamm_handle_entry *oe = entry_required(out, "transmute");
@@ -1013,7 +980,7 @@ bamm_handle bamm_transmute(bamm_handle src, bamm_arena_id dest) {
     if (storage) storage->owner = out;
     se = entry_required(src, "transmute");
     se->storage = NULL;
-    entry_free(se);
+    invalidate_entry(se);
     return out;
 }
 
@@ -1021,7 +988,7 @@ bamm_handle bamm_clone(bamm_handle src, bamm_arena_id dest) {
     require_init();
     bamm_arena *a = movement_dest(src, dest, "clone");
     bamm_handle_entry *se = entry_required(src, "clone");
-    if (se->kind == BAMM_KIND_RAW || se->kind == BAMM_KIND_BOUND) {
+    if (se->kind == BAMM_KIND_RAW || entry_is_local(se)) {
         size_t size = se->size;
         size_t align = se->align;
         bamm_handle out = alloc_entry_in(a, size, align, BAMM_KIND_RAW);
@@ -1039,7 +1006,7 @@ bamm_handle bamm_transmute_deep(bamm_handle src, bamm_arena_id dest) {
     require_init();
     (void)movement_dest(src, dest, "transmute/deep");
     bamm_handle_entry *se = entry_required(src, "transmute/deep");
-    if (se->kind == BAMM_KIND_RAW || se->kind == BAMM_KIND_BOUND)
+    if (se->kind == BAMM_KIND_RAW || entry_is_local(se))
         return bamm_transmute(src, dest);
     bamm_panic("transmute/deep: user owning type must be lowered by the compiler");
 }
@@ -1160,13 +1127,13 @@ void bamm_invalidate(bamm_handle h) {
 bamm_handle bamm_escape(bamm_handle value) {
     require_init();
     bamm_handle_entry *se = entry_required(value, "escape");
-    if (se->kind == BAMM_KIND_BOUND)
+    if (entry_is_local(se) || se->region == NULL)
         bamm_panic("escape: value is not allocated in an arena");
     bamm_context *top = context_top();
     if (!top || top->kind != BAMM_CTX_SUBARENA)
         bamm_panic("escape: not inside a subarena");
     bamm_arena *sub = top->arena;
-    if (se->arena != sub || se->order <= top->ckpt_order)
+    if (se->region != sub || se->order <= top->ckpt_order)
         bamm_panic("escape: value is not allocated in the active subarena");
     if (se->storage && se->storage == sub)
         bamm_panic("escape: parent target is the value's own storage");
@@ -1291,9 +1258,9 @@ void bamm_slice_append(const bamm_slice *s, const void *value,
     if (s->len == SIZE_MAX) bamm_panic("slice_append: length overflow");
     size_t new_len = s->len + 1;
     bamm_handle_entry *se = entry_required(s->storage, "slice_append");
-    if (se->kind == BAMM_KIND_BOUND || se->arena == NULL)
-        bamm_panic("slice_append: cannot append to a bound handle");
-    bamm_arena *a = se->arena;
+    if (entry_is_local(se) || se->region == NULL)
+        bamm_panic("slice_append: cannot append to a stack/static handle");
+    bamm_arena *a = se->region;
     size_t capacity = se->size / elem_size;
     if (s->offset == 0 && new_len <= capacity) {
         memmove(se->base + checked_mul(s->len, elem_size), value, elem_size);

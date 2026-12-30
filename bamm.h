@@ -91,7 +91,8 @@ bamm_arena_id bamm_outer_arena(bamm_arena_id dest);
 // Only one escape per subarena; a second call finds no active subarena.
 bamm_handle bamm_escape(bamm_handle value);
 
-// Ensures an owning or bound owning header has an attached storage arena.
+// Ensures an owning or stack/static owning header has an attached storage
+// arena.
 void bamm_owner_ensure_storage(bamm_handle owner);
 
 // Selects an owning value's storage arena for subsequent allocations.
@@ -109,17 +110,16 @@ bamm_handle bamm_alloc(size_t size, size_t align);
 // Allocate an owning header in the current target plus tied storage arena.
 bamm_handle bamm_alloc_owner(size_t size, size_t align);
 
-// Bind existing memory (such as a fixed array or static data) to a new
-// non-owning handle entry. Release frees only the handle slot.
-bamm_handle bamm_handle_bind(void *ptr, size_t size, size_t align);
-void bamm_handle_release(bamm_handle h);
-
 // Explicit destinations used by movement lowering and generated clone code.
 bamm_handle bamm_alloc_in(bamm_arena_id dest, size_t size, size_t align);
 bamm_handle bamm_alloc_owner_in(bamm_arena_id dest, size_t size, size_t align);
 
 int bamm_handle_is_alive(bamm_handle h);
 size_t bamm_handle_size(bamm_handle h);
+
+// Arena owning or holding the value: attached owner storage first, then the
+// entry's region. Stack/static handles without storage return 0.
+bamm_arena_id bamm_handle_region(bamm_handle h);
 
 // Bounds-checked access. Panics on dead handles or out-of-range access.
 // Returned pointers are transient: reload after calls that may grow/compact.
