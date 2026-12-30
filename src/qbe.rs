@@ -6,23 +6,12 @@ use crate::span::Span;
 
 mod body;
 mod clone;
+mod frame;
+
+use frame::{Frames, Size};
 
 pub fn lower(program: &Program, checked: &Checked) -> Result<String, String> {
-    // Monomorphization discovers the concrete result layouts, including
-    // callbacks. Resolve caller slot sizes before emitting the final module.
-    let mut sizes = HashMap::new();
-    let mut iteration = 0;
-    loop {
-        let mut md = Lowerer::new(program, checked)?;
-        md.sizes = sizes;
-        let output = md.run()?;
-        if md.next_sizes == md.sizes { return Ok(output); }
-        if iteration > md.next_sizes.len() + 1 {
-            return Err("unbounded stack result in recursive call; use `new`".into());
-        }
-        sizes = md.next_sizes;
-        iteration += 1;
-    }
+    Lowerer::new(program, checked)?.run()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -352,9 +341,60 @@ enum Cleanup {
     },
 }
 
+// Keep layout-dependent operands typed until all callees are known.
+enum Line {
+    Text(String),
+    Slot(String, Size),
+    Offset(String, Size),
+    Region(String, String, Size),
+}
+
+impl Line {
+    fn render(self, sizes: &[u64]) -> String {
+        match self {
+            Self::Text(text) => text,
+            Self::Slot(slot, size) => match size.get(sizes) {
+                0 => format!("  {slot} =l copy 0"),
+                n => format!("  {slot} =l alloc8 {n}"),
+            },
+            Self::Offset(ptr, offset) => format!("  {ptr} =l add %backing, {}", offset.get(sizes)),
+            Self::Region(dest, handle, size) => match size.get(sizes) {
+                0 => format!("  {dest} =l copy 0"),
+                _ => format!("  {dest} =l call $bamm_handle_region({handle})"),
+            },
+        }
+    }
+}
+
+enum Output {
+    Function(String, Builder),
+    Static(String, Size),
+}
+
+impl Output {
+    fn write(self, text: &mut String, sizes: &[u64]) {
+        match self {
+            Self::Function(header, body) => {
+                text.push_str(&header);
+                text.push_str("@start\n");
+                for line in body.allocs.into_iter().chain(body.lines) {
+                    text.push_str(&line.render(sizes));
+                    text.push('\n');
+                }
+                text.push_str("}\n");
+            }
+            Self::Static(name, size) => {
+                let bytes = size.get(sizes).max(1);
+                text.push_str(&format!("data {name} = align 8 {{ z {bytes} }}\n"));
+            }
+        }
+        text.push('\n');
+    }
+}
+
 struct Builder {
-    allocs: Vec<String>,
-    lines: Vec<String>,
+    allocs: Vec<Line>,
+    lines: Vec<Line>,
     temp_id: usize,
     label_id: usize,
     slot_id: usize,
@@ -386,19 +426,22 @@ impl Builder {
     }
 
     fn alloc_slot(&mut self, size: u64) -> String {
+        self.reserve_slot(Size::Fixed(align_up(size.max(1), 8)))
+    }
+
+    fn reserve_slot(&mut self, size: Size) -> String {
         let s = format!("%s{}", self.slot_id);
         self.slot_id += 1;
-        let sz = align_up(size.max(1), 8);
-        self.allocs.push(format!("  {s} =l alloc8 {sz}"));
+        self.allocs.push(Line::Slot(s.clone(), size));
         s
     }
 
     fn emit(&mut self, line: impl Into<String>) {
-        self.lines.push(format!("  {}", line.into()));
+        self.raw(format!("  {}", line.into()));
     }
 
     fn raw(&mut self, line: impl Into<String>) {
-        self.lines.push(line.into());
+        self.lines.push(Line::Text(line.into()));
     }
 
     fn jump(&mut self, label: &str) {
@@ -425,20 +468,6 @@ impl Builder {
             None => self.emit("ret"),
         }
         self.open = false;
-    }
-
-    fn finish(self) -> String {
-        let mut out = String::new();
-        out.push_str("@start\n");
-        for a in self.allocs {
-            out.push_str(&a);
-            out.push('\n');
-        }
-        for l in self.lines {
-            out.push_str(&l);
-            out.push('\n');
-        }
-        out
     }
 }
 
@@ -498,6 +527,62 @@ enum Work {
     CloneSlice { ty: Ty, symbol: String },
 }
 
+// An unused initializer may still call code or trap. Only discard values
+// built from literals, names and fixed-array constructors.
+fn pure_initializer(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Bool(_)
+        | ExprKind::Char(_)
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Null
+        | ExprKind::Name(_) => true,
+        ExprKind::List(items) => items.iter().all(pure_initializer),
+        ExprKind::Call { callee, args } if matches!(callee.kind, ExprKind::Type(_)) => {
+            args.iter().all(pure_initializer)
+        }
+        _ => false,
+    }
+}
+
+fn reachable_values(program: &Program) -> HashSet<&str> {
+    let mut defs = HashMap::new();
+    let mut pending = vec!["main"];
+    for item in &program.items {
+        match &item.kind {
+            ItemKind::Let { name, value } => {
+                defs.insert(name.as_str(), item);
+                if !pure_initializer(value) {
+                    pending.push(name);
+                }
+            }
+            ItemKind::Fn { name, .. } => {
+                defs.insert(name.as_str(), item);
+            }
+            _ => {}
+        }
+    }
+    let mut seen = HashSet::new();
+    while let Some(name) = pending.pop() {
+        if !seen.insert(name) {
+            continue;
+        }
+        if let Some(&item) = defs.get(name) {
+            crate::analysis::walk_item_nodes(
+                item,
+                &mut |expr| {
+                    if let ExprKind::Name(n) = &expr.kind {
+                        pending.push(n);
+                    }
+                },
+                &mut |_| {},
+            );
+        }
+    }
+    seen
+}
+
 struct Lowerer<'a> {
     program: &'a Program,
     checked: &'a Checked,
@@ -514,9 +599,8 @@ struct Lowerer<'a> {
     cstring_order: Vec<(String, String)>,
     clone_handles: HashMap<String, String>,
     clone_slices: HashMap<String, String>,
-    sizes: HashMap<String, u64>,
-    next_sizes: HashMap<String, u64>,
-    outputs: Vec<String>,
+    frames: Frames,
+    outputs: Vec<Output>,
     closure_id: usize,
     extern_type_defs: Vec<String>,
 }
@@ -539,15 +623,15 @@ impl<'a> Lowerer<'a> {
             cstring_order: Vec::new(),
             clone_handles: HashMap::new(),
             clone_slices: HashMap::new(),
-            sizes: HashMap::new(),
-            next_sizes: HashMap::new(),
+            frames: Frames::default(),
             outputs: Vec::new(),
             closure_id: 0,
             extern_type_defs: Vec::new(),
         };
+        let reachable = reachable_values(program);
         for (index, item) in program.items.iter().enumerate() {
             match &item.kind {
-                ItemKind::Let { name, .. } => {
+                ItemKind::Let { name, .. } if reachable.contains(name.as_str()) => {
                     let mut ty = checked
                         .values
                         .get(name)
@@ -642,7 +726,9 @@ impl<'a> Lowerer<'a> {
 
     fn run(&mut self) -> Result<String, String> {
         self.prepare_extern_types()?;
-        self.enqueue_work(Work::InitGlobals);
+        if !self.global_order.is_empty() {
+            self.enqueue_work(Work::InitGlobals);
+        }
         // Checking has already visited every definition. Emit only functions
         // reached from global initializers and main, including function values.
         if !self.fn_items.contains_key("main") {
@@ -730,11 +816,10 @@ impl<'a> Lowerer<'a> {
             ));
         }
         text.push('\n');
-        for out in &self.outputs {
-            text.push_str(out);
-            text.push('\n');
+        let sizes = self.frames.resolve()?;
+        for out in self.outputs.drain(..).chain([wrapper]) {
+            out.write(&mut text, &sizes);
         }
-        text.push_str(&wrapper);
         Ok(text)
     }
 

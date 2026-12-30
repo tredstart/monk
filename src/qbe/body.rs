@@ -242,8 +242,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 }
             }
         } else if is_slice_like(ty) {
-            let p = self.temp_ptr_offset(ptr, offset);
-            Ok(Val::Slice(p))
+            // The source slot can be overwritten or moved. Keep the descriptor
+            // by value while sharing the backing storage through its handle.
+            let slot = self.result_slot_for(ty);
+            self.copy_slice_bytes(&slot, 0, ptr, offset);
+            Ok(Val::Slice(slot))
         } else if self.md.is_runtime_handle(ty) {
             let slot = self.alloc_slot(16);
             self.copy_handle_bytes(&slot, 0, ptr, offset);
@@ -439,11 +442,6 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             if let Some(v) = local.value {
                 return Ok(Some(v));
             }
-            if is_slice_like(&local.ty) {
-                let slot = self.alloc_slot(32);
-                self.copy_slice_bytes(&slot, 0, &local.slot, 0);
-                return Ok(Some(Val::Slice(slot)));
-            }
             let v = self.load_from_ptr(&local.slot, 0, &local.ty)?;
             return Ok(Some(v));
         }
@@ -452,11 +450,6 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 .env_reg
                 .clone()
                 .ok_or_else(|| format!("capture `{name}` used without closure environment"))?;
-            if is_slice_like(&cap.ty) {
-                let slot = self.alloc_slot(32);
-                self.copy_slice_bytes(&slot, 0, &env, cap.offset);
-                return Ok(Some(Val::Slice(slot)));
-            }
             let v = self.load_from_ptr(&env, cap.offset, &cap.ty)?;
             return Ok(Some(v));
         }
@@ -493,7 +486,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             format!("l {}", lay.size.max(1)),
         ];
         self.call_void("$bamm_handle_read", &args);
-        self.load_from_ptr(&slot, 0, ty)
+        self.load_result(&slot, ty)
     }
 
     pub(crate) fn write_to_handle(
@@ -573,6 +566,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     }
 
     pub(crate) fn load_result(&mut self, slot: &str, ty: &Ty) -> Result<Val, String> {
+        // A private result slot already contains a standalone descriptor.
+        if is_slice_like(ty) {
+            return Ok(Val::Slice(slot.to_owned()));
+        }
         self.load_from_ptr(slot, 0, ty)
     }
 
@@ -951,31 +948,23 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
     }
 
-    fn finish_fn(self, symbol: &str, params: &[String], ret_qty: Option<QTy>) -> String {
+    fn finish_fn(self, symbol: &str, params: &[String], ret_qty: Option<QTy>) -> Output {
         let ret_part = match ret_qty {
             Some(q) => format!("{} ", q.as_str()),
             None => String::new(),
         };
         if self.md.needs_backing(&self.ret_ty) {
-            let bytes = self.storage.bytes;
-            self.md.next_sizes.insert(symbol.to_string(), bytes);
-            let max = self.md.next_sizes.entry(type_key(&self.ret_ty)).or_default();
-            *max = (*max).max(bytes);
+            self.md
+                .frames
+                .define(symbol, type_key(&self.ret_ty), self.storage.bytes);
         }
         let mut b = self.b;
         if let Some(slot) = self.target_slot {
-            b.lines.insert(0, format!("  storel %target, {slot}"));
+            b.lines
+                .insert(0, Line::Text(format!("  storel %target, {slot}")));
         }
-        let mut out = String::new();
-        out.push_str(&format!(
-            "function {}{}({}) {{\n",
-            ret_part,
-            symbol,
-            params.join(", ")
-        ));
-        out.push_str(&b.finish());
-        out.push_str("}\n");
-        out
+        let header = format!("function {ret_part}{symbol}({}) {{\n", params.join(", "));
+        Output::Function(header, b)
     }
 }
 
@@ -1008,7 +997,7 @@ fn reject_unresolved(ty: &Ty) -> Result<(), String> {
 }
 
 impl<'a> Lowerer<'a> {
-    pub(crate) fn emit_top_fn(&mut self, work: TopFnWork) -> Result<String, String> {
+    pub(super) fn emit_top_fn(&mut self, work: TopFnWork) -> Result<Output, String> {
         let index = *self
             .fn_items
             .get(&work.name)
@@ -1053,7 +1042,7 @@ impl<'a> Lowerer<'a> {
         Ok(fb.finish_fn(&work.symbol, &param_defs, header))
     }
 
-    pub(crate) fn emit_closure(&mut self, work: ClosureWork) -> Result<String, String> {
+    pub(super) fn emit_closure(&mut self, work: ClosureWork) -> Result<Output, String> {
         let mut fb = FnBuilder::new(self, work.subst.clone(), work.ret.clone());
         fb.captures = work
             .captures
@@ -1082,27 +1071,21 @@ impl<'a> Lowerer<'a> {
         Ok(fb.finish_fn(&work.symbol, &param_defs, header))
     }
 
-    pub(crate) fn emit_init_globals(&mut self) -> Result<String, String> {
-        let items: Vec<Item> = self
-            .program
-            .items
-            .iter()
-            .filter(|i| matches!(i.kind, ItemKind::Let { .. }))
-            .cloned()
-            .collect();
+    pub(super) fn emit_init_globals(&mut self) -> Result<Output, String> {
+        let program = self.program;
         let mut fb = FnBuilder::new(self, TypeSubst::default(), Ty::Void);
-        let target = "%target".to_string();
-        let param_defs = vec![format!("l {target}")];
+        let param_defs = vec!["l %target".to_string()];
         fb.storage.globals = true;
-        for item in items {
-            let ItemKind::Let { name, value } = item.kind else {
+        for item in &program.items {
+            let ItemKind::Let { name, value } = &item.kind else {
                 continue;
             };
-            let ty = fb.resolve_ty(&fb.md.global_types[&name].clone())?;
-            let val = fb.lower_expr(&value)?;
-            let vt = fb.expr_ty(value.span)?;
-            let val = fb.coerce_to(val, &vt, &ty)?;
-            let sym = fb.md.global_syms[&name].clone();
+            let Some(ty) = fb.md.global_types.get(name) else {
+                continue;
+            };
+            let ty = fb.resolve_ty(ty)?;
+            let val = fb.lower_typed(value, Some(&ty))?;
+            let sym = fb.md.global_syms[name].clone();
             let p = fb.ptr_reg(&sym);
             fb.store_to_ptr(&p, 0, &ty, &val)?;
         }
@@ -1110,11 +1093,13 @@ impl<'a> Lowerer<'a> {
         Ok(fb.finish_fn("$monk_init_globals", &param_defs, None))
     }
 
-    pub(crate) fn emit_wrapper(&mut self, main_symbol: &str, ret: &Ty) -> Result<String, String> {
+    pub(super) fn emit_wrapper(&mut self, main_symbol: &str, ret: &Ty) -> Result<Output, String> {
         let mut fb = FnBuilder::new(self, TypeSubst::default(), Ty::Void);
         fb.b.emit("call $bamm_init(w %argc, l %argv)");
         let main_arena = fb.main_arena_id();
-        fb.b.emit(format!("call $monk_init_globals(l {main_arena})"));
+        if !fb.md.global_order.is_empty() {
+            fb.b.emit(format!("call $monk_init_globals(l {main_arena})"));
+        }
         let mut args = Vec::new();
         if is_slice_like(ret) {
             args.push(format!("l {}", fb.alloc_slot(32)));
@@ -1131,12 +1116,10 @@ impl<'a> Lowerer<'a> {
         let bad = b.temp();
         b.emit(format!("{bad} =w ceqw {shutdown}, 0"));
         b.emit(format!("ret {bad}"));
-        let body = b.finish();
-        let mut out = String::new();
-        out.push_str("export function w $main(w %argc, l %argv) {\n");
-        out.push_str(&body);
-        out.push_str("}\n");
-        Ok(out)
+        Ok(Output::Function(
+            "export function w $main(w %argc, l %argv) {\n".into(),
+            b,
+        ))
     }
 }
 

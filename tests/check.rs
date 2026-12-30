@@ -578,14 +578,6 @@ end
     );
     assert_ok(
         r#"
---@ u8
-scalar-init =
-    (new u8 4)
-end
-"#,
-    );
-    assert_ok(
-        r#"
 type point =
     x i32
     y i32
@@ -662,11 +654,6 @@ end
 --@ student
 by-declaration-order =
     (new student "Salty" 25)
-end
-
---@ i32
-scalar-i32 =
-    (new i32 0)
 end
 
 --@ []u8
@@ -4077,6 +4064,16 @@ main =
 end
 "#,
     );
+}
+
+#[test]
+fn rejects_scalar_new_with_and_without_initializers() {
+    for value in ["i32", "i32 42", "u8 4", "bool true", "f64 1.5"] {
+        assert_err(
+            &format!("main =\n  x := (new {value})\nend\n"),
+            "cannot allocate scalar type",
+        );
+    }
 }
 
 #[test]

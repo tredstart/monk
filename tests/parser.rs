@@ -30,7 +30,7 @@ fn item<'a>(program: &'a monk::Program, name: &str) -> &'a ItemKind {
 #[test]
 fn parses_tour() {
     let program = parse(include_str!("fixtures/tour.mk")).unwrap();
-    assert_eq!(program.items.len(), 104);
+    assert_eq!(program.items.len(), 105);
     assert!(matches!(item(&program, "app-name"), ItemKind::Let { .. }));
     assert!(matches!(item(&program, "answer"), ItemKind::Fn { .. }));
     assert!(matches!(item(&program, "shape"), ItemKind::Union { .. }));

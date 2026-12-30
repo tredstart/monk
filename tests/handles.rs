@@ -18,7 +18,7 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn build_and_run(name: &str, src: &str) -> String {
+fn run_program(name: &str, src: &str) -> Output {
     let dir = temp_dir(name);
     fs::write(dir.join("main.mk"), src).unwrap();
     let exe = env!("CARGO_BIN_EXE_monk");
@@ -36,13 +36,18 @@ fn build_and_run(name: &str, src: &str) -> String {
         .current_dir(&dir)
         .output()
         .unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    output
+}
+
+fn build_and_run(name: &str, src: &str) -> String {
+    let output = run_program(name, src);
     assert!(
         output.status.success(),
         "program failed: status={} stderr={}",
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
-    fs::remove_dir_all(&dir).unwrap();
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
@@ -62,6 +67,74 @@ fn qbe(src: &str) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn dynamic_slice_allocation_checks_size_before_multiplication_wraps() {
+    let output = run_program(
+        "overflow",
+        r#"
+--@ u64 u64
+allocate n =
+  xs := (new []i32 n)
+  (len xs)
+end
+main =
+  (println (allocate 4611686018427387905))
+end
+"#,
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("size overflow"));
+}
+
+#[test]
+fn clone_copies_each_slice_field_independently() {
+    let src = r#"
+type pair =
+  a []u8
+  b []u8
+end
+main =
+  bytes := (new []u8 "hello")
+  original := (new pair bytes bytes)
+  mut cloned := (clone original main)
+  cloned.a[0] = 'H'
+  (println cloned.a)
+  (println cloned.b)
+  (println original.a)
+end
+"#;
+    assert_eq!(build_and_run("slice-clone", src), "Hello\nhello\nhello\n");
+}
+
+#[test]
+fn indexed_slices_keep_their_descriptor_and_share_the_elements() {
+    let src = r#"
+main =
+  mut words := ["first" "second"]
+  saved := words[0]
+  mut saved-mut := words[0]
+  words[0][0] = 'F'
+  words[0] = words[1]
+  (println saved)
+  (println saved-mut)
+  (println words[0])
+
+  a := (new []i32 [1 2])
+  b := (new []i32 [3 4])
+  mut rows := (new [][]i32 [a b])
+  row := rows[0]
+  rows[0][1] = 9
+  rows[0] = rows[1]
+  (println row[1])
+  (println rows[0][1])
+end
+"#;
+    assert_eq!(
+        build_and_run("indexed-slices", src),
+        "First\nFirst\nsecond\n9\n4\n"
+    );
 }
 
 #[test]
@@ -116,6 +189,60 @@ end
     let text = qbe(src);
     assert_eq!(text.matches("call $bamm_alloc_in(").count(), 3);
     assert!(!text.contains("call $bamm_handle_region("));
+}
+
+#[test]
+fn unused_globals_keep_initializer_effects_and_dependencies() {
+    let src = r#"
+--@ i32
+seed = 42
+--@ i32 i32
+log n =
+  (println n)
+  n
+end
+--@ i32
+side = (log seed)
+--@ i32
+unused = 71
+main =
+  (println "main")
+end
+"#;
+    assert_eq!(build_and_run("global-effects", src), "42\nmain\n");
+    assert!(!qbe(src).contains("$monk_g_unused"));
+}
+
+#[test]
+fn indirect_results_reserve_the_largest_reachable_backing() {
+    let src = r#"
+type maker =
+  fn i32 []u8
+end
+--@ i32 []u8
+short-name n =
+  "abc"
+end
+--@ i32 []u8
+long-name n =
+  "abcdefghijklmnopqrst"
+end
+--@ maker i32 []u8
+forward make n =
+  (make n)
+end
+main =
+  x := (forward short-name 4)
+  y := (forward long-name 4)
+  (println x)
+  (println y)
+end
+"#;
+    assert_eq!(
+        build_and_run("callback", src),
+        "abc\nabcdefghijklmnopqrst\n"
+    );
+    assert_eq!(qbe(src).matches("=l alloc8 112\n").count(), 2);
 }
 
 #[test]
@@ -418,15 +545,15 @@ main =
   region tmp
     mut j := 0
     while (< j 1100)
-      v := (new i32 (+ j 1))
-      total = (+ total v)
+      v := (new cell (+ j 1))
+      total = (+ total v.value)
       j = (+ j 1)
     end
   end
   mut k := 0
   while (< k 1200)
-    n := (new i32 1)
-    total = (+ total n)
+    n := (new cell 1)
+    total = (+ total n.value)
     k = (+ k 1)
   end
   (println "entries {}" total)
@@ -470,7 +597,7 @@ end
     );
     assert!(text.contains("type :bamm_handle = { l, l }"));
     assert!(text.contains("function :bamm_handle $monk_fn_"));
-    assert!(text.contains("=:bamm_handle call $bamm_alloc_in"));
+    assert!(text.contains("=:bamm_handle call $bamm_alloc_array_in"));
 }
 
 

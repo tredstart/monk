@@ -402,41 +402,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         if let Ty::Array(_, _) = &ty {
             return Err("`new` cannot allocate a fixed array".to_string());
         }
-        if matches!(
-            ty,
-            Ty::Bool | Ty::Int(_) | Ty::IntLit | Ty::Float(_) | Ty::Ptr
-        ) {
-            if args.len() > 2 {
-                return Err("`new` scalar initializer takes at most one value".to_string());
-            }
-            let lay = self.md.value_layout(&ty);
-            let size = lay.size.max(1);
-            let align = lay.align.max(1);
-            let alloc = self.call_handle(
-                "$bamm_alloc_in",
-                &[
-                    format!("l {target}"),
-                    format!("l {size}"),
-                    format!("l {align}"),
-                ],
-            );
-            let val = if args.len() == 2 {
-                let val = self.lower_expr(&args[1])?;
-                let actual = self.expr_ty(args[1].span)?;
-                self.coerce_to(val, &actual, &ty)?
-            } else {
-                match &ty {
-                    Ty::Bool | Ty::Int(_) | Ty::IntLit => Val::Word("0".to_string()),
-                    Ty::Float(crate::check::Float::F32) => Val::Single("s_0".to_string()),
-                    Ty::Float(crate::check::Float::F64) => Val::Double("d_0".to_string()),
-                    Ty::Ptr => Val::Long("0".to_string()),
-                    _ => Val::Long("0".to_string()),
-                }
-            };
-            let slot = self.alloc_slot(size);
-            self.store_to_ptr(&slot, 0, &ty, &val)?;
-            self.write_bytes_to_handle(&alloc, 0, &slot, lay.size);
-            return Ok(val);
+        if is_scalar(&ty) {
+            return Err(format!("`new` cannot allocate scalar type {ty}"));
         }
         if args.len() == 1 {
             let mut active = HashSet::new();
@@ -460,13 +427,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let count_val = self.lower_expr(&args[1])?;
         let count_ty = self.expr_ty(args[1].span)?;
         let count = self.to_size_l(count_val, &count_ty)?;
-        let bytes = self.b.temp();
-        self.b.emit(format!("{bytes} =l mul {count}, {elem_size}"));
         let storage = self.call_handle(
-            "$bamm_alloc_in",
+            "$bamm_alloc_array_in",
             &[
                 format!("l {target}"),
-                format!("l {bytes}"),
+                format!("l {count}"),
+                format!("l {elem_size}"),
                 format!("l {align}"),
             ],
         );
@@ -516,7 +482,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let elem_lay = self.md.value_layout(elem_ty);
         let elem_size = elem_lay.size.max(1);
         let align = elem_lay.align.max(1);
-        let bytes = len.saturating_mul(elem_size);
+        let bytes = len.checked_mul(elem_size).ok_or("array size overflow")?;
         let storage = self.call_handle(
             "$bamm_alloc_in",
             &[
@@ -570,7 +536,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     ) -> Result<Val, String> {
         let elem_size = self.md.value_layout(elem_ty).size.max(1);
         let align = self.md.value_layout(elem_ty).align.max(1);
-        let bytes = (values.len() as u64).saturating_mul(elem_size);
+        let bytes = (values.len() as u64)
+            .checked_mul(elem_size)
+            .ok_or("slice size overflow")?;
         let storage = if let Some(target) = target {
             self.call_handle("$bamm_alloc_in", &[format!("l {target}"), format!("l {bytes}"), format!("l {align}")])
         } else {
@@ -1111,14 +1079,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let out_layout = self.md.value_layout(&out_elem);
         let out_size = out_layout.size.max(1);
         let out_align = out_layout.align.max(1);
-        let bytes = self.b.temp();
-        self.b.emit(format!("{bytes} =l mul {len}, {out_size}"));
         let target = self.target_id();
         let storage = self.call_handle(
-            "$bamm_alloc_in",
+            "$bamm_alloc_array_in",
             &[
                 format!("l {target}"),
-                format!("l {bytes}"),
+                format!("l {len}"),
+                format!("l {out_size}"),
                 format!("l {out_align}"),
             ],
         );
@@ -1232,14 +1199,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let key_size = key_lay.size.max(1);
         let val_lay = self.md.value_layout(&val_ty);
         let val_size = val_lay.size.max(1);
-        let bytes = self.b.temp();
-        self.b.emit(format!("{bytes} =l mul {len}, {entry_size}"));
         let target = self.target_id();
         let storage = self.call_handle(
-            "$bamm_alloc_in",
+            "$bamm_alloc_array_in",
             &[
                 format!("l {target}"),
-                format!("l {bytes}"),
+                format!("l {len}"),
+                format!("l {entry_size}"),
                 format!("l {entry_align}"),
             ],
         );
@@ -1848,7 +1814,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         pieces: Vec<FormatPiece>,
     ) -> Result<(String, u64), String> {
         let count = pieces.len() as u64;
-        let slot = self.alloc_slot(count.saturating_mul(40));
+        let slot = self.alloc_slot(count.checked_mul(40).ok_or("format size overflow")?);
         for (index, piece) in pieces.into_iter().enumerate() {
             let off = (index as u64) * 40;
             match piece {

@@ -20,7 +20,7 @@ pub(super) struct Storage {
     dest: Option<Destination>,
     pub returning: bool,
     pub results: HashSet<Span>,
-    pub bytes: u64,
+    pub bytes: Size,
     pub outer_scopes: Vec<String>,
     // Flatten indices of nested fixed-array initialization loops.
     pub elements: Option<(u64, String)>,
@@ -119,38 +119,40 @@ impl FnBuilder<'_, '_> {
             return scope.clone();
         }
         let slot = self.alloc_slot(8);
-        self.b.allocs.push(format!("  storel 0, {slot}"));
+        self.b
+            .allocs
+            .push(Line::Text(format!("  storel 0, {slot}")));
         self.storage.scope = Some(slot.clone());
         slot
     }
 
-    fn storage_slot(&mut self, bytes: u64) -> Result<(String, String, String), String> {
-        if bytes > i32::MAX as u64 - 7 {
-            return Err("value is too large for a QBE frame".into());
-        }
-        let bytes = align_up(bytes.max(1), 8);
+    fn storage_slot(&mut self, bytes: Size) -> (String, String, String) {
         if self.storage.globals {
             let name = format!("$monk_static_{}", self.md.outputs.len());
-            self.md
-                .outputs
-                .push(format!("data {name} = align 8 {{ z {bytes} }}\n"));
-            return Ok((name, "0".into(), "0".into()));
+            self.md.outputs.push(Output::Static(name.clone(), bytes));
+            return (name, "0".into(), "0".into());
         }
         let dest = match self.storage.dest.clone() {
             Some(Destination::Arena(id)) => Some(id),
             Some(Destination::OfHandle(handle)) => {
                 let arg = self.handle_arg(&handle);
-                Some(self.call_l("$bamm_handle_region", &[arg]))
+                let dest = self.b.temp();
+                self.b.lines.push(Line::Region(dest.clone(), arg, bytes));
+                Some(dest)
             }
             None => None,
         };
-        Ok(if self.storage.returning {
+        if self.storage.returning {
             let offset = self.storage.bytes;
-            self.storage.bytes += bytes;
-            if self.storage.bytes > i32::MAX as u64 {
-                return Err("result is too large for a QBE frame".into());
-            }
-            let ptr = self.temp_ptr_offset("%backing", offset);
+            self.storage.bytes = self.md.frames.sum(offset, bytes);
+            let ptr = match offset {
+                Size::Fixed(n) => self.temp_ptr_offset("%backing", n),
+                Size::Node(_) => {
+                    let ptr = self.b.temp();
+                    self.b.lines.push(Line::Offset(ptr.clone(), offset));
+                    ptr
+                }
+            };
             (
                 ptr,
                 "%caller_scope".into(),
@@ -158,11 +160,11 @@ impl FnBuilder<'_, '_> {
             )
         } else {
             (
-                self.alloc_slot(bytes),
+                self.b.reserve_slot(bytes),
                 self.scope_slot(),
                 dest.unwrap_or_else(|| "0".into()),
             )
-        })
+        }
     }
 
     pub(super) fn stack_handle(&mut self, size: u64, align: u64) -> Result<String, String> {
@@ -201,11 +203,11 @@ impl FnBuilder<'_, '_> {
             .elements
             .as_ref()
             .map_or(1, |(count, _)| *count);
-        let (mut slot, scope, dest) = self.storage_slot(
-            stride
-                .checked_mul(count)
-                .ok_or("array backing size overflow")?,
-        )?;
+        let bytes = stride
+            .checked_mul(count)
+            .filter(|&n| n <= i32::MAX as u64)
+            .ok_or("array backing size overflow")?;
+        let (mut slot, scope, dest) = self.storage_slot(Size::Fixed(bytes.max(8)));
         if let Some((_, index)) = &self.storage.elements {
             let offset = self.b.temp();
             self.b.emit(format!("{offset} =l mul {index}, {stride}"));
@@ -236,12 +238,8 @@ impl FnBuilder<'_, '_> {
             return Ok(());
         }
         let key = symbol.map(str::to_owned).unwrap_or_else(|| type_key(ty));
-        let size = self.md.sizes.get(&key).copied().unwrap_or(0);
-        let (slot, scope, dest) = if size == 0 {
-            ("0".into(), "0".into(), "0".into())
-        } else {
-            self.storage_slot(size)?
-        };
+        let size = self.md.frames.call(key);
+        let (slot, scope, dest) = self.storage_slot(size);
         args.extend([
             format!("l {slot}"),
             format!("l {scope}"),

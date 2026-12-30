@@ -786,7 +786,7 @@ fn smallest_type<'a>(items: &'a [Item], offset: usize) -> Option<&'a TypeExpr> {
     best
 }
 
-fn walk_item_nodes<'a>(
+pub(crate) fn walk_item_nodes<'a>(
     item: &'a Item,
     on_expr: &mut dyn FnMut(&'a Expr),
     on_type: &mut dyn FnMut(&'a TypeExpr),

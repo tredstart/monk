@@ -7008,6 +7008,17 @@ impl<'a> Checker<'a> {
             self.set_last_region(self.current_region());
             return ty;
         }
+        if is_cast_scalar(&ty) || matches!(ty, Ty::IntLit | Ty::Ptr) {
+            self.error(
+                args[0].span,
+                format!("`new` cannot allocate scalar type {ty}. Use a value or wrap it in a struct"),
+            );
+            for arg in &args[1..] {
+                self.check_initializer_arg_unknown(arg);
+            }
+            self.set_last_region(self.current_region());
+            return ty;
+        }
         if matches!(&ty, Ty::Array(..)) {
             self.error(
                 span,
@@ -7201,29 +7212,11 @@ impl<'a> Checker<'a> {
                 self.set_last_region(self.current_region());
                 ty
             }
-            _ if matches!(ty, Ty::Bool | Ty::Int(_) | Ty::IntLit | Ty::Float(_)) => {
-                if args.len() != 2 {
-                    self.error(
-                        span,
-                        format!(
-                            "`{name}` scalar initializer takes one value, not {}",
-                            args.len() - 1
-                        ),
-                    );
-                    for arg in &args[1..] {
-                        self.expr(arg, &Ty::Unknown);
-                    }
-                } else {
-                    self.check_initializer_value(&args[1], &ty);
-                }
-                self.set_last_region(self.current_region());
-                ty
-            }
             _ => {
                 self.error(
                     args[1].span,
                     format!(
-                        "`{name}` initializer needs a slice, product, or scalar type, found {ty}"
+                        "`{name}` initializer needs a slice or product type, found {ty}"
                     ),
                 );
                 for arg in &args[1..] {

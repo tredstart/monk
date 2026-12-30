@@ -119,6 +119,8 @@ bamm_handle bamm_alloc_owner(size_t size, size_t align);
 
 // Explicit destinations used by movement lowering and generated clone code.
 bamm_handle bamm_alloc_in(bamm_arena_id dest, size_t size, size_t align);
+bamm_handle bamm_alloc_array_in(bamm_arena_id dest, size_t count,
+                                size_t elem_size, size_t align);
 bamm_handle bamm_alloc_owner_in(bamm_arena_id dest, size_t size, size_t align);
 
 int bamm_handle_is_alive(bamm_handle h);

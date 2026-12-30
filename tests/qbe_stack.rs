@@ -178,9 +178,12 @@ end
 fn new_expressions_call_region_allocation() {
     for src in [
         r#"
+type cell =
+  value i32
+end
 main =
-  x := (new i32 7)
-  (println "{}" x)
+  x := (new cell 7)
+  (println "{}" x.value)
   0
 end
 "#,
@@ -201,7 +204,7 @@ end
     ] {
         let qbe = qbe(src);
         assert!(
-            qbe.contains("call $bamm_alloc_in"),
+            qbe.contains("call $bamm_alloc_in(") || qbe.contains("call $bamm_alloc_array_in("),
             "expected region allocation in QBE:\n{qbe}"
         );
     }
@@ -241,6 +244,8 @@ end
 #[test]
 fn tour_skips_unreachable_functions_and_overwritten_defaults() {
     let text = qbe(include_str!("../examples/tour.mk"));
+    assert!(!text.contains("$monk_init_globals"));
+    assert!(!text.contains("$monk_g_"));
     assert!(!text.contains("$monk_fn_new_2Dpoint_"));
     let add = text
         .split_once("function $monk_fn_add_2Dstudent_")

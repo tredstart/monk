@@ -27,7 +27,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.b.start_label(&body_lbl);
             let base = self.storage.bytes;
             let value = self.lower_block(&branch.body, ty)?;
-            high = high.max(self.storage.bytes);
+            high = self.md.frames.max(high, self.storage.bytes);
             self.storage.bytes = base;
             if self.b.open {
                 if let Some(slot) = &result_slot {
@@ -50,7 +50,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 self.b.jump(&end);
             }
         }
-        self.storage.bytes = self.storage.bytes.max(high);
+        self.storage.bytes = self.md.frames.max(self.storage.bytes, high);
         self.b.start_label(&end);
         match result_slot {
             Some(slot) => self.load_result(&slot, ty),
@@ -130,7 +130,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.push_scope();
             self.lower_pattern(&arm.pattern, &val_slot, 0, &value_ty, &next)?;
             let body_val = self.lower_block(&arm.body, ty)?;
-            high = high.max(self.storage.bytes);
+            high = self.md.frames.max(high, self.storage.bytes);
             if self.b.open {
                 if let Some(slot) = &result_slot {
                     if !matches!(body_val, Val::Void) {

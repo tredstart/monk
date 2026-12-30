@@ -419,7 +419,7 @@ static bamm_handle_entry *entry_required(bamm_handle h, const char *what) {
 // --- arena table and arena objects -----------------------------------------
 
 static void arena_table_grow(void) {
-    size_t new_cap = g.arena_cap ? g.arena_cap * 2 : 32;
+    size_t new_cap = g.arena_cap ? checked_mul(g.arena_cap, 2) : 32;
     size_t old_bytes = checked_mul(g.arena_cap, sizeof(bamm_arena_slot));
     size_t new_bytes = checked_mul(new_cap, sizeof(bamm_arena_slot));
     bamm_arena_slot *tab = sys_alloc(new_bytes);
@@ -523,7 +523,7 @@ static bamm_arena *arena_required(bamm_arena_id id, const char *what) {
 static void context_push(int kind, bamm_arena *arena, bamm_arena_id id,
                          bamm_handle owner) {
     if (g.context_len == g.context_cap) {
-        size_t new_cap = g.context_cap ? g.context_cap * 2 : 32;
+        size_t new_cap = g.context_cap ? checked_mul(g.context_cap, 2) : 32;
         size_t old_bytes = checked_mul(g.context_cap, sizeof(bamm_context));
         bamm_context *arr =
             sys_alloc(checked_mul(new_cap, sizeof(bamm_context)));
@@ -932,6 +932,11 @@ bamm_handle bamm_alloc_in(bamm_arena_id dest, size_t size, size_t align) {
     return alloc_entry_in(a, size, align, BAMM_KIND_RAW);
 }
 
+bamm_handle bamm_alloc_array_in(bamm_arena_id dest, size_t count,
+                                size_t elem_size, size_t align) {
+    return bamm_alloc_in(dest, checked_mul(count, elem_size), align);
+}
+
 bamm_handle bamm_alloc_owner_in(bamm_arena_id dest, size_t size, size_t align) {
     require_init();
     bamm_arena *a = arena_required(dest, "alloc_owner_in");
@@ -1098,7 +1103,7 @@ static size_t clone_map_slot(const bamm_clone_entry *entries, size_t cap,
 }
 
 static void clone_map_grow(bamm_clone_map *m) {
-    size_t new_cap = m->cap ? m->cap * 2 : 8;
+    size_t new_cap = m->cap ? checked_mul(m->cap, 2) : 8;
     bamm_clone_entry *entries =
         sys_alloc(checked_mul(new_cap, sizeof *entries));
     memset(entries, 0, checked_mul(new_cap, sizeof *entries));
@@ -1137,7 +1142,7 @@ void bamm_clone_map_put(void *ptr, bamm_handle old_handle,
     bamm_clone_map *m = ptr;
     if (!m) bamm_panic("clone_map_put: null map");
     if (handle_none(old_handle)) return;
-    if (m->cap == 0 || checked_mul(m->len + 1, 4) > m->cap * 3)
+    if (m->cap == 0 || checked_mul(checked_add(m->len, 1), 4) > checked_mul(m->cap, 3))
         clone_map_grow(m);
     size_t slot = clone_map_slot(m->entries, m->cap, old_handle);
     if (handle_none(m->entries[slot].old_handle)) {
@@ -1251,8 +1256,9 @@ void *bamm_slice_cstr(const bamm_slice *s, bamm_arena_id dest) {
     if (!s) bamm_panic("slice_cstr: null slice");
     slice_validate(s, 1, "slice_cstr");
     size_t len = s->len;
-    bamm_handle h = bamm_alloc_in(dest, len + 1, 1);
-    char *out = bamm_handle_at(h, 0, len + 1);
+    size_t bytes = checked_add(len, 1);
+    bamm_handle h = bamm_alloc_in(dest, bytes, 1);
+    char *out = bamm_handle_at(h, 0, bytes);
     const char *src = bamm_handle_at(s->storage, s->offset, len);
     if (len) memcpy(out, src, len);
     out[len] = '\0';

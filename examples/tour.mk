@@ -132,7 +132,7 @@ other-random-func =
 	s.age = 18
 	subregion scratch
 	   // some temporary calculation
-       temp := (new i32 0)
+       temp := 0
        name := (new []u8 "Alpha")
 	   s.name = (escape name) // escape retracts the subregion, and places it in the region
     end
@@ -525,10 +525,14 @@ partial-student age =
   s.age
 end
 
-// scalar `new` initializes a scalar in the current region.
---@ i32
+// Scalars are values. Wrap one in a struct for shared mutable storage.
+type counter =
+  value i32
+end
+
+--@ counter
 fresh-counter =
-  (new i32 0)
+  (new counter 0)
 end
 
 // generic functions receive type arguments explicitly at the call site.

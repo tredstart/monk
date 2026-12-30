@@ -240,7 +240,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    pub(crate) fn emit_clone_handle(&mut self, ty: &Ty, symbol: &str) -> Result<String, String> {
+    pub(super) fn emit_clone_handle(&mut self, ty: &Ty, symbol: &str) -> Result<Output, String> {
         let mut seen = HashSet::new();
         self.register_clone_type(ty, &mut seen);
         if self.is_unboxed_option(ty) {
@@ -275,13 +275,10 @@ impl<'a> Lowerer<'a> {
             store_l(&mut b, &zero, 0, "0");
             store_l(&mut b, &zero, 8, "0");
             b.ret(Some(&zero));
-            let mut text = String::new();
-            text.push_str(&format!(
-                "function :bamm_handle {symbol}(:bamm_handle %src, l %dest, l %map) {{\n"
+            return Ok(Output::Function(
+                format!("function :bamm_handle {symbol}(:bamm_handle %src, l %dest, l %map) {{\n"),
+                b,
             ));
-            text.push_str(&b.finish());
-            text.push_str("}\n");
-            return Ok(text);
         }
         let info = self
             .agg_info(ty)
@@ -412,16 +409,13 @@ impl<'a> Lowerer<'a> {
             b.start_label(&done);
         }
         b.ret(Some(&out));
-        let mut text = String::new();
-        text.push_str(&format!(
-            "function :bamm_handle {symbol}(:bamm_handle %src, l %dest, l %map) {{\n"
-        ));
-        text.push_str(&b.finish());
-        text.push_str("}\n");
-        Ok(text)
+        Ok(Output::Function(
+            format!("function :bamm_handle {symbol}(:bamm_handle %src, l %dest, l %map) {{\n"),
+            b,
+        ))
     }
 
-    pub(crate) fn emit_clone_slice(&mut self, ty: &Ty, symbol: &str) -> Result<String, String> {
+    pub(super) fn emit_clone_slice(&mut self, ty: &Ty, symbol: &str) -> Result<Output, String> {
         let (Ty::Slice(elem_ty) | Ty::Growable(elem_ty) | Ty::Array(_, elem_ty)) = ty else {
             return Err(format!("clone slice helper needs a slice type, found {ty}"));
         };
@@ -448,14 +442,13 @@ impl<'a> Lowerer<'a> {
         };
         let mut b = Builder::new();
         let len = load_l(&mut b, "%src", 24);
-        let bytes = b.temp();
-        b.emit(format!("{bytes} =l mul {len}, {elem_size}"));
         let storage = call_handle(
             &mut b,
-            "$bamm_alloc_in",
+            "$bamm_alloc_array_in",
             &[
                 "l %dest".to_string(),
-                format!("l {bytes}"),
+                format!("l {len}"),
+                format!("l {elem_size}"),
                 format!("l {elem_align}"),
             ],
         );
@@ -573,12 +566,9 @@ impl<'a> Lowerer<'a> {
             );
         }
         b.ret(None);
-        let mut text = String::new();
-        text.push_str(&format!(
-            "function {symbol}(l %src, l %dest, l %out, l %map) {{\n"
-        ));
-        text.push_str(&b.finish());
-        text.push_str("}\n");
-        Ok(text)
+        Ok(Output::Function(
+            format!("function {symbol}(l %src, l %dest, l %out, l %map) {{\n"),
+            b,
+        ))
     }
 }
