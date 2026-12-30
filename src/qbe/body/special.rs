@@ -85,7 +85,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         for (id, ty) in &info.generic_args {
             subst.generics.insert(*id, ty.clone());
         }
-        let symbol = self.md.ensure_top_fn(name, subst, &sig)?;
+        let symbol = self.md.ensure_top_fn(name, subst);
         let mut value_args = Vec::new();
         let mut value_index = 0usize;
         for (param, arg) in sig.params.iter().zip(args.iter()) {
@@ -236,17 +236,36 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             ));
         }
         let mut values = Vec::with_capacity(args.len());
-        for ((_, _, field_ty), arg) in info.fields.iter().zip(args.iter()) {
-            let actual = self.expr_ty(arg.span)?;
-            let val = self.lower_expr(arg)?;
-            let val = self.coerce_to(val, &actual, field_ty)?;
-            values.push((field_ty.clone(), val));
+        for ((_, _, field_ty), arg) in info.fields.iter().zip(args) {
+            values.push(self.lower_typed(arg, Some(field_ty))?);
         }
         let handle = self.fresh_handle(info.layout.size, info.layout.align, info.owning)?;
-        for ((_, offset, _), (field_ty, val)) in info.fields.iter().zip(values.iter()) {
-            self.write_to_handle(&handle, *offset, field_ty, val)?;
-        }
+        self.initialize_product(&handle, &info, &values)?;
         Ok(Val::Handle(handle))
+    }
+
+    // Evaluate every initializer before borrowing a pointer. Arena growth
+    // can relocate the payload. Once checked, all stores use fixed offsets
+    // from this same layout, with no intervening calls.
+    fn initialize_product(
+        &mut self,
+        handle: &str,
+        info: &AggInfo,
+        values: &[Val],
+    ) -> Result<(), String> {
+        debug_assert_eq!(info.fields.len(), values.len());
+        if values.is_empty() {
+            return Ok(());
+        }
+        let arg = self.handle_arg(handle);
+        let ptr = self.call_l(
+            "$bamm_handle_at",
+            &[arg, "l 0".into(), format!("l {}", info.layout.size)],
+        );
+        for ((_, offset, ty), value) in info.fields.iter().zip(values) {
+            self.store_to_ptr(&ptr, *offset, ty, value)?;
+        }
+        Ok(())
     }
 
     fn lower_array_constructor(
@@ -431,7 +450,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         let elem_ty = (**item).clone();
         if matches!(args[1].kind, ExprKind::Str(_)) && matches!(elem_ty, Ty::Int(Int::U8)) {
-            return self.lower_in_dest(&args[1], &ty, target, true);
+            return self.lower_in_arena(&args[1], &ty, target);
         }
         if let ExprKind::List(values) = &args[1].kind {
             return self.lower_slice_literal(values, &elem_ty, Some(&target));
@@ -559,7 +578,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         };
         for (index, value) in values.iter().enumerate() {
             let val = if let Some(target) = target {
-                self.lower_in_dest(value, elem_ty, target.to_string(), true)?
+                self.lower_in_arena(value, elem_ty, target.to_string())?
             } else {
                 self.lower_typed(value, Some(elem_ty))?
             };
@@ -651,20 +670,16 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         } else {
             target.to_string()
         };
-        let key = type_key(ty);
-        let mut active = HashSet::new();
-        active.insert(key.clone());
-        let buf = self.alloc_slot(info.layout.size);
-        for (index, (_, offset, field_ty)) in info.fields.iter().enumerate() {
-            let val = if let Some(arg) = provided[index] {
-                self.lower_in_dest(arg, field_ty, child_target.clone(), true)?
+        let mut active = HashSet::from([type_key(ty)]);
+        let mut values = Vec::with_capacity(info.fields.len());
+        for ((_, _, field_ty), arg) in info.fields.iter().zip(provided) {
+            values.push(if let Some(arg) = arg {
+                self.lower_in_arena(arg, field_ty, child_target.clone())?
             } else {
                 self.blank_value(field_ty, &child_target, &mut active)?
-            };
-            self.store_to_ptr(&buf, *offset, field_ty, &val)?;
+            });
         }
-        active.remove(&key);
-        self.write_bytes_to_handle(&handle, 0, &buf, info.layout.size);
+        self.initialize_product(&handle, &info, &values)?;
         Ok(Val::Handle(handle))
     }
 
@@ -711,33 +726,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             } else {
                 target.to_string()
             };
-            for (_, offset, field_ty) in &info.fields {
-                let val = match self.blank_value(field_ty, &child_target, active) {
-                    Ok(val) => val,
-                    Err(error) => {
-                        active.remove(&key);
-                        return Err(error);
-                    }
-                };
-                if let Err(error) = self.write_to_handle(&handle, *offset, field_ty, &val) {
-                    active.remove(&key);
-                    return Err(error);
-                }
+            let mut values = Vec::with_capacity(info.fields.len());
+            for (_, _, field_ty) in &info.fields {
+                values.push(self.blank_value(field_ty, &child_target, active)?);
             }
+            self.initialize_product(&handle, &info, &values)?;
             if let Some((_, Some(payload_ty))) = info.variants.first() {
-                let val = match self.blank_value(payload_ty, &child_target, active) {
-                    Ok(val) => val,
-                    Err(error) => {
-                        active.remove(&key);
-                        return Err(error);
-                    }
-                };
-                if let Err(error) =
-                    self.write_to_handle(&handle, info.payload_offset, payload_ty, &val)
-                {
-                    active.remove(&key);
-                    return Err(error);
-                }
+                let val = self.blank_value(payload_ty, &child_target, active)?;
+                self.write_to_handle(&handle, info.payload_offset, payload_ty, &val)?;
             }
             active.remove(&key);
             return Ok(Val::Handle(handle));

@@ -6,12 +6,18 @@ use super::FnBuilder;
 // offsets give siblings distinct slots, even when they have the same type.
 const ENTRY_SIZE: u64 = 88;
 
+#[derive(Clone)]
+enum Destination {
+    Arena(String),
+    // Resolve only when an expression actually needs fresh backing.
+    OfHandle(String),
+}
+
 #[derive(Default)]
 pub(super) struct Storage {
     pub globals: bool,
     pub scope: Option<String>,
-    pub dest: Option<String>,
-    known_arena: bool,
+    dest: Option<Destination>,
     pub returning: bool,
     pub results: HashSet<Span>,
     pub bytes: u64,
@@ -130,7 +136,14 @@ impl FnBuilder<'_, '_> {
                 .push(format!("data {name} = align 8 {{ z {bytes} }}\n"));
             return Ok((name, "0".into(), "0".into()));
         }
-        let dest = self.storage.dest.clone();
+        let dest = match self.storage.dest.clone() {
+            Some(Destination::Arena(id)) => Some(id),
+            Some(Destination::OfHandle(handle)) => {
+                let arg = self.handle_arg(&handle);
+                Some(self.call_l("$bamm_handle_region", &[arg]))
+            }
+            None => None,
+        };
         Ok(if self.storage.returning {
             let offset = self.storage.bytes;
             self.storage.bytes += bytes;
@@ -162,8 +175,7 @@ impl FnBuilder<'_, '_> {
         align: u64,
         owning: bool,
     ) -> Result<String, String> {
-        if self.storage.known_arena {
-            let dest = self.storage.dest.as_ref().unwrap();
+        if let Some(Destination::Arena(dest)) = &self.storage.dest {
             let alloc = if owning {
                 "$bamm_alloc_owner_in"
             } else {
@@ -226,11 +238,7 @@ impl FnBuilder<'_, '_> {
         let key = symbol.map(str::to_owned).unwrap_or_else(|| type_key(ty));
         let size = self.md.sizes.get(&key).copied().unwrap_or(0);
         let (slot, scope, dest) = if size == 0 {
-            (
-                "0".into(),
-                "0".into(),
-                self.storage.dest.clone().unwrap_or_else(|| "0".into()),
-            )
+            ("0".into(), "0".into(), "0".into())
         } else {
             self.storage_slot(size)?
         };
@@ -242,18 +250,19 @@ impl FnBuilder<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn lower_in_dest(
+    pub(super) fn lower_in_arena(
         &mut self,
         expr: &Expr,
         ty: &Ty,
-        dest: String,
-        known_arena: bool,
+        id: String,
     ) -> Result<Val, String> {
+        self.lower_in_dest(expr, ty, Destination::Arena(id))
+    }
+
+    fn lower_in_dest(&mut self, expr: &Expr, ty: &Ty, dest: Destination) -> Result<Val, String> {
         let saved = self.storage.dest.replace(dest);
-        let known = std::mem::replace(&mut self.storage.known_arena, known_arena);
         let value = self.lower_typed(expr, Some(ty));
         self.storage.dest = saved;
-        self.storage.known_arena = known;
         value
     }
 
@@ -266,8 +275,6 @@ impl FnBuilder<'_, '_> {
         if !self.md.needs_backing(ty) {
             return self.lower_typed(expr, Some(ty));
         }
-        let h = self.handle_arg(handle);
-        let region = self.call_l("$bamm_handle_region", &[h]);
-        self.lower_in_dest(expr, ty, region, false)
+        self.lower_in_dest(expr, ty, Destination::OfHandle(handle.to_owned()))
     }
 }

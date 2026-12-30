@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ast::*;
-use crate::check::{CallInfo, Checked, Float, FnSig, Int, ParamTy, Ty, TypeDef, TypeShape};
+use crate::check::{CallInfo, Checked, Float, Int, ParamTy, Ty, TypeDef, TypeShape};
 use crate::span::Span;
 
 mod body;
@@ -508,7 +508,6 @@ struct Lowerer<'a> {
     fn_syms: HashMap<String, String>,
     queued: HashSet<String>,
     queue: VecDeque<Work>,
-    queue_order: Vec<String>,
     strings: HashMap<String, String>,
     string_order: Vec<(String, String)>,
     cstrings: HashMap<String, String>,
@@ -519,7 +518,6 @@ struct Lowerer<'a> {
     next_sizes: HashMap<String, u64>,
     outputs: Vec<String>,
     closure_id: usize,
-    top_fn_names: Vec<String>,
     extern_type_defs: Vec<String>,
 }
 
@@ -535,7 +533,6 @@ impl<'a> Lowerer<'a> {
             fn_syms: HashMap::new(),
             queued: HashSet::new(),
             queue: VecDeque::new(),
-            queue_order: Vec::new(),
             strings: HashMap::new(),
             string_order: Vec::new(),
             cstrings: HashMap::new(),
@@ -546,7 +543,6 @@ impl<'a> Lowerer<'a> {
             next_sizes: HashMap::new(),
             outputs: Vec::new(),
             closure_id: 0,
-            top_fn_names: Vec::new(),
             extern_type_defs: Vec::new(),
         };
         for (index, item) in program.items.iter().enumerate() {
@@ -567,7 +563,6 @@ impl<'a> Lowerer<'a> {
                 }
                 ItemKind::Fn { name, .. } => {
                     lowerer.fn_items.insert(name.clone(), index);
-                    lowerer.top_fn_names.push(name.clone());
                 }
                 _ => {}
             }
@@ -648,23 +643,8 @@ impl<'a> Lowerer<'a> {
     fn run(&mut self) -> Result<String, String> {
         self.prepare_extern_types()?;
         self.enqueue_work(Work::InitGlobals);
-        for name in self.top_fn_names.clone() {
-            let Some(idx) = self.fn_items.get(&name).copied() else {
-                continue;
-            };
-            let Some(sig) = self.checked.values.get(&name).and_then(|v| v.sig.clone()) else {
-                continue;
-            };
-            if sig_has_unresolved(&sig) {
-                continue;
-            }
-            let item = &self.program.items[idx];
-            if !matches!(item.kind, ItemKind::Fn { .. }) {
-                continue;
-            }
-            let subst = TypeSubst::default();
-            self.ensure_top_fn(&name, subst, &sig)?;
-        }
+        // Checking has already visited every definition. Emit only functions
+        // reached from global initializers and main, including function values.
         if !self.fn_items.contains_key("main") {
             return Err("program has no `main`".to_string());
         }
@@ -674,7 +654,7 @@ impl<'a> Lowerer<'a> {
             .get("main")
             .and_then(|v| v.sig.clone())
             .ok_or_else(|| "missing signature for `main`".to_string())?;
-        let main_symbol = self.ensure_top_fn("main", TypeSubst::default(), &main_sig)?;
+        let main_symbol = self.ensure_top_fn("main", TypeSubst::default());
 
         while let Some(work) = self.queue.pop_front() {
             match work {
@@ -766,21 +746,15 @@ impl<'a> Lowerer<'a> {
             Work::CloneHandle { symbol, .. } => format!("clone_h:{}", symbol),
             Work::CloneSlice { symbol, .. } => format!("clone_s:{}", symbol),
         };
-        if self.queued.insert(key.clone()) {
-            self.queue_order.push(key);
+        if self.queued.insert(key) {
             self.queue.push_back(work);
         }
     }
 
-    fn ensure_top_fn(
-        &mut self,
-        name: &str,
-        subst: TypeSubst,
-        sig: &FnSig,
-    ) -> Result<String, String> {
+    fn ensure_top_fn(&mut self, name: &str, subst: TypeSubst) -> String {
         let key = format!("{name}\0{}", subst.key());
         if let Some(sym) = self.fn_syms.get(&key) {
-            return Ok(sym.clone());
+            return sym.clone();
         }
         let hash = fnv1a(&key);
         let symbol = format!("$monk_fn_{}_{:016x}", escape_ident(name), hash);
@@ -791,8 +765,7 @@ impl<'a> Lowerer<'a> {
             symbol: symbol.clone(),
             subst,
         }));
-        let _ = sig;
-        Ok(symbol)
+        symbol
     }
 
     fn intern_string(&mut self, value: &str) -> String {
@@ -1072,23 +1045,6 @@ fn extern_c_layout(ty: &Ty, lowerer: &Lowerer) -> Option<Layout> {
         size: align_up(offset, align),
         align,
     })
-}
-
-fn sig_has_unresolved(sig: &FnSig) -> bool {
-    fn unresolved(ty: &Ty) -> bool {
-        match ty {
-            Ty::Unknown | Ty::Param(_) | Ty::Generic(_) | Ty::Infer(_) => true,
-            Ty::Slice(t) | Ty::Growable(t) | Ty::Array(_, t) | Ty::Option(t) => unresolved(t),
-            Ty::Result(a, b) => unresolved(a) || unresolved(b),
-            Ty::Named(_, args) => args.iter().any(unresolved),
-            Ty::Fn(ps, r) | Ty::Closure(ps, r) => ps.iter().any(unresolved) || unresolved(r),
-            _ => false,
-        }
-    }
-    sig.params.iter().any(|p| match p {
-        ParamTy::Value(t) => unresolved(t),
-        ParamTy::Type(_) => true,
-    }) || unresolved(&sig.ret)
 }
 
 fn product_layout(fields: &[(String, Ty)], lowerer: &Lowerer) -> (Layout, Vec<(String, u64, Ty)>) {

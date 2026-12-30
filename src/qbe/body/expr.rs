@@ -118,17 +118,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let ptr = self.ptr_reg(&sym);
             return self.load_from_ptr(&ptr, 0, &ty);
         }
-        if let Some(idx) = self.md.fn_items.get(name).copied() {
-            let sig = self
-                .md
-                .checked
-                .values
-                .get(name)
-                .and_then(|v| v.sig.clone())
-                .ok_or_else(|| format!("missing signature for `{name}`"))?;
-            let subst = self.subst.clone();
-            let sym = self.md.ensure_top_fn(name, subst, &sig)?;
-            let _ = idx;
+        if self.md.fn_items.contains_key(name) {
+            let sym = self.md.ensure_top_fn(name, self.subst.clone());
             let t = self.b.temp();
             self.b.emit(format!("{t} =l copy {sym}"));
             return Ok(Val::Long(t));

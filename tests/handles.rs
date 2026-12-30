@@ -65,6 +65,83 @@ fn qbe(src: &str) -> String {
 }
 
 #[test]
+fn field_stores_preserve_observed_defaults_and_resolve_fresh_storage_only() {
+    let src = r#"
+type card =
+  name []u8
+end
+type holder =
+  item card
+end
+--@ card void
+set-name c =
+  c.name = "fresh"
+end
+main =
+  c := (new card)
+  mut h := (new holder)
+  original := h.item
+  h.item = c
+  (set-name c)
+  (println (len original.name))
+  (println h.item.name)
+end
+"#;
+    assert_eq!(build_and_run("field-stores", src), "0\nfresh\n");
+    let text = qbe(src);
+    assert_eq!(text.matches("call $bamm_handle_region(").count(), 1);
+}
+
+#[test]
+fn fresh_fields_use_the_same_destination_for_strings_and_byte_lists() {
+    let src = r#"
+type pair =
+  first []u8
+  second []u8
+end
+--@ pair
+make-pair =
+  mut p := (new pair)
+  p.first = "ab"
+  p.second = [99 100]
+  p
+end
+main =
+  p := (make-pair)
+  (println p.first)
+  (println p.second)
+end
+"#;
+    assert_eq!(build_and_run("slice-fields", src), "ab\ncd\n");
+    let text = qbe(src);
+    assert_eq!(text.matches("call $bamm_alloc_in(").count(), 3);
+    assert!(!text.contains("call $bamm_handle_region("));
+}
+
+#[test]
+fn functions_referenced_only_by_global_initializers_and_as_values_are_emitted() {
+    let src = r#"
+type handler =
+  fn i32 i32
+end
+--@ i32 i32
+triple x =
+  (* x 3)
+end
+--@ handler i32 i32
+apply f x =
+  (f x)
+end
+--@ i32
+answer = (apply triple 14)
+main =
+  (println answer)
+end
+"#;
+    assert_eq!(build_and_run("global-call", src), "42\n");
+}
+
+#[test]
 fn handles_flow_through_options_results_and_formatting() {
     let src = r#"
 type point =

@@ -592,27 +592,92 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     }
 
     fn lower_block_contents(&mut self, block: &Block, result_ty: &Ty) -> Result<Val, String> {
-        let mut result = Val::Void;
-        let mut terminated = false;
-        for (index, stmt) in block.stmts.iter().enumerate() {
-            let last = index + 1 == block.stmts.len();
-            if last {
-                result = self.lower_stmt(stmt, Some(result_ty))?;
-                if !self.b.open {
-                    terminated = true;
-                }
-            } else {
-                self.lower_stmt(stmt, None)?;
-                if !self.b.open {
-                    terminated = true;
-                }
+        let mut rest = block.stmts.as_slice();
+        while let Some((stmt, following)) = rest.split_first() {
+            if following.is_empty() {
+                return self.lower_stmt(stmt, Some(result_ty));
+            }
+            if let StmtKind::Let {
+                name,
+                mutable: true,
+                value,
+            } = &stmt.kind
+                && let Some((init, count)) = Self::fold_new_fields(name, value, following)
+            {
+                self.lower_binding(name, &init, true, stmt.span)?;
+                rest = &following[count..];
+                continue;
+            }
+            self.lower_stmt(stmt, None)?;
+            rest = following;
+        }
+        Ok(Val::Void)
+    }
+
+    // Treat consecutive stores to a fresh product as named initializers.
+    // Only independent, side-effect-free operands can move before the binding.
+    // Stop at the first possible observation of the default values.
+    fn fold_new_fields(name: &str, value: &Expr, following: &[Stmt]) -> Option<(Expr, usize)> {
+        fn independent(expr: &Expr, binding: &str) -> bool {
+            match &expr.kind {
+                ExprKind::Name(n) => n != binding,
+                ExprKind::List(items) => items.iter().all(|item| independent(item, binding)),
+                ExprKind::Bool(_)
+                | ExprKind::Int(_)
+                | ExprKind::Float(_)
+                | ExprKind::Char(_)
+                | ExprKind::Str(_)
+                | ExprKind::Null => true,
+                _ => false,
             }
         }
-        if block.stmts.is_empty() {
-            result = Val::Void;
+
+        let ExprKind::Call { callee, args } = &value.kind else {
+            return None;
+        };
+        if !matches!(&callee.kind, ExprKind::Name(n) if n == "new") || args.len() != 1 {
+            return None;
         }
-        let _ = terminated;
-        Ok(result)
+        let mut fields = Vec::new();
+        for stmt in following {
+            let StmtKind::Assign { target, value: rhs } = &stmt.kind else {
+                break;
+            };
+            let ExprKind::Field {
+                target: base,
+                name: field,
+            } = &target.kind
+            else {
+                break;
+            };
+            if !matches!(&base.kind, ExprKind::Name(n) if n == name)
+                || fields.iter().any(|(key, _)| key == field)
+                || !independent(rhs, name)
+            {
+                break;
+            }
+            fields.push((field.clone(), rhs.clone()));
+        }
+        let count = fields.len();
+        if count == 0 {
+            return None;
+        }
+        let mut args = args.clone();
+        args.push(Expr {
+            kind: ExprKind::NamedFields(fields),
+            span: value.span,
+        });
+        let kind = ExprKind::Call {
+            callee: callee.clone(),
+            args,
+        };
+        Some((
+            Expr {
+                kind,
+                span: value.span,
+            },
+            count,
+        ))
     }
 
     fn lower_binding(

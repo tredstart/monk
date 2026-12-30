@@ -227,6 +227,28 @@ end
     assert!(text.contains("call $bamm_local_init(l %backing, l 8, l 4,"));
     assert!(text.contains("=l alloc8 96"));
     assert!(!text.contains("call $bamm_alloc"));
+    let point = text
+        .split_once("function :bamm_handle $monk_fn_new_2Dpoint_")
+        .unwrap()
+        .1;
+    let point = point.split_once("\n}").unwrap().0;
+    assert_eq!(point.matches("call $bamm_handle_at(").count(), 1);
+    assert!(point.contains(", l 0, l 8)"));
+    assert_eq!(point.matches("storew ").count(), 2);
+    assert!(!point.contains("bamm_handle_write"));
+}
+
+#[test]
+fn tour_skips_unreachable_functions_and_overwritten_defaults() {
+    let text = qbe(include_str!("../examples/tour.mk"));
+    assert!(!text.contains("$monk_fn_new_2Dpoint_"));
+    let add = text
+        .split_once("function $monk_fn_add_2Dstudent_")
+        .unwrap()
+        .1;
+    let add = add.split_once("\n}").unwrap().0;
+    assert_eq!(add.matches("call $bamm_alloc_in(").count(), 2);
+    assert!(!add.contains("call $bamm_handle_region("));
 }
 
 #[test]
