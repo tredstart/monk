@@ -4,6 +4,27 @@ use crate::check::{Float, Int, Ty};
 
 impl<'m, 'a> FnBuilder<'m, 'a> {
     pub(super) fn lower_expr(&mut self, expr: &Expr) -> Result<Val, String> {
+        self.lower_typed(expr, None)
+    }
+
+    // Implicit wrappers (e.g. T -> option T) must use the same destination
+    // as explicit constructors, including when returning from a branch.
+    pub(super) fn lower_typed(&mut self, expr: &Expr, expected: Option<&Ty>) -> Result<Val, String> {
+        let saved = self.storage.returning;
+        self.storage.returning = self.storage.results.contains(&expr.span);
+        let value = self.lower_expr_inner(expr)?;
+        let value = match expected {
+            Some(ty) if !matches!(value, Val::Void) && !matches!(ty, Ty::Void) => {
+                let actual = self.expr_ty(expr.span)?;
+                self.coerce_to(value, &actual, ty)?
+            }
+            _ => value,
+        };
+        self.storage.returning = saved;
+        Ok(value)
+    }
+
+    fn lower_expr_inner(&mut self, expr: &Expr) -> Result<Val, String> {
         let ty = self.expr_ty(expr.span)?;
         match &expr.kind {
             ExprKind::Int(value) => self.lower_int(*value, &ty),
@@ -71,7 +92,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     pub(super) fn lower_string(&mut self, value: &str) -> Result<Val, String> {
         let label = self.md.intern_string(value);
         let len = value.len() as u64;
-        let (_ptr, handle) = self.stack_storage(len, 1);
+        let handle = self.stack_handle(len, 1)?;
         if len > 0 {
             let src = self.ptr_reg(&label);
             let harg = self.handle_arg(&handle);
@@ -224,7 +245,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.b.start_label(&done);
             return self.load_from_ptr(&out_slot, 0, &option_ty);
         }
-        let out_handle = self.stack_handle(info.layout.size, info.layout.align);
+        let out_handle = self.stack_handle(info.layout.size, info.layout.align)?;
         let buf = self.alloc_slot(info.layout.size);
         self.zero_slot(&buf, info.layout.size);
         self.b.branch(&found, &some, &done);
@@ -322,7 +343,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         } else {
             None
         };
-        let handle = self.stack_handle(info.layout.size, info.layout.align);
+        let handle = self.stack_handle(info.layout.size, info.layout.align)?;
         let buf = self.alloc_slot(info.layout.size);
         let tag_val = Val::Word(format!("{idx}"));
         self.store_to_ptr(&buf, info.tag_offset, &Ty::Int(Int::U32), &tag_val)?;
@@ -354,7 +375,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     .md
                     .agg_info(to)
                     .ok_or_else(|| format!("missing option layout for {to}"))?;
-                let handle = self.stack_handle(info.layout.size, info.layout.align);
+                let handle = self.stack_handle(info.layout.size, info.layout.align)?;
                 let buf = self.alloc_slot(info.layout.size);
                 let tag = Val::Word("1".to_string());
                 self.store_to_ptr(&buf, info.tag_offset, &Ty::Int(Int::U32), &tag)?;

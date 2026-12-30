@@ -16,6 +16,42 @@ fn run(command: &mut Command) -> Result<(), String> {
     }
 }
 
+fn runtime_input(root: &Path) -> Result<PathBuf, String> {
+    let installed = root.join("bamm.o");
+    if installed.is_file() {
+        return Ok(installed);
+    }
+
+    let source = root.join("bamm.c");
+    // Keep source-only MONK_HOME overrides working without writing into them.
+    if root != Path::new(env!("CARGO_MANIFEST_DIR")) {
+        return Ok(source);
+    }
+
+    // Development builds share the object even when compiling in different
+    // working directories. Publish only complete objects to parallel callers.
+    let dir = root.join("build");
+    let object = dir.join("bamm.o");
+    let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified());
+    if let Ok(built) = modified(&object) {
+        if [&source, &root.join("bamm.h")]
+            .iter()
+            .all(|p| modified(p).is_ok_and(|t| t <= built))
+        {
+            return Ok(object);
+        }
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create runtime directory: {e}"))?;
+    let tmp = dir.join(format!("bamm.{}.tmp", process::id()));
+    run(Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-fPIC", "-c"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&tmp))?;
+    fs::rename(&tmp, &object).map_err(|e| format!("cannot install runtime object: {e}"))?;
+    Ok(object)
+}
+
 fn build(
     path: &Path,
     qbe: &str,
@@ -37,15 +73,9 @@ fn build(
     fs::write(&qbe_path, qbe)
         .map_err(|error| format!("failed to write {}: {error}", qbe_path.display()))?;
     run(Command::new("qbe").arg("-o").arg(&asm_path).arg(&qbe_path))?;
-    let root = monk::runtime_root();
+    let runtime = runtime_input(&monk::runtime_root())?;
     let mut cc = Command::new("cc");
-    cc.arg("-std=c11")
-        .arg("-Wall")
-        .arg("-Wextra")
-        .arg("-Werror")
-        .arg(format!("-I{}", root.display()))
-        .arg(root.join("bamm.c"))
-        .arg(&asm_path);
+    cc.arg(runtime).arg(&asm_path);
     for dir in link_paths {
         cc.arg(format!("-L{dir}"));
     }

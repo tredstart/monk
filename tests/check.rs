@@ -4248,3 +4248,30 @@ fn rejects_reserved_builtin_names() {
         "`format` is reserved and cannot be defined or bound",
     );
 }
+
+#[test]
+fn escape_retracts_region_allocations_but_not_stack_slots() {
+    assert_err(
+        r#"
+main =
+  subregion s
+    bytes := "abc"
+    (escape bytes)
+  end
+end
+"#,
+        "cannot escape stack storage",
+    );
+    let src = r#"
+main =
+  subregion s
+    bytes := "abc"
+    keep := (new []u8 3)
+    result := (escape keep)
+    (println "{} {}" bytes[0] result[0])
+  end
+end
+"#;
+    assert_ok(src);
+    assert_err(&src.replace("\"abc\"", "(new []u8 3)"), "invalidated");
+}

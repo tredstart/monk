@@ -31,7 +31,10 @@ pub fn runtime_root() -> std::path::PathBuf {
         let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
         if let Some(prefix) = exe.parent().and_then(std::path::Path::parent) {
             let candidate = prefix.join("lib").join("monk");
-            if candidate.join("bamm.c").is_file() || candidate.join("core").is_dir() {
+            if candidate.join("bamm.o").is_file()
+                || candidate.join("bamm.c").is_file()
+                || candidate.join("core").is_dir()
+            {
                 return candidate;
             }
         }

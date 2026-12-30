@@ -113,6 +113,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         } else {
             None
         };
+        self.result_args(&mut call_args, &info.ret, Some(&symbol))?;
         for region in sig.required_regions.iter() {
             let id = self.region_id(region)?;
             call_args.push(format!("l {id}"));
@@ -156,6 +157,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         } else {
             None
         };
+        self.result_args(&mut call_args, &info.ret, None)?;
         let target = self.target_id();
         call_args.push(format!("l {target}"));
         for (index, arg) in args.iter().enumerate() {
@@ -240,12 +242,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let val = self.coerce_to(val, &actual, field_ty)?;
             values.push((field_ty.clone(), val));
         }
-        let handle = self.stack_handle(info.layout.size, info.layout.align);
-        let buf = self.alloc_slot(info.layout.size);
+        let handle = self.fresh_handle(info.layout.size, info.layout.align, info.owning)?;
         for ((_, offset, _), (field_ty, val)) in info.fields.iter().zip(values.iter()) {
-            self.store_to_ptr(&buf, *offset, field_ty, val)?;
+            self.write_to_handle(&handle, *offset, field_ty, val)?;
         }
-        self.write_bytes_to_handle(&handle, 0, &buf, info.layout.size);
         Ok(Val::Handle(handle))
     }
 
@@ -281,16 +281,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let elem_lay = self.md.value_layout(elem_ty);
         let elem_size = elem_lay.size.max(1);
         let align = elem_lay.align.max(1);
-        let bytes = len.saturating_mul(elem_size);
-        let (ptr, handle) = self.stack_storage(bytes, align);
-        if !self.needs_blank_init(elem_ty) {
-            let mut off = 0;
-            while off < bytes {
-                let p = self.temp_ptr_offset(&ptr, off);
-                self.b.emit(format!("storel 0, {p}"));
-                off += 8;
-            }
-        } else {
+        let bytes = len.checked_mul(elem_size)
+            .filter(|n| *n <= i32::MAX as u64)
+            .ok_or("fixed array is too large for a QBE frame")?;
+        let handle = self.stack_handle(bytes, align)?;
+        if len > 0 && self.needs_blank_init(elem_ty) {
+            // Reserve one contiguous run per nested entry site. A single
+            // reused slot would alias all elements after initialization.
             let i_slot = self.alloc_slot(8);
             self.b.emit(format!("storel 0, {i_slot}"));
             let loop_lbl = self.b.label("stack_array_blank_loop");
@@ -302,16 +299,30 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.b.emit(format!("{more} =w csltl {i}, {len}"));
             self.b.branch(&more, &body_lbl, &done_lbl);
             self.b.start_label(&body_lbl);
+            let outer = self.storage.elements.take();
+            self.storage.elements = Some(if let Some((count, index)) = &outer {
+                let base = self.b.temp();
+                let flat = self.b.temp();
+                self.b.emit(format!("{base} =l mul {index}, {len}"));
+                self.b.emit(format!("{flat} =l add {base}, {i}"));
+                (count.checked_mul(len).ok_or("nested array size overflow")?, flat)
+            } else {
+                (len, i.clone())
+            });
             let val = self.stack_blank_value(elem_ty, active)?;
+            self.storage.elements = outer;
             let offset = self.b.temp();
             self.b.emit(format!("{offset} =l mul {i}, {elem_size}"));
             self.write_to_handle_at(&handle, &offset, elem_ty, &val)?;
             let next = self.b.temp();
             self.b.emit(format!("{next} =l add {i}, 1"));
-            let i_ptr = self.ptr_reg(&i_slot);
-            self.b.emit(format!("storel {next}, {i_ptr}"));
+            self.b.emit(format!("storel {next}, {i_slot}"));
             self.b.jump(&loop_lbl);
             self.b.start_label(&done_lbl);
+        } else {
+            let h = self.handle_arg(&handle);
+            let ptr = self.call_l("$bamm_handle_at", &[h, "l 0".into(), format!("l {bytes}")]);
+            self.call_void("$memset", &[format!("l {ptr}"), "w 0".into(), format!("l {bytes}")]);
         }
         let out = self.make_slice_header(&handle, "0", &len.to_string());
         Ok(Val::Slice(out))
@@ -326,12 +337,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             return Ok(self.zero_handle_val());
         }
         if let Some(info) = self.md.agg_info(ty) {
-            let handle = self.stack_handle(info.layout.size, info.layout.align);
+            let handle = self.stack_handle(info.layout.size, info.layout.align)?;
             let key = type_key(ty);
             if !active.insert(key.clone()) {
                 return Ok(Val::Handle(handle));
             }
             let buf = self.alloc_slot(info.layout.size);
+            self.zero_slot(&buf, info.layout.size);
             for (_, offset, field_ty) in &info.fields {
                 let val = self.stack_blank_value(field_ty, active)?;
                 self.store_to_ptr(&buf, *offset, field_ty, &val)?;
@@ -348,7 +360,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             Ty::Slice(item) | Ty::Growable(item) => {
                 let item_lay = self.md.value_layout(item);
                 let _ = item_lay;
-                let (_ptr, storage) = self.stack_storage(0, 1);
+                let storage = self.stack_handle(0, 1)?;
                 let slot = self.make_slice_header(&storage, "0", "0");
                 Ok(Val::Slice(slot))
             }
@@ -419,37 +431,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         let elem_ty = (**item).clone();
         if matches!(args[1].kind, ExprKind::Str(_)) && matches!(elem_ty, Ty::Int(Int::U8)) {
-            let val = self.lower_expr(&args[1])?;
-            let actual = self.expr_ty(args[1].span)?;
-            let val = self.coerce_to(val, &actual, &ty)?;
-            let src_slot = match &val {
-                Val::Slice(p) => self.ptr_reg(p),
-                _ => return Err("string initializer did not produce a slice".to_string()),
-            };
-            let len = self.load_raw_l(&src_slot, 24);
-            let storage = self.call_handle(
-                "$bamm_alloc_in",
-                &[format!("l {target}"), format!("l {len}"), "l 1".to_string()],
-            );
-            let out = self.alloc_slot(32);
-            let harg = self.handle_arg(&storage);
-            self.call_void(
-                "$bamm_slice_all",
-                &[
-                    harg,
-                    "l 1".to_string(),
-                    format!("l {out}"),
-                ],
-            );
-            self.call_void(
-                "$bamm_slice_copy",
-                &[
-                    format!("l {out}"),
-                    format!("l {src_slot}"),
-                    "l 1".to_string(),
-                ],
-            );
-            return Ok(Val::Slice(out));
+            return self.lower_in_dest(&args[1], &ty, target, true);
         }
         if let ExprKind::List(values) = &args[1].kind {
             return self.lower_slice_literal(values, &elem_ty, Some(&target));
@@ -570,30 +552,18 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let elem_size = self.md.value_layout(elem_ty).size.max(1);
         let align = self.md.value_layout(elem_ty).align.max(1);
         let bytes = (values.len() as u64).saturating_mul(elem_size);
-        let (buf, storage, in_region) = if let Some(target) = target {
-            let storage = self.call_handle(
-                "$bamm_alloc_in",
-                &[
-                    format!("l {target}"),
-                    format!("l {bytes}"),
-                    format!("l {align}"),
-                ],
-            );
-            (self.alloc_slot(bytes.max(1)), storage, true)
+        let storage = if let Some(target) = target {
+            self.call_handle("$bamm_alloc_in", &[format!("l {target}"), format!("l {bytes}"), format!("l {align}")])
         } else {
-            let (ptr, storage) = self.stack_storage(bytes, align);
-            let buf = if bytes > 0 { ptr } else { self.alloc_slot(1) };
-            (buf, storage, false)
+            self.stack_handle(bytes, align)?
         };
         for (index, value) in values.iter().enumerate() {
-            let actual = self.expr_ty(value.span)?;
-            let val = self.lower_expr(value)?;
-            let val = self.coerce_to(val, &actual, elem_ty)?;
-            let offset = (index as u64) * elem_size;
-            self.store_to_ptr(&buf, offset, elem_ty, &val)?;
-        }
-        if in_region {
-            self.write_bytes_to_handle(&storage, 0, &buf, bytes);
+            let val = if let Some(target) = target {
+                self.lower_in_dest(value, elem_ty, target.to_string(), true)?
+            } else {
+                self.lower_typed(value, Some(elem_ty))?
+            };
+            self.write_to_handle(&storage, index as u64 * elem_size, elem_ty, &val)?;
         }
         let out = self.make_slice_header(&storage, "0", &values.len().to_string());
         Ok(Val::Slice(out))
@@ -687,9 +657,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let buf = self.alloc_slot(info.layout.size);
         for (index, (_, offset, field_ty)) in info.fields.iter().enumerate() {
             let val = if let Some(arg) = provided[index] {
-                let actual = self.expr_ty(arg.span)?;
-                let val = self.lower_expr(arg)?;
-                self.coerce_to(val, &actual, field_ty)?
+                self.lower_in_dest(arg, field_ty, child_target.clone(), true)?
             } else {
                 self.blank_value(field_ty, &child_target, &mut active)?
             };
@@ -1194,6 +1162,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         } else {
             None
         };
+        if self.md.needs_backing(&out_elem) {
+            call_args.extend(["l 0".into(), "l 0".into(), format!("l {target}")]);
+        }
         let call_target = self.target_id();
         call_args.push(format!("l {call_target}"));
         call_args.push(self.call_arg(&param_ty, &arg_val));
@@ -1417,16 +1388,6 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             _ => return Err("`append` needs a mutable slice lvalue".to_string()),
         };
 
-        let actual = self.expr_ty(args[1].span)?;
-        let value = self.lower_expr(&args[1])?;
-        let value = self.coerce_to(value, &actual, &elem_ty)?;
-        let layout = self.md.value_layout(&elem_ty);
-        let elem_size = layout.size.max(1);
-        let elem_align = layout.align.max(1);
-        let value_slot = self.alloc_slot(elem_size);
-        self.store_to_ptr(&value_slot, 0, &elem_ty, &value)?;
-        let value_ptr = self.ptr_reg(&value_slot);
-
         let current = match &place {
             Place::Local(slot) => {
                 let current = self.alloc_slot(32);
@@ -1456,6 +1417,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 current
             }
         };
+        let value = self.lower_store_value(&args[1], &elem_ty, &current)?;
+        let layout = self.md.value_layout(&elem_ty);
+        let elem_size = layout.size.max(1);
+        let elem_align = layout.align.max(1);
+        let value_slot = self.alloc_slot(elem_size);
+        self.store_to_ptr(&value_slot, 0, &elem_ty, &value)?;
+        let value_ptr = self.ptr_reg(&value_slot);
+
         let updated = self.alloc_slot(32);
         let current_ptr = self.ptr_reg(&current);
         let updated_ptr = self.ptr_reg(&updated);
@@ -1636,7 +1605,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     "{result} ={} call {symbol}({arglist})",
                     qbe_type_name(&ret)
                 ));
-                let handle = self.stack_handle(layout.size, layout.align);
+                let handle = self.stack_handle(layout.size, layout.align)?;
                 self.write_bytes_to_handle(&handle, 0, &result, layout.size);
                 Ok(Val::Handle(handle))
             }

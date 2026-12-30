@@ -98,8 +98,7 @@ typedef union {
     uint8_t bytes[88];
 } test_entry_buf;
 
-// Matches bamm.c's private bamm_handle_entry layout. QBE writes the same
-// 88-byte stack/static entries directly.
+// Simulate preinitialized entries independently of the QBE initializer.
 typedef struct test_entry {
     uint8_t *base;
     size_t size;
@@ -1032,6 +1031,32 @@ static void test_local_handles(void) {
     check_clean("local_handles");
 }
 
+static void test_frame_storage(void) {
+    _Alignas(8) uint8_t slots[3][96];
+    void *scope = NULL;
+    bamm_handle first = bamm_local_init(slots[0], 8, 8, 0, &scope, 1);
+    bamm_handle second = bamm_local_init(slots[1], 8, 8, 0, &scope, 1);
+    bamm_handle third = bamm_local_init(slots[2], 8, 8, 0, &scope, 1);
+    CHECK(bamm_handle_at(first, 0, 8) == slots[0] + 88);
+    check_clean("local entries do not allocate");
+    bamm_owner_ensure_storage(first);
+    bamm_owner_ensure_storage(second);
+    bamm_owner_ensure_storage(third);
+    bamm_handle child = bamm_alloc_in(bamm_owner_storage(first), 8, 8);
+    bamm_invalidate(second);
+    bamm_handle moved = bamm_transmute(third, bamm_main_arena());
+    bamm_scope_end(&scope);
+    CHECK(scope == NULL);
+    CHECK(!bamm_handle_is_alive(child));
+    CHECK(!bamm_handle_is_alive(first));
+    CHECK(bamm_owner_storage(moved) != 0);
+    bamm_invalidate(moved);
+    bamm_handle reused = bamm_local_init(slots[0], 3, 1, 0, &scope, 0);
+    CHECK(!bamm_handle_is_alive(first));
+    CHECK(bamm_handle_size(reused) == 3);
+    check_clean("local owner cleanup");
+}
+
 static void test_leak_tools(void) {
     bamm_stats st;
     CHECK(bamm_leak_check(&st) == 1);
@@ -1200,6 +1225,7 @@ int main(int argc, char **argv) {
     test_table_find();
     test_escape_slice_storage();
     test_local_handles();
+    test_frame_storage();
     test_leak_tools();
     test_builtin_format();
     test_builtin_write_stdout();

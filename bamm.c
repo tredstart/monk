@@ -46,6 +46,7 @@ typedef struct bamm_arena {
     size_t used;
     size_t max_align;
     bamm_handle owner;
+    struct bamm_arena **scope_link, *scope_next;
     bamm_handle_entry *entries;
     struct bamm_arena *parent;
     struct bamm_arena *side;
@@ -65,7 +66,10 @@ struct bamm_handle_entry {
     size_t align;
     bamm_handle_entry *prev;
     bamm_handle_entry *next;
-    bamm_handle_entry *free_next;
+    union {
+        bamm_handle_entry *free_next;
+        bamm_arena **scope; // For local entries only.
+    };
 };
 
 #define BAMM_ENTRY_CHUNK 1024
@@ -575,10 +579,19 @@ static void invalidate_entry(bamm_handle_entry *e) {
     if (storage) arena_destroy(storage);
 }
 
+static void unlink_storage(bamm_arena *a) {
+    if (!a->scope_link) return;
+    *a->scope_link = a->scope_next;
+    if (a->scope_next) a->scope_next->scope_link = a->scope_link;
+    a->scope_link = NULL;
+    a->scope_next = NULL;
+}
+
 static void arena_destroy(bamm_arena *a) {
     if (!a) return;
     if (a->destroying) return;
     a->destroying = 1;
+    unlink_storage(a);
     if (a->side) {
         bamm_arena *side = a->side;
         a->side = NULL;
@@ -630,6 +643,12 @@ static void attach_storage(bamm_handle h, bamm_arena *storage) {
     bamm_handle_entry *e = entry_required(h, "attach storage");
     e->storage = storage;
     if (storage) storage->owner = h;
+    if (storage && entry_is_local(e) && e->scope) {
+        storage->scope_link = e->scope;
+        storage->scope_next = *e->scope;
+        if (*e->scope) (*e->scope)->scope_link = &storage->scope_next;
+        *e->scope = storage;
+    }
 }
 
 static bamm_handle alloc_owner_in(bamm_arena *dest, size_t size, size_t align,
@@ -867,6 +886,36 @@ bamm_arena_id bamm_owner_storage(bamm_handle owner) {
 
 // --- public allocation and handle access ----------------------------------
 
+// The compiler reserves the entry and payload together, aligned to 8.
+// Keep all knowledge of the private entry layout on the C side.
+_Static_assert(sizeof(bamm_handle_entry) == 88, "update QBE local entry size");
+
+bamm_handle bamm_local_init(void *slot, size_t size, size_t align,
+                            bamm_arena_id dest, void *scope, int owning) {
+    require_init();
+    if (dest) return owning ? bamm_alloc_owner_in(dest, size, align)
+                            : bamm_alloc_in(dest, size, align);
+    if (!slot || check_align(align) > 8) bamm_panic("invalid local storage");
+    bamm_handle_entry *e = slot;
+    *e = (bamm_handle_entry){
+        .base = (uint8_t *)(e + 1), .size = size, .align = align,
+        .serial = ++g.next_order, .alive = 1, .scope = scope,
+        .kind = scope ? BAMM_KIND_STACK : BAMM_KIND_STATIC,
+    };
+    return handle_make(e);
+}
+
+// Only owning values that actually opened storage need cleanup.
+void bamm_scope_end(void *scope) {
+    bamm_arena **head = scope;
+    while (*head) {
+        bamm_arena *storage = *head;
+        bamm_handle_entry *owner = entry_of(storage->owner);
+        if (owner && owner->storage == storage) invalidate_entry(owner);
+        else arena_destroy(storage);
+    }
+}
+
 bamm_handle bamm_alloc(size_t size, size_t align) {
     require_init();
     return alloc_entry_in(current_target(), size, align, BAMM_KIND_RAW);
@@ -977,7 +1026,10 @@ bamm_handle bamm_transmute(bamm_handle src, bamm_arena_id dest) {
         move_bytes(oe->base, cur->base, size);
     }
     oe->storage = storage;
-    if (storage) storage->owner = out;
+    if (storage) {
+        unlink_storage(storage);
+        storage->owner = out;
+    }
     se = entry_required(src, "transmute");
     se->storage = NULL;
     invalidate_entry(se);
@@ -1160,7 +1212,10 @@ bamm_handle bamm_escape(bamm_handle value) {
     if (sub->used < old_used)
         memset(sub->base + sub->used, 0, old_used - sub->used);
     oe->storage = storage;
-    if (storage) storage->owner = out;
+    if (storage) {
+        unlink_storage(storage);
+        storage->owner = out;
+    }
     se = entry_required(value, "escape");
     se->storage = NULL;
     entry_free(se);

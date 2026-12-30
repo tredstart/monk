@@ -395,3 +395,112 @@ end
     assert!(text.contains("function :bamm_handle $monk_fn_"));
     assert!(text.contains("=:bamm_handle call $bamm_alloc_in"));
 }
+
+
+#[test]
+fn constructors_use_independent_caller_storage_across_calls() {
+    let source = r#"
+type point =
+  a i32
+  b i32
+end
+type card =
+  name []u8
+  p point
+end
+--@ i32 i32 point
+new-point a b =
+  (point a b)
+end
+--@ i32 point
+local n =
+  p := (point n n)
+  p
+end
+--@ i32 []u8
+label x =
+  if (> x 0)
+    "plus"
+  else
+    "minus"
+  end
+end
+--@ i32 card
+make x =
+  (card (label x) (new-point x 5))
+end
+--@ i32 card
+region-card x =
+  mut c := (new card)
+  c.name = "abc"
+  c.p = (point x 55)
+  c
+end
+--@ i32 point
+recursive n =
+  if (= n 0)
+    (point 1 2)
+  else
+    (recursive (- n 1))
+  end
+end
+main =
+  a := (make 1)
+  b := (make -1)
+  c := (region-card 7)
+  p := (local 3)
+  q := (recursive 40)
+  (println "{} {} {} {} {} {} {} {}" a.name a.p.a b.name b.p.a c.name c.p.a p.b q.a)
+end
+"#;
+    assert_eq!(build_and_run("caller-storage", source), "plus 1 minus -1 abc 7 3 1\n");
+}
+
+#[test]
+fn stack_slots_are_reused_without_aliasing_array_elements() {
+    let source = r#"
+type item =
+  n i32
+end
+
+--@ i32 [2]item
+items n =
+  mut a := ([2]item)
+  a[0].n = n
+  a[1].n = (+ n 1)
+  a
+end
+
+main =
+  a := (items 20)
+  b := (items 30)
+  mut i := 0
+  while (< i 20000)
+    mut bytes := ([4096]u8)
+    bytes[4095] = 'x'
+    i = (+ i 1)
+  end
+  (println "{} {} {} {}" a[0].n a[1].n b[0].n b[1].n)
+end
+"#;
+    assert_eq!(build_and_run("reuse", source), "20 21 30 31\n");
+}
+
+#[test]
+fn implicit_option_uses_caller_storage() {
+    let source = r#"
+--@ i32 (option i32)
+wrap n =
+  n
+end
+
+main =
+  first := (wrap 10)
+  second := (wrap 99)
+  a := first or 0
+  b := second or 0
+  (println "{} {}" a b)
+end
+"#;
+    assert_eq!(build_and_run("implicit-option", source), "10 99\n");
+}

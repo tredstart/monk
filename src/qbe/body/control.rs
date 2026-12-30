@@ -16,14 +16,19 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             Some(self.result_slot_for(ty))
         };
         let end = self.b.label("if_end");
-        for (index, branch) in branches.iter().enumerate() {
+        // Exclusive arms can share result space, including recursive tail calls.
+        let mut high = self.storage.bytes;
+        for branch in branches {
             let cond = self.lower_expr(&branch.cond)?;
             let cond_w = self.ensure_word(&cond);
             let body_lbl = self.b.label("if_body");
             let next_lbl = self.b.label("if_next");
             self.b.branch(&cond_w, &body_lbl, &next_lbl);
             self.b.start_label(&body_lbl);
+            let base = self.storage.bytes;
             let value = self.lower_block(&branch.body, ty)?;
+            high = high.max(self.storage.bytes);
+            self.storage.bytes = base;
             if self.b.open {
                 if let Some(slot) = &result_slot {
                     if !matches!(value, Val::Void) {
@@ -33,7 +38,6 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 self.b.jump(&end);
             }
             self.b.start_label(&next_lbl);
-            let _ = index;
         }
         if let Some(otherwise) = otherwise {
             let value = self.lower_block(otherwise, ty)?;
@@ -46,6 +50,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 self.b.jump(&end);
             }
         }
+        self.storage.bytes = self.storage.bytes.max(high);
         self.b.start_label(&end);
         match result_slot {
             Some(slot) => self.load_result(&slot, ty),
@@ -57,16 +62,27 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let loop_lbl = self.b.label("while_loop");
         let body_lbl = self.b.label("while_body");
         let end_lbl = self.b.label("while_end");
+        let outer = self.scope_slot();
+        self.storage.outer_scopes.push(outer);
+        self.storage.scope = None;
         self.b.start_label(&loop_lbl);
         let cond_val = self.lower_expr(cond)?;
         let cond_w = self.ensure_word(&cond_val);
         self.b.branch(&cond_w, &body_lbl, &end_lbl);
         self.b.start_label(&body_lbl);
         self.lower_block(body, &Ty::Void)?;
+        let iteration = self.storage.scope.take();
+        self.storage.scope = self.storage.outer_scopes.pop();
         if self.b.open {
+            if let Some(slot) = &iteration {
+                self.call_void("$bamm_scope_end", &[format!("l {slot}")]);
+            }
             self.b.jump(&loop_lbl);
         }
         self.b.start_label(&end_lbl);
+        if let Some(slot) = iteration {
+            self.call_void("$bamm_scope_end", &[format!("l {slot}")]);
+        }
         Ok(Val::Void)
     }
 
@@ -106,11 +122,15 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             Some(self.result_slot_for(ty))
         };
         let end = self.b.label("match_end");
+        let base = self.storage.bytes;
+        let mut high = base;
         for arm in arms {
+            self.storage.bytes = base;
             let next = self.b.label("match_next");
             self.push_scope();
             self.lower_pattern(&arm.pattern, &val_slot, 0, &value_ty, &next)?;
             let body_val = self.lower_block(&arm.body, ty)?;
+            high = high.max(self.storage.bytes);
             if self.b.open {
                 if let Some(slot) = &result_slot {
                     if !matches!(body_val, Val::Void) {
@@ -122,6 +142,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.pop_scope();
             self.b.start_label(&next);
         }
+        self.storage.bytes = high;
         self.b.jump(&end);
         self.b.start_label(&end);
         match result_slot {
@@ -424,6 +445,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
         };
         self.emit_cleanups_for_return()?;
+        self.storage.returning = true;
         let wrapped = if &current_err == err_ty {
             err_val
         } else {
@@ -436,7 +458,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 .iter()
                 .position(|(_, payload)| payload.as_ref() == Some(err_ty))
                 .ok_or_else(|| format!("error type {err_ty} is not part of {current_err}"))?;
-            let handle = self.stack_handle(info.layout.size, info.layout.align);
+            let handle = self.stack_handle(info.layout.size, info.layout.align)?;
             let buf = self.alloc_slot(info.layout.size);
             self.store_to_ptr(
                 &buf,
@@ -452,7 +474,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             .md
             .agg_info(&ret_ty)
             .ok_or_else(|| format!("missing result layout for {ret_ty}"))?;
-        let handle = self.stack_handle(ret_info.layout.size, ret_info.layout.align);
+        let handle = self.stack_handle(ret_info.layout.size, ret_info.layout.align)?;
         let buf = self.alloc_slot(ret_info.layout.size);
         self.store_to_ptr(
             &buf,

@@ -104,6 +104,13 @@ bamm_arena_id bamm_owner_storage(bamm_handle owner);
 
 // --- handles and bounds-checked access -------------------------------------
 
+// Generated code provides an 8-aligned slot of 88 + size bytes for a
+// local entry and payload. A nonzero destination places fresh data directly
+// in the destination arena. Static slots use a null scope.
+bamm_handle bamm_local_init(void *slot, size_t size, size_t align,
+                            bamm_arena_id dest, void *scope, int owning);
+void bamm_scope_end(void *scope);
+
 // Allocate a plain header in the current target.
 bamm_handle bamm_alloc(size_t size, size_t align);
 

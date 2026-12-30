@@ -3,8 +3,10 @@ use super::*;
 mod control;
 mod expr;
 mod special;
+mod storage;
 
 pub(crate) struct FnBuilder<'m, 'a> {
+    storage: storage::Storage,
     pub(crate) md: &'m mut Lowerer<'a>,
     pub(crate) b: Builder,
     pub(crate) scopes: Vec<HashMap<String, Local>>,
@@ -25,6 +27,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let b = Builder::new();
         let target_slot = None;
         FnBuilder {
+            storage: storage::Storage::default(),
             md,
             b,
             scopes: vec![HashMap::new()],
@@ -101,28 +104,6 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
 
     pub(crate) fn alloc_slot(&mut self, size: u64) -> String {
         self.b.alloc_slot(size)
-    }
-
-    pub(crate) fn stack_storage(&mut self, size: u64, align: u64) -> (String, String) {
-        let align = align.max(1);
-        let alloc_size = size.max(1);
-        let ptr = self.call_l(
-            "$monk_stack_alloc",
-            &[format!("l {alloc_size}"), format!("l {align}")],
-        );
-        let handle = self.call_handle(
-            "$bamm_handle_bind",
-            &[
-                format!("l {ptr}"),
-                format!("l {size}"),
-                format!("l {align}"),
-            ],
-        );
-        (ptr, handle)
-    }
-
-    pub(crate) fn stack_handle(&mut self, size: u64, align: u64) -> String {
-        self.stack_storage(size, align).1
     }
 
     pub(crate) fn handle_arg(&mut self, addr: &str) -> String {
@@ -642,8 +623,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         span: Span,
     ) -> Result<(), String> {
         let ty = self.binding_ty(span)?;
-        let val = self.lower_expr(value)?;
-        let val = self.coerce_to(val, &self.expr_ty(value.span)?, &ty)?;
+        let val = self.lower_typed(value, Some(&ty))?;
         if !mutable {
             self.bind_local(
                 name,
@@ -690,17 +670,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 Ok(Val::Void)
             }
             StmtKind::Expr(expr) => {
-                let val = self.lower_expr(expr)?;
-                if let Some(expected) = tail_ty {
-                    let actual = self.expr_ty(expr.span)?;
-                    if matches!(expected, Ty::Void) {
-                        return Ok(Val::Void);
-                    }
-                    if !matches!(actual, Ty::Void) && !matches!(val, Val::Void) {
-                        let converted = self.coerce_to(val, &actual, expected)?;
-                        return Ok(converted);
-                    }
-                    return Ok(val);
+                let val = self.lower_typed(expr, tail_ty)?;
+                if matches!(tail_ty, Some(Ty::Void)) {
+                    return Ok(Val::Void);
                 }
                 Ok(val)
             }
@@ -746,9 +718,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     .md
                     .field_type_offset(&base_ty, name)
                     .ok_or_else(|| format!("no field `{name}` on {base_ty}"))?;
-                let val = self.lower_expr(value)?;
-                let vt = self.expr_ty(value.span)?;
-                let val = self.coerce_to(val, &vt, &field_ty)?;
+                let val = self.lower_store_value(value, &field_ty, &handle)?;
                 self.write_to_handle(&handle, offset, &field_ty, &val)?;
                 Ok(())
             }
@@ -768,9 +738,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 let index_val = self.lower_expr(index)?;
                 let index_ty = self.expr_ty(index.span)?;
                 let index_l = self.to_size_l(index_val, &index_ty)?;
-                let val = self.lower_expr(value)?;
-                let vt = self.expr_ty(value.span)?;
-                let val = self.coerce_to(val, &vt, &elem_ty)?;
+                let val = self.lower_store_value(value, &elem_ty, slice_val.str())?;
                 let ptr = self.slice_at_pointer(&slice_val, &elem_ty, &index_l)?;
                 self.store_to_ptr(&ptr, 0, &elem_ty, &val)
             }
@@ -799,12 +767,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             .ok_or_else(|| format!("missing values field on {table_ty}"))?;
         let table_val = self.lower_expr(table_expr)?;
         let handle = self.ptr_reg(table_val.str());
-        let key_val = self.lower_expr(index)?;
-        let key_actual = self.expr_ty(index.span)?;
-        let key_val = self.coerce_to(key_val, &key_actual, &key_ty)?;
-        let val = self.lower_expr(value)?;
-        let val_actual = self.expr_ty(value.span)?;
-        let val = self.coerce_to(val, &val_actual, &val_ty)?;
+        let key_val = self.lower_store_value(index, &key_ty, &handle)?;
+        let val = self.lower_store_value(value, &val_ty, &handle)?;
         let keys = self.read_from_handle(&handle, keys_off, &keys_ty)?;
         let values = self.read_from_handle(&handle, values_off, &values_ty)?;
         let keys_ptr = match &keys {
@@ -927,6 +891,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             Some(q) => format!("{} ", q.as_str()),
             None => String::new(),
         };
+        if self.md.needs_backing(&self.ret_ty) {
+            let bytes = self.storage.bytes;
+            self.md.next_sizes.insert(symbol.to_string(), bytes);
+            let max = self.md.next_sizes.entry(type_key(&self.ret_ty)).or_default();
+            *max = (*max).max(bytes);
+        }
         let mut b = self.b;
         if let Some(slot) = self.target_slot {
             b.lines.insert(0, format!("  storel %target, {slot}"));
@@ -1011,6 +981,7 @@ impl<'a> Lowerer<'a> {
             &required,
             &mut param_defs,
         )?;
+        if fb.md.needs_backing(&ret_ty) { fb.storage.mark_results(&body); }
         let result = fb.lower_block(&body, &ret_ty)?;
         fb.emit_return(&result, &ret_ty, &mut param_defs)?;
         let header = fb.return_header_qty(&ret_ty);
@@ -1039,6 +1010,7 @@ impl<'a> Lowerer<'a> {
             &[],
             &mut param_defs,
         )?;
+        if fb.md.needs_backing(&work.ret) { fb.storage.mark_results(&work.body); }
         let result = fb.lower_block(&work.body, &work.ret)?;
         fb.emit_return(&result, &work.ret, &mut param_defs)?;
         let header = fb.return_header_qty(&work.ret);
@@ -1056,59 +1028,12 @@ impl<'a> Lowerer<'a> {
         let mut fb = FnBuilder::new(self, TypeSubst::default(), Ty::Void);
         let target = "%target".to_string();
         let param_defs = vec![format!("l {target}")];
+        fb.storage.globals = true;
         for item in items {
             let ItemKind::Let { name, value } = item.kind else {
                 continue;
             };
             let ty = fb.resolve_ty(&fb.md.global_types[&name].clone())?;
-            if let Ty::Array(len, elem) = ty.clone() {
-                let elem = fb.resolve_ty(elem.as_ref())?;
-                let elem_lay = fb.md.value_layout(&elem);
-                let elem_size = elem_lay.size.max(1);
-                let elem_align = elem_lay.align.max(1);
-                let bytes = len.saturating_mul(elem_size).max(1);
-                let backing = array_backing_sym(&name);
-                let backing_ptr = fb.ptr_reg(&backing);
-                let handle = fb.call_handle(
-                    "$bamm_handle_bind",
-                    &[
-                        format!("l {backing_ptr}"),
-                        format!("l {bytes}"),
-                        format!("l {elem_align}"),
-                    ],
-                );
-                let dst_slot = fb.alloc_slot(32);
-                let harg = fb.handle_arg(&handle);
-                fb.call_void(
-                    "$bamm_slice_all",
-                    &[
-                        harg,
-                        format!("l {elem_size}"),
-                        format!("l {dst_slot}"),
-                    ],
-                );
-                let val = fb.lower_expr(&value)?;
-                let vt = fb.expr_ty(value.span)?;
-                let val = fb.coerce_to(val, &vt, &ty)?;
-                let src_slot = match val {
-                    Val::Slice(slot) => slot,
-                    _ => return Err(format!("array `{name}` initializer did not produce an array")),
-                };
-                let dst_ptr = fb.ptr_reg(&dst_slot);
-                let src_ptr = fb.ptr_reg(&src_slot);
-                fb.call_void(
-                    "$bamm_slice_copy",
-                    &[
-                        format!("l {dst_ptr}"),
-                        format!("l {src_ptr}"),
-                        format!("l {elem_size}"),
-                    ],
-                );
-                let sym = fb.md.global_syms[&name].clone();
-                let p = fb.ptr_reg(&sym);
-                fb.store_to_ptr(&p, 0, &ty, &Val::Slice(dst_slot))?;
-                continue;
-            }
             let val = fb.lower_expr(&value)?;
             let vt = fb.expr_ty(value.span)?;
             let val = fb.coerce_to(val, &vt, &ty)?;
@@ -1120,18 +1045,22 @@ impl<'a> Lowerer<'a> {
         Ok(fb.finish_fn("$monk_init_globals", &param_defs, None))
     }
 
-    pub(crate) fn emit_wrapper(&mut self, main_symbol: &str) -> Result<String, String> {
-        let mut b = Builder::new();
-        let stack_base = b.temp();
-        b.emit(format!("{stack_base} =l copy $monk_stack_mem"));
-        let stack_sp = b.temp();
-        b.emit(format!("{stack_sp} =l copy $monk_stack_sp"));
-        b.emit(format!("storel {stack_base}, {stack_sp}"));
-        b.emit("call $bamm_init(w %argc, l %argv)");
-        let main_arena = b.temp();
-        b.emit(format!("{main_arena} =l call $bamm_main_arena()"));
-        b.emit(format!("call $monk_init_globals(l {main_arena})"));
-        b.emit(format!("call {main_symbol}(l {main_arena})"));
+    pub(crate) fn emit_wrapper(&mut self, main_symbol: &str, ret: &Ty) -> Result<String, String> {
+        let mut fb = FnBuilder::new(self, TypeSubst::default(), Ty::Void);
+        fb.b.emit("call $bamm_init(w %argc, l %argv)");
+        let main_arena = fb.main_arena_id();
+        fb.b.emit(format!("call $monk_init_globals(l {main_arena})"));
+        let mut args = Vec::new();
+        if is_slice_like(ret) {
+            args.push(format!("l {}", fb.alloc_slot(32)));
+        }
+        fb.result_args(&mut args, ret, Some(main_symbol))?;
+        args.push(format!("l {main_arena}"));
+        fb.emit_call_raw(main_symbol, &args, fb.return_header_qty(ret));
+        if let Some(scope) = &fb.storage.scope {
+            fb.b.emit(format!("call $bamm_scope_end(l {scope})"));
+        }
+        let mut b = fb.b;
         let shutdown = b.temp();
         b.emit(format!("{shutdown} =w call $bamm_shutdown()"));
         let bad = b.temp();
@@ -1179,6 +1108,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.slice_out_slot = Some(out_slot);
         } else {
             self.slice_out_slot = None;
+        }
+        if self.md.needs_backing(ret_ty) {
+            param_defs.extend(["l %backing".into(), "l %caller_scope".into(), "l %caller_dest".into()]);
         }
         for (i, name) in required.iter().enumerate() {
             let p = format!("%req{i}");
@@ -1233,6 +1165,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     ) -> Result<(), String> {
         if !self.b.open {
             return Ok(());
+        }
+        for scope in self.storage.scope.iter().chain(self.storage.outer_scopes.iter().rev()) {
+            self.b.emit(format!("call $bamm_scope_end(l {scope})"));
         }
         if matches!(ret_ty, Ty::Void) {
             self.b.ret(None);

@@ -7982,6 +7982,22 @@ impl<'a> Checker<'a> {
                     args[0].span,
                     format!("cannot escape a value with handles into subregion `{label}`"),
                 );
+            } else if var.regions.iter().any(|id| self.regions[*id].kind == RegionKind::Block) {
+                self.error(
+                    args[0].span,
+                    "cannot escape stack storage; use `new` to allocate in the subregion",
+                );
+            }
+        }
+        // A checkpoint retracts arena entries only. Independent stack
+        // values in the enclosing lexical block are still valid.
+        for scope in &mut self.scopes {
+            for var in scope.values_mut() {
+                if var.alive && (var.places.contains(&frame.id) || var.stored.contains(&frame.id)) {
+                    var.alive = false;
+                    var.dead = true;
+                    var.invalidated = true;
+                }
             }
         }
         self.subregions[frame_index].escaped = true;

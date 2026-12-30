@@ -165,8 +165,12 @@ end
         "unexpected region allocation in stack-only QBE:\n{qbe}"
     );
     assert!(
-        qbe.contains("$monk_stack_alloc"),
-        "expected stack storage allocation in stack-only QBE:\n{qbe}"
+        qbe.contains("=l alloc8 ") && qbe.contains("call $bamm_local_init("),
+        "expected native stack storage and checked entries"
+    );
+    assert!(
+        !qbe.contains("$monk_stack_") && !qbe.contains("$bamm_handle_bind"),
+        "stack values must not use a global buffer or runtime entry pool"
     );
 }
 
@@ -200,5 +204,45 @@ end
             qbe.contains("call $bamm_alloc_in"),
             "expected region allocation in QBE:\n{qbe}"
         );
+    }
+}
+
+
+#[test]
+fn constructor_writes_to_caller_backing() {
+    let text = qbe(r#"
+type point =
+  x i32
+  y i32
+end
+--@ i32 i32 point
+new-point x y =
+  (point x y)
+end
+main =
+  p := (new-point 2 3)
+  (println p.x)
+end
+"#);
+    assert!(text.contains("call $bamm_local_init(l %backing, l 8, l 4,"));
+    assert!(text.contains("=l alloc8 96"));
+    assert!(!text.contains("call $bamm_alloc"));
+}
+
+#[test]
+fn stack_views_keep_runtime_bounds_checks() {
+    for value in ["\"ab\"", "[1 2]"] {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("monk-bounds-{}-{id}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = format!("main =\n  x := {value}\n  (println x[(len x)])\nend\n");
+        fs::write(dir.join("bounds.mk"), source).unwrap();
+        let compile = Command::new(env!("CARGO_BIN_EXE_monk"))
+            .current_dir(&dir).arg("bounds.mk").output().unwrap();
+        assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+        let run = Command::new(dir.join("build/bounds")).current_dir(&dir).output().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(!run.status.success());
+        assert!(String::from_utf8_lossy(&run.stderr).contains("index out of bounds"));
     }
 }
