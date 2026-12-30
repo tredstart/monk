@@ -79,7 +79,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let value_ty = self.expr_ty(value.span)?;
         let value_val = self.lower_expr(value)?;
         let val_slot = if self.md.is_unboxed_option(&value_ty) {
-            let slot = self.alloc_slot(8);
+            let slot = self.alloc_slot(16);
             self.store_to_ptr(&slot, 0, &value_ty, &value_val)?;
             slot
         } else {
@@ -88,9 +88,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 .agg_info(&value_ty)
                 .ok_or_else(|| format!("cannot match on non-sum type {value_ty}"))?;
             let handle = self.ptr_reg(value_val.str());
+            let harg = self.handle_arg(&handle);
             let slot = self.alloc_slot(info.layout.size);
             let args = vec![
-                format!("l {handle}"),
+                harg,
                 "l 0".to_string(),
                 format!("l {slot}"),
                 format!("l {}", info.layout.size.max(1)),
@@ -151,7 +152,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
             PatternKind::Variant { name, .. } => {
                 if self.md.is_unboxed_option(ty) {
-                    let slot = self.alloc_slot(8);
+                    let slot = self.alloc_slot(16);
                     self.store_to_ptr(&slot, 0, ty, &val)?;
                     return self.lower_pattern(pattern, &slot, 0, ty, fail);
                 }
@@ -160,9 +161,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     .agg_info(ty)
                     .ok_or_else(|| format!("cannot match `.{}` on non-variant type {ty}", name))?;
                 let handle = self.ptr_reg(val.str());
+                let harg = self.handle_arg(&handle);
                 let slot = self.alloc_slot(info.layout.size);
                 let args = vec![
-                    format!("l {handle}"),
+                    harg,
                     "l 0".to_string(),
                     format!("l {slot}"),
                     format!("l {}", info.layout.size.max(1)),
@@ -215,9 +217,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                             self.b.branch(&is_none, fail, &hit);
                             self.b.start_label(&hit);
                             if let Some(field) = fields.first() {
+                                let inner = self.load_from_ptr(base, offset, &item)?;
                                 self.lower_pattern_value(
                                     field,
-                                    Val::Long(raw),
+                                    inner,
                                     &item,
                                     fail,
                                 )?;
@@ -263,11 +266,16 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                             let inner_info = self.md.agg_info(&payload_ty).ok_or_else(|| {
                                 format!("cannot match nested `.{}` on {payload_ty}", name)
                             })?;
-                            let inner_handle =
-                                self.load_raw_l(base, offset + info.payload_offset);
+                            let inner_val = self.load_from_ptr(
+                                base,
+                                offset + info.payload_offset,
+                                &payload_ty,
+                            )?;
+                            let inner_handle = self.ptr_reg(inner_val.str());
+                            let harg = self.handle_arg(&inner_handle);
                             let inner_slot = self.alloc_slot(inner_info.layout.size);
                             let args = vec![
-                                format!("l {inner_handle}"),
+                                harg,
                                 "l 0".to_string(),
                                 format!("l {inner_slot}"),
                                 format!("l {}", inner_info.layout.size.max(1)),
@@ -310,11 +318,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let handle = self.ptr_reg(value_val.str());
             let some_lbl = self.b.label("or_some");
             let none_lbl = self.b.label("or_none");
-            let is_none = self.b.temp();
-            self.b.emit(format!("{is_none} =w ceql {handle}, 0"));
+            let is_none = self.handle_is_none(&handle);
             self.b.branch(&is_none, &none_lbl, &some_lbl);
             self.b.start_label(&some_lbl);
-            let payload = Val::Long(handle);
+            let payload = Val::Handle(handle);
             if let Some(slot) = &result_slot {
                 self.store_result(slot, ty, &payload)?;
             }
@@ -439,7 +446,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             )?;
             self.store_to_ptr(&buf, info.payload_offset, err_ty, &err_val)?;
             self.write_bytes_to_handle(&handle, 0, &buf, info.layout.size);
-            Val::Long(handle)
+            Val::Handle(handle)
         };
         let ret_info = self
             .md
@@ -455,7 +462,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         )?;
         self.store_to_ptr(&buf, ret_info.payload_offset, &current_err, &wrapped)?;
         self.write_bytes_to_handle(&handle, 0, &buf, ret_info.layout.size);
-        self.emit_early_return(&Val::Long(handle))?;
+        self.emit_early_return(&Val::Handle(handle))?;
         Ok(())
     }
 
@@ -629,13 +636,16 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
             let owner_val = self.lower_expr(target)?;
             let owner = self.ptr_reg(owner_val.str());
-            self.call_void("$bamm_owner_ensure_storage", &[format!("l {owner}")]);
-            self.call_void("$bamm_using_open", &[format!("l {owner}")]);
+            let oarg = self.handle_arg(&owner);
+            self.call_void("$bamm_owner_ensure_storage", &[oarg]);
+            let oarg = self.handle_arg(&owner);
+            self.call_void("$bamm_using_open", &[oarg]);
             let prev_target_slot = self.alloc_slot(8);
             let old_target = self.target_id();
             self.b
                 .emit(format!("storel {old_target}, {prev_target_slot}"));
-            let storage = self.call_l("$bamm_owner_storage", &[format!("l {owner}")]);
+            let oarg = self.handle_arg(&owner);
+            let storage = self.call_l("$bamm_owner_storage", &[oarg]);
             let target_slot = self.ensure_target_slot();
             let target_ptr = self.ptr_reg(&target_slot);
             self.b.emit(format!("storel {storage}, {target_ptr}"));

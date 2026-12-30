@@ -110,7 +110,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             "$monk_stack_alloc",
             &[format!("l {alloc_size}"), format!("l {align}")],
         );
-        let handle = self.call_l(
+        let handle = self.call_handle(
             "$bamm_handle_bind",
             &[
                 format!("l {ptr}"),
@@ -125,14 +125,34 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.stack_storage(size, align).1
     }
 
+    pub(crate) fn handle_arg(&mut self, addr: &str) -> String {
+        let p = self.ptr_reg(addr);
+        format!(":bamm_handle {p}")
+    }
+
+    pub(crate) fn zero_handle_slot(&mut self) -> String {
+        let slot = self.alloc_slot(16);
+        self.zero_slot(&slot, 16);
+        slot
+    }
+
+    pub(crate) fn zero_handle_val(&mut self) -> Val {
+        Val::Handle(self.zero_handle_slot())
+    }
+
+    pub(crate) fn handle_is_none(&mut self, addr: &str) -> String {
+        let entry = self.load_raw_l(addr, 0);
+        let t = self.b.temp();
+        self.b.emit(format!("{t} =w ceql {entry}, 0"));
+        t
+    }
+
     pub(crate) fn make_slice_header(&mut self, handle: &str, offset: &str, len: &str) -> String {
-        let slot = self.alloc_slot(24);
-        let h = self.ptr_reg(handle);
-        let p0 = self.temp_ptr_offset(&slot, 0);
-        self.b.emit(format!("storel {h}, {p0}"));
-        let p1 = self.temp_ptr_offset(&slot, 8);
+        let slot = self.alloc_slot(32);
+        self.copy_handle_bytes(&slot, 0, handle, 0);
+        let p1 = self.temp_ptr_offset(&slot, 16);
         self.b.emit(format!("storel {offset}, {p1}"));
-        let p2 = self.temp_ptr_offset(&slot, 16);
+        let p2 = self.temp_ptr_offset(&slot, 24);
         self.b.emit(format!("storel {len}, {p2}"));
         slot
     }
@@ -175,8 +195,17 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
     }
 
+    pub(crate) fn copy_handle_bytes(&mut self, dst: &str, dst_off: u64, src: &str, src_off: u64) {
+        for i in 0..2u64 {
+            let off = i * 8;
+            let v = self.load_raw_l(src, src_off + off);
+            let p = self.temp_ptr_offset(dst, dst_off + off);
+            self.b.emit(format!("storel {v}, {p}"));
+        }
+    }
+
     pub(crate) fn copy_slice_bytes(&mut self, dst: &str, dst_off: u64, src: &str, src_off: u64) {
-        for i in 0..3u64 {
+        for i in 0..4u64 {
             let off = i * 8;
             let v = self.load_raw_l(src, src_off + off);
             let p = self.temp_ptr_offset(dst, dst_off + off);
@@ -234,6 +263,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         } else if is_slice_like(ty) {
             let p = self.temp_ptr_offset(ptr, offset);
             Ok(Val::Slice(p))
+        } else if self.md.is_runtime_handle(ty) {
+            let slot = self.alloc_slot(16);
+            self.copy_handle_bytes(&slot, 0, ptr, offset);
+            Ok(Val::Handle(slot))
         } else if matches!(ty, Ty::Void) {
             Ok(Val::Void)
         } else {
@@ -289,6 +322,15 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 _ => return Err(format!("expected slice value for {ty}")),
             }
         }
+        if self.md.is_runtime_handle(ty) {
+            match val {
+                Val::Handle(src) => {
+                    self.copy_handle_bytes(ptr, offset, src, 0);
+                    return Ok(());
+                }
+                _ => return Err(format!("expected handle value for {ty}")),
+            }
+        }
         let p = self.temp_ptr_offset(ptr, offset);
         self.b.emit(format!("storel {}, {p}", val.str()));
         Ok(())
@@ -323,13 +365,16 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.emit_call_raw(func, args, Some(QTy::L)).unwrap()
     }
 
+    pub(crate) fn call_handle(&mut self, func: &str, args: &[String]) -> String {
+        self.emit_call_raw(func, args, Some(QTy::Handle)).unwrap()
+    }
+
     pub(crate) fn if_option_handle_some<F>(&mut self, src: &Val, on_some: F) -> Result<(), String>
     where
         F: FnOnce(&mut Self, &str) -> Result<(), String>,
     {
         let handle = self.ptr_reg(src.str());
-        let is_none = self.b.temp();
-        self.b.emit(format!("{is_none} =w ceql {handle}, 0"));
+        let is_none = self.handle_is_none(&handle);
         let done = self.b.label("opt_none_done");
         let some = self.b.label("opt_some");
         self.b.branch(&is_none, &done, &some);
@@ -352,10 +397,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         F: FnOnce(&mut Self, &str) -> Result<Val, String>,
     {
         let handle = self.ptr_reg(src.str());
-        let slot = self.alloc_slot(8);
-        self.store_to_ptr(&slot, 0, ty, &Val::Long("0".to_string()))?;
-        let is_none = self.b.temp();
-        self.b.emit(format!("{is_none} =w ceql {handle}, 0"));
+        let lay = self.md.value_layout(ty);
+        let slot = self.alloc_slot(lay.size);
+        self.zero_slot(&slot, lay.size);
+        let is_none = self.handle_is_none(&handle);
         let done = self.b.label("opt_result_done");
         let some = self.b.label("opt_result_some");
         self.b.branch(&is_none, &done, &some);
@@ -414,7 +459,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 return Ok(Some(v));
             }
             if is_slice_like(&local.ty) {
-                let slot = self.alloc_slot(24);
+                let slot = self.alloc_slot(32);
                 self.copy_slice_bytes(&slot, 0, &local.slot, 0);
                 return Ok(Some(Val::Slice(slot)));
             }
@@ -427,7 +472,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 .clone()
                 .ok_or_else(|| format!("capture `{name}` used without closure environment"))?;
             if is_slice_like(&cap.ty) {
-                let slot = self.alloc_slot(24);
+                let slot = self.alloc_slot(32);
                 self.copy_slice_bytes(&slot, 0, &env, cap.offset);
                 return Ok(Some(Val::Slice(slot)));
             }
@@ -461,7 +506,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let slot = self.alloc_slot(lay.size);
         let h = self.ptr_reg(handle);
         let args = vec![
-            format!("l {h}"),
+            self.handle_arg(&h),
             format!("l {offset}"),
             format!("l {slot}"),
             format!("l {}", lay.size.max(1)),
@@ -498,7 +543,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 _ => return Err(format!("expected slice value for {ty}")),
             };
             let args = vec![
-                format!("l {h}"),
+                self.handle_arg(&h),
                 format!("l {offset}"),
                 format!("l {src}"),
                 format!("l {}", lay.size),
@@ -510,7 +555,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.store_to_ptr(&slot, 0, ty, val)?;
         let src = self.ptr_reg(&slot);
         let args = vec![
-            format!("l {h}"),
+            self.handle_arg(&h),
             format!("l {offset}"),
             format!("l {src}"),
             format!("l {}", lay.size),
@@ -529,7 +574,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let h = self.ptr_reg(handle);
         let s = self.ptr_reg(src);
         let args = vec![
-            format!("l {h}"),
+            self.handle_arg(&h),
             format!("l {offset}"),
             format!("l {s}"),
             format!("l {size}"),
@@ -798,7 +843,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 format!("l {key_ptr}"),
             ],
         );
-        let keys_len = self.load_raw_l(&keys_ptr, 16);
+        let keys_len = self.load_raw_l(&keys_ptr, 24);
         let found = self.b.temp();
         self.b.emit(format!("{found} =w csltl {idx}, {keys_len}"));
         let update = self.b.label("table_update");
@@ -817,8 +862,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.store_to_ptr(&elem_ptr, 0, &val_ty, &val)?;
         self.b.jump(&done);
         self.b.start_label(&insert);
-        let out_keys = self.alloc_slot(24);
-        let out_vals = self.alloc_slot(24);
+        let out_keys = self.alloc_slot(32);
+        let out_vals = self.alloc_slot(32);
         self.call_void(
             "$bamm_slice_append",
             &[
@@ -870,6 +915,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             None
         } else if let Some(q) = scalar_qty(ret_ty) {
             Some(q)
+        } else if self.md.is_runtime_handle(ret_ty) {
+            Some(QTy::Handle)
         } else {
             Some(QTy::L)
         }
@@ -1022,7 +1069,7 @@ impl<'a> Lowerer<'a> {
                 let bytes = len.saturating_mul(elem_size).max(1);
                 let backing = array_backing_sym(&name);
                 let backing_ptr = fb.ptr_reg(&backing);
-                let handle = fb.call_l(
+                let handle = fb.call_handle(
                     "$bamm_handle_bind",
                     &[
                         format!("l {backing_ptr}"),
@@ -1030,11 +1077,12 @@ impl<'a> Lowerer<'a> {
                         format!("l {elem_align}"),
                     ],
                 );
-                let dst_slot = fb.alloc_slot(24);
+                let dst_slot = fb.alloc_slot(32);
+                let harg = fb.handle_arg(&handle);
                 fb.call_void(
                     "$bamm_slice_all",
                     &[
-                        format!("l {handle}"),
+                        harg,
                         format!("l {elem_size}"),
                         format!("l {dst_slot}"),
                     ],
@@ -1155,6 +1203,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             )
         } else if is_slice_like(ty) {
             (format!("l {pname}"), Val::Slice(pname.clone()))
+        } else if self.md.is_runtime_handle(ty) {
+            (format!(":bamm_handle {pname}"), Val::Handle(pname.clone()))
         } else {
             (format!("l {pname}"), Val::Long(pname.clone()))
         };
@@ -1209,6 +1259,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 return Err(format!("return value type mismatch for {ret_ty}"));
             };
             self.b.ret(Some(val.str()));
+            return Ok(());
+        }
+        if self.md.is_runtime_handle(ret_ty) {
+            let addr = match result {
+                Val::Handle(s) => s.clone(),
+                _ => return Err(format!("expected handle return value for {ret_ty}")),
+            };
+            self.b.ret(Some(&addr));
             return Ok(());
         }
         self.b.ret(Some(result.str()));

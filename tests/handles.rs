@@ -1,0 +1,397 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn temp_dir(name: &str) -> PathBuf {
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "monk-handles-{}-{}-{}",
+        std::process::id(),
+        id,
+        name
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn build_and_run(name: &str, src: &str) -> String {
+    let dir = temp_dir(name);
+    fs::write(dir.join("main.mk"), src).unwrap();
+    let exe = env!("CARGO_BIN_EXE_monk");
+    let compile = Command::new(exe)
+        .current_dir(&dir)
+        .arg("main.mk")
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let output: Output = Command::new(dir.join("build/main"))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "program failed: status={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::remove_dir_all(&dir).unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn qbe(src: &str) -> String {
+    let dir = temp_dir("qbe");
+    let path = dir.join("main.mk");
+    fs::write(&path, src).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_monk"))
+        .arg("--emit-qbe")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        output.status.success(),
+        "monk --emit-qbe failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn handles_flow_through_options_results_and_formatting() {
+    let src = r#"
+type point =
+  x i32
+  y i32
+end
+
+union issue =
+  bad i32
+  empty
+end
+
+--@ i32 (option point)
+some-point n =
+  if (> n 0)
+    (.some (point n (* n 2)))
+  else
+    .none
+  end
+end
+
+--@ (option point) i32
+point-total opt =
+  match opt
+  .some p
+    (+ p.x p.y)
+  .none
+    -1
+  end
+end
+
+--@ i32 (option point)
+blank-option n =
+  if (> n 0)
+    (.some (point n (+ n 1)))
+  else
+    (new (option point))
+  end
+end
+
+--@ i32 (result i32 issue)
+checked n =
+  if (< n 0)
+    (.err (.bad n))
+  else
+    if (= n 0)
+      (.err .empty)
+    else
+      .ok (* n 3)
+    end
+  end
+end
+
+--@ (result i32 i32) (result i32 i32)
+twice r =
+  n := r or fail
+  .ok (* n 2)
+end
+
+--@ (result i32 issue) i32
+issue-code r =
+  match r
+  .ok n
+    n
+  .err .bad v
+    (+ 100 (abs v))
+  .err .empty
+    -7
+  end
+end
+
+main =
+  p1 := (some-point 3)
+  p0 := (some-point 0)
+  pblank := (blank-option 4)
+  pnone := (blank-option 0)
+  r1 := (checked 5)
+  r0 := (checked 0)
+  rneg := (checked -2)
+  ok1 := (twice (.ok 9))
+  bad1 := (twice (.err 4))
+  fallback := p0 or (point 10 20)
+  eq-ok := (and (= p1 p1) (= p0 pnone))
+  eq-diff := (not (and (= p1 p0) (= r1 r0)))
+  (println "opts {} {} {} {}"
+    (point-total p1) (point-total p0) (point-total pblank) (point-total pnone))
+  (println "eq {} {}" eq-ok eq-diff)
+  (println "results {} {} {}"
+    (issue-code r1) (issue-code r0) (issue-code rneg))
+  ok-value := match ok1
+  .ok n
+    n
+  .err e
+    e
+  end
+  bad-code := match bad1
+  .ok n
+    n
+  .err e
+    (+ 1000 e)
+  end
+  (println "or {} fail {} {}" (+ fallback.x fallback.y) ok-value bad-code)
+  bytes := (new []u8 "abcdef")
+  mid := bytes[1:5]
+  mut grow := (new [..]u8 0)
+  (append grow 'x')
+  (append grow 'y')
+  fixed := (new []u8 "cd")
+  (println "slices {} {} {} {} {}" (len mid) mid mid[0] grow fixed)
+end
+"#;
+    assert_eq!(
+        build_and_run("options", src),
+        concat!(
+            "opts 9 -1 9 -1\n",
+            "eq true true\n",
+            "results 15 -7 102\n",
+            "or 30 fail 18 1004\n",
+            "slices 4 bcde 98 xy cd\n",
+        )
+    );
+}
+
+#[test]
+fn clone_copy_transmute_escape_and_invalidate_keep_handles_intact() {
+    let src = r#"
+type point =
+  x i32
+  y i32
+end
+
+type node =
+  name []u8
+  mark i32
+  next (option node)
+end
+
+type (owning box) =
+  label []u8
+  points []point
+end
+
+--@ i32 box
+make-box n =
+  mut b := (new box)
+  using b
+    b.label = (new []u8 "box")
+    b.points = (new []point n)
+    mut i := 0
+    while (< i n)
+      b.points[i] = (point (+ i 1) (* i 10))
+      i = (+ i 1)
+    end
+  end
+  b
+end
+
+--@ []u8
+escape-bytes =
+  subregion scratch
+    temp := (new []u8 "escaped")
+    (escape temp)
+  end
+end
+
+--@ i32 box
+escape-box n =
+  subregion scratch
+    temp := (make-box n)
+    (escape temp)
+  end
+end
+
+main =
+  p := (point 1 2)
+  mut q := (clone p main)
+  q.x = 8
+  cp := (point 3 4)
+  mut cp2 := (copy cp main)
+  cp2.y = 9
+  (println "clone-copy {} {} {} {}" p.x q.x cp.x cp2.y)
+
+  xs := (new []i32 [1 2 3])
+  mut ys := (clone xs main)
+  ys[0] = 9
+  (println "slice-clone {} {}" xs[0] ys[0])
+
+  mut pts := (new []point [(point 5 6) (point 7 8)])
+  pts-clone := (clone pts main)
+  pts[0] = (point 50 60)
+  c0 := pts-clone[0]
+  c1 := pts-clone[1]
+  (println "handles-clone {} {}" c0.x c1.y)
+
+  mut a := (new node (.name (new []u8 "a") .mark 1))
+  mut b := (new node (.name (new []u8 "b") .mark 2))
+  a.next = (.some b)
+  b.next = (.some a)
+  changed-name := (new []u8 "changed")
+  region copied
+    c := (clone a copied)
+    match c.next
+    .some d
+      d.mark = 10
+      match d.next
+      .some e
+        e.mark = 9
+        b.name = changed-name
+        (println "graph {} {} {}"
+          c.name d.name (and (= e.mark 9) (= c.mark 9)))
+      .none
+        (println "graph bad")
+      end
+    .none
+      (println "graph bad")
+    end
+  end
+
+  outer := (escape-bytes)
+  eb := (escape-box 3)
+  (println "escape {} {} {}" (len outer) outer eb.label)
+  (println "escaped-box {} {}" eb.points[0].x eb.points[2].y)
+
+  fresh := (new point 11 12)
+  region moved
+    m := (transmute fresh moved)
+    (println "transmute {} {}" m.x m.y)
+  end
+
+  raw := (new []u8 "move-slice")
+  region moved-slice
+    ms := (transmute raw moved-slice)
+    (println "transmute-slice {} {}" (len ms) ms)
+  end
+
+  one := (new []u8 "gone")
+  (invalidate one)
+  two := (new node (.name (new []u8 "gone-node") .mark 0))
+  (invalidate two)
+  (println "invalidate ok")
+end
+"#;
+    assert_eq!(
+        build_and_run("movement", src),
+        concat!(
+            "clone-copy 1 8 3 9\n",
+            "slice-clone 1 9\n",
+            "handles-clone 5 8\n",
+            "graph a b true\n",
+            "escape 7 escaped box\n",
+            "escaped-box 1 20\n",
+            "transmute 11 12\n",
+            "transmute-slice 10 move-slice\n",
+            "invalidate ok\n",
+        )
+    );
+}
+
+#[test]
+fn handles_span_entry_chunks_and_reuse_after_arena_close() {
+    let src = r#"
+type cell =
+  value i32
+end
+
+main =
+  mut total := 0
+  mut i := 0
+  while (< i 1300)
+    c := (new cell i)
+    total = (+ total c.value)
+    i = (+ i 1)
+  end
+  region tmp
+    mut j := 0
+    while (< j 1100)
+      v := (new i32 (+ j 1))
+      total = (+ total v)
+      j = (+ j 1)
+    end
+  end
+  mut k := 0
+  while (< k 1200)
+    n := (new i32 1)
+    total = (+ total n)
+    k = (+ k 1)
+  end
+  (println "entries {}" total)
+end
+"#;
+    assert_eq!(
+        build_and_run("entries", src),
+        "entries 1451100\n"
+    );
+}
+
+#[test]
+fn qbe_uses_aggregate_handle_type_and_return_abi() {
+    let text = qbe(
+        r#"
+type point =
+  x i32
+  y i32
+end
+
+--@ i32 (option point)
+maybe n =
+  if (> n 0)
+    (.some (point n n))
+  else
+    .none
+  end
+end
+
+--@ []u8 []u8
+same bytes =
+  bytes
+end
+
+main =
+  p := (maybe 1) or (point 0 0)
+  xs := (new []i32 2)
+  (println "{} {} {}" (same "ok") p.x (len xs))
+end
+"#,
+    );
+    assert!(text.contains("type :bamm_handle = { l, l }"));
+    assert!(text.contains("function :bamm_handle $monk_fn_"));
+    assert!(text.contains("=:bamm_handle call $bamm_alloc_in"));
+}

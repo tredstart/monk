@@ -5,14 +5,20 @@
 #include <stdint.h>
 
 // Bolt Action Memory Model runtime, QBE-facing API.
-// All exported functions take and return scalars or pointers. No structs
-// cross the ABI by value, so QBE calls these directly with `w`/`l` values.
-// Handles and arena ids are opaque 64-bit scalars; zero is never valid.
+// Scalar and pointer values cross the ABI directly. Handles are two-word
+// aggregates `{ entry, serial }` matched by QBE's `:bamm_handle` type.
+// Arena ids are opaque 64-bit scalars; zero is never valid.
 
-typedef uint64_t bamm_handle;
+typedef struct bamm_handle_entry bamm_handle_entry;
+
+typedef struct bamm_handle {
+    bamm_handle_entry *entry;
+    uint64_t serial;
+} bamm_handle;
+
 typedef uint64_t bamm_arena_id;
 
-#define BAMM_HANDLE_NONE ((bamm_handle)0)
+#define BAMM_HANDLE_NONE ((bamm_handle){ NULL, 0 })
 #define BAMM_ARENA_NONE ((bamm_arena_id)0)
 
 // Non-owning slice: backing allocation handle, offset, length.
@@ -191,18 +197,18 @@ enum {
     BAMM_PIECE_BOOL = 6
 };
 
-// One template chunk or formatted value. Meaning of a/b/c depends on kind:
+// One template chunk or formatted value. Meaning of handle/a/b depends on kind:
 //   STATIC:   a = pointer to bytes, b = length
-//   SLICE:    a = storage handle, b = offset, c = length
+//   SLICE:    storage = backing handle, a = offset, b = length
 //   SIGNED:   a = sign-extended 64-bit value bits
 //   UNSIGNED: a = 64-bit value bits
 //   F32/F64:  a = pointer to a stack slot holding the raw value
 //   BOOL:     a = 0 or 1
 typedef struct bamm_piece {
     uint64_t kind;
+    bamm_handle storage;
     uint64_t a;
     uint64_t b;
-    uint64_t c;
 } bamm_piece;
 
 // Format pieces into a new []u8 allocated in `dest`. Slice pieces are

@@ -45,23 +45,34 @@ typedef struct bamm_arena {
     size_t used;
     size_t max_align;
     bamm_handle owner;
+    bamm_handle_entry *entries;
     struct bamm_arena *parent;
     struct bamm_arena *side;
 } bamm_arena;
 
-typedef struct bamm_handle_entry {
-    uint32_t generation;
-    uint32_t next_free;
+struct bamm_handle_entry {
+    uint64_t serial;
     uint8_t alive;
     uint8_t kind;
-    uint8_t pad[2];
+    uint8_t pad[6];
     uint64_t order;
     bamm_arena *arena;
     bamm_arena *storage;
     uint8_t *base;
     size_t size;
     size_t align;
-} bamm_handle_entry;
+    bamm_handle_entry *prev;
+    bamm_handle_entry *next;
+    bamm_handle_entry *free_next;
+};
+
+#define BAMM_ENTRY_CHUNK 1024
+
+typedef struct bamm_entry_chunk {
+    struct bamm_entry_chunk *next;
+    size_t used;
+    bamm_handle_entry entries[BAMM_ENTRY_CHUNK];
+} bamm_entry_chunk;
 
 typedef struct bamm_arena_slot {
     bamm_arena *arena;
@@ -85,10 +96,9 @@ typedef struct bamm_state {
     int initialized;
     size_t page_size;
 
-    bamm_handle_entry *handles;
-    size_t handle_cap;
-    uint32_t handle_high;
-    uint32_t handle_free_head;
+    bamm_entry_chunk *entry_chunks;
+    bamm_handle_entry *free_entries;
+    bamm_handle_entry *bound_entries;
     size_t live_handles;
     size_t live_handle_bytes;
 
@@ -164,16 +174,13 @@ static uintptr_t align_up_ptr(uintptr_t p, size_t align) {
     return (p + (align - 1)) & ~((uintptr_t)align - 1);
 }
 
-static bamm_handle handle_pack(uint32_t idx, uint32_t gen) {
-    return ((bamm_handle)gen << 32) | (bamm_handle)idx;
+static int handle_none(bamm_handle h) {
+    return h.entry == NULL;
 }
 
-static uint32_t handle_index(bamm_handle h) {
-    return (uint32_t)(h & UINT64_C(0xffffffff));
-}
-
-static uint32_t handle_generation(bamm_handle h) {
-    return (uint32_t)(h >> 32);
+static bamm_handle handle_make(bamm_handle_entry *e) {
+    bamm_handle h = { e, e->serial };
+    return h;
 }
 
 static bamm_arena_id arena_pack(uint32_t idx, uint32_t gen) {
@@ -278,13 +285,9 @@ static void arena_grow(bamm_arena *a, size_t needed) {
     uint8_t *old_base = a->base;
     size_t old_reserve = a->reserve;
     size_t old_committed = a->committed;
-    uint32_t high = g.handle_high;
-    for (uint32_t i = 1; i < high; i++) {
-        bamm_handle_entry *e = &g.handles[i];
-        if (e->alive && e->arena == a) {
-            size_t off = (size_t)((uintptr_t)e->base - (uintptr_t)old_base);
-            e->base = new_base + off;
-        }
+    for (bamm_handle_entry *e = a->entries; e; e = e->next) {
+        size_t off = (size_t)((uintptr_t)e->base - (uintptr_t)old_base);
+        e->base = new_base + off;
     }
     BAMM_ASSERT(g.live_arena_bytes >= old_reserve,
                 "arena reservation accounting underflow");
@@ -320,66 +323,89 @@ static uint8_t *arena_bump(bamm_arena *a, size_t size, size_t align) {
     }
 }
 
-// --- handle table -----------------------------------------------------------
+// --- handle entries ---------------------------------------------------------
 
-static void handle_table_grow(void) {
-    size_t new_cap = g.handle_cap ? g.handle_cap * 2 : 1024;
-    size_t old_bytes = checked_mul(g.handle_cap, sizeof(bamm_handle_entry));
-    size_t new_bytes = checked_mul(new_cap, sizeof(bamm_handle_entry));
-    bamm_handle_entry *tab = sys_alloc(new_bytes);
-    if (g.handles) {
-        memcpy(tab, g.handles, checked_mul(g.handle_high, sizeof(bamm_handle_entry)));
-        sys_free(g.handles, old_bytes);
-    }
-    g.handles = tab;
-    g.handle_cap = new_cap;
-}
-
-static bamm_handle_entry *handle_new_slot(uint32_t *out_idx) {
-    uint32_t idx;
+static bamm_handle_entry *entry_new(void) {
     bamm_handle_entry *e;
-    if (g.handle_free_head != 0) {
-        idx = g.handle_free_head;
-        e = &g.handles[idx];
-        g.handle_free_head = e->next_free;
-        uint32_t gen = e->generation;
-        if (gen == 0) gen = 1;
-        memset(e, 0, sizeof *e);
-        e->generation = gen;
+    uint64_t serial = 1;
+    if (g.free_entries) {
+        e = g.free_entries;
+        g.free_entries = e->free_next;
+        serial = e->serial ? e->serial : 1;
     } else {
-        if (g.handle_high >= g.handle_cap) handle_table_grow();
-        idx = g.handle_high++;
-        e = &g.handles[idx];
-        memset(e, 0, sizeof *e);
-        e->generation = 1;
+        bamm_entry_chunk *chunk = g.entry_chunks;
+        if (!chunk || chunk->used == BAMM_ENTRY_CHUNK) {
+            chunk = sys_alloc(sizeof *chunk);
+            memset(chunk, 0, sizeof *chunk);
+            chunk->next = g.entry_chunks;
+            g.entry_chunks = chunk;
+        }
+        e = &chunk->entries[chunk->used++];
     }
+    memset(e, 0, sizeof *e);
+    e->serial = serial;
     e->alive = 1;
-    *out_idx = idx;
     return e;
 }
 
-static void handle_release_index(uint32_t idx) {
-    bamm_handle_entry *e = &g.handles[idx];
-    BAMM_ASSERT(e->alive, "releasing non-live handle slot");
+static void entry_link_arena(bamm_handle_entry *e, bamm_arena *a) {
+    e->arena = a;
+    e->prev = NULL;
+    e->next = a->entries;
+    if (a->entries) a->entries->prev = e;
+    a->entries = e;
+}
+
+static void entry_link_bound(bamm_handle_entry *e) {
+    e->arena = NULL;
+    e->prev = NULL;
+    e->next = g.bound_entries;
+    if (g.bound_entries) g.bound_entries->prev = e;
+    g.bound_entries = e;
+}
+
+static void entry_unlink(bamm_handle_entry *e) {
+    if (e->prev) {
+        e->prev->next = e->next;
+    } else if (e->arena) {
+        e->arena->entries = e->next;
+    } else {
+        g.bound_entries = e->next;
+    }
+    if (e->next) e->next->prev = e->prev;
+}
+
+static void entry_free(bamm_handle_entry *e) {
+    BAMM_ASSERT(e->alive, "releasing non-live handle entry");
+    entry_unlink(e);
     size_t size = e->size;
-    uint32_t gen = e->generation + 1;
-    if (gen == 0) gen = 1;
+    uint64_t serial = e->serial + 1;
+    if (serial == 0) serial = 1;
     memset(e, 0, sizeof *e);
-    e->generation = gen;
-    e->next_free = g.handle_free_head;
-    g.handle_free_head = idx;
+    e->serial = serial;
+    e->free_next = g.free_entries;
+    g.free_entries = e;
     BAMM_ASSERT(g.live_handles > 0 && g.live_handle_bytes >= size,
                 "handle accounting underflow");
     g.live_handles--;
     g.live_handle_bytes -= size;
 }
 
+static void entry_chunks_free(void) {
+    bamm_entry_chunk *chunk = g.entry_chunks;
+    while (chunk) {
+        bamm_entry_chunk *next = chunk->next;
+        sys_free(chunk, sizeof *chunk);
+        chunk = next;
+    }
+    g.entry_chunks = NULL;
+    g.free_entries = NULL;
+    g.bound_entries = NULL;
+}
+
 static bamm_handle_entry *entry_of(bamm_handle h) {
-    uint32_t idx = handle_index(h);
-    uint32_t gen = handle_generation(h);
-    if (idx == 0 || idx >= g.handle_high || gen == 0) return NULL;
-    bamm_handle_entry *e = &g.handles[idx];
-    if (!e->alive || e->generation != gen) return NULL;
+    bamm_handle_entry *e = h.entry;
+    if (!e || !e->alive || e->serial != h.serial) return NULL;
     return e;
 }
 
@@ -535,17 +561,16 @@ static bamm_arena *current_target(void) {
 
 static void arena_destroy(bamm_arena *a);
 
-static void invalidate_entry_index(uint32_t idx) {
-    bamm_handle_entry *e = &g.handles[idx];
-    if (!e->alive) return;
+static void invalidate_entry(bamm_handle_entry *e) {
+    if (!e || !e->alive) return;
     bamm_arena *storage = e->storage;
     if (storage) {
         BAMM_ASSERT(storage->kind == BAMM_ARENA_STORAGE,
                     "tied arena is not storage");
         storage->owner = BAMM_HANDLE_NONE;
+        e->storage = NULL;
     }
-    e->storage = NULL;
-    handle_release_index(idx);
+    entry_free(e);
     if (storage) arena_destroy(storage);
 }
 
@@ -559,11 +584,7 @@ static void arena_destroy(bamm_arena *a) {
         side->parent = NULL;
         arena_destroy(side);
     }
-    uint32_t high = g.handle_high;
-    for (uint32_t i = 1; i < high; i++) {
-        if (g.handles[i].alive && g.handles[i].arena == a)
-            invalidate_entry_index(i);
-    }
+    while (a->entries) invalidate_entry(a->entries);
     BAMM_ASSERT(g.live_arena_bytes >= a->reserve,
                 "arena reservation accounting underflow");
     BAMM_ASSERT(g.live_committed_bytes >= a->committed,
@@ -591,19 +612,17 @@ static bamm_handle alloc_entry_in(bamm_arena *a, size_t size, size_t align,
     if (!a || a->destroying) bamm_panic("allocation in dead arena");
     align = check_align(align);
     uint8_t *base = arena_bump(a, size, align);
-    uint32_t idx;
-    bamm_handle_entry *e = handle_new_slot(&idx);
-    e->alive = 1;
+    bamm_handle_entry *e = entry_new();
     e->kind = (uint8_t)kind;
     e->order = ++g.next_order;
-    e->arena = a;
     e->storage = NULL;
     e->base = base;
     e->size = size;
     e->align = align;
+    entry_link_arena(e, a);
     g.live_handles++;
     g.live_handle_bytes += size;
-    return handle_pack(idx, e->generation);
+    return handle_make(e);
 }
 
 static void attach_storage(bamm_handle h, bamm_arena *storage) {
@@ -621,12 +640,12 @@ static bamm_handle alloc_owner_in(bamm_arena *dest, size_t size, size_t align,
 }
 
 static void invalidate_handles_after(bamm_arena *a, uint64_t order,
-                                     uint32_t skip_idx) {
-    uint32_t high = g.handle_high;
-    for (uint32_t i = 1; i < high; i++) {
-        bamm_handle_entry *e = &g.handles[i];
-        if (e->alive && e->arena == a && e->order > order && i != skip_idx)
-            invalidate_entry_index(i);
+                                     bamm_handle_entry *skip) {
+    bamm_handle_entry *e = a->entries;
+    while (e) {
+        bamm_handle_entry *next = e->next;
+        if (e != skip && e->order > order) invalidate_entry(e);
+        e = next;
     }
 }
 
@@ -650,11 +669,6 @@ void bamm_init(int argc, char **argv) {
     if ((g.page_size & (g.page_size - 1)) != 0)
         bamm_panic("page size is not a power of two");
 
-    g.handle_cap = 1024;
-    g.handles = sys_alloc(g.handle_cap * sizeof(bamm_handle_entry));
-    g.handle_high = 1;
-    g.handle_free_head = 0;
-
     g.arena_cap = 32;
     g.arena_slots = sys_alloc(g.arena_cap * sizeof(bamm_arena_slot));
     g.arena_high = 1;
@@ -670,7 +684,7 @@ static size_t count_orphan_storages(void) {
     for (uint32_t i = 1; i < g.arena_high; i++) {
         if (!g.arena_slots[i].alive) continue;
         bamm_arena *a = g.arena_slots[i].arena;
-        if (a && a->kind == BAMM_ARENA_STORAGE && a->owner == BAMM_HANDLE_NONE)
+        if (a && a->kind == BAMM_ARENA_STORAGE && handle_none(a->owner))
             n++;
     }
     return n;
@@ -701,7 +715,7 @@ int bamm_leak_check(bamm_stats *out) {
         bamm_arena *a = g.arena_slots[i].arena;
         if (!a) continue;
         if (a->kind == BAMM_ARENA_NAMED) leak = 1;
-        if (a->kind == BAMM_ARENA_STORAGE && a->owner == BAMM_HANDLE_NONE)
+        if (a->kind == BAMM_ARENA_STORAGE && handle_none(a->owner))
             leak = 1;
     }
     return leak ? 0 : 1;
@@ -719,15 +733,13 @@ const char *bamm_get_argv(int index) {
 int bamm_shutdown(void) {
     require_init();
     int clean = bamm_leak_check(NULL);
-    for (uint32_t i = 1; i < g.handle_high; i++) {
-        if (!g.handles[i].alive || g.handles[i].kind != BAMM_KIND_BOUND)
-            continue;
-        bamm_arena *storage = g.handles[i].storage;
+    for (bamm_handle_entry *e = g.bound_entries; e; e = e->next) {
+        bamm_arena *storage = e->storage;
         if (storage) {
             BAMM_ASSERT(storage->kind == BAMM_ARENA_STORAGE,
                         "tied arena is not storage");
             storage->owner = BAMM_HANDLE_NONE;
-            g.handles[i].storage = NULL;
+            e->storage = NULL;
         }
     }
     for (uint32_t i = 1; i < g.arena_high; i++) {
@@ -735,10 +747,7 @@ int bamm_shutdown(void) {
         bamm_arena *a = g.arena_slots[i].arena;
         if (a) arena_destroy(a);
     }
-    for (uint32_t i = 1; i < g.handle_high; i++) {
-        if (g.handles[i].alive && g.handles[i].kind == BAMM_KIND_BOUND)
-            handle_release_index(i);
-    }
+    while (g.bound_entries) entry_free(g.bound_entries);
     if (g.contexts)
         sys_free(g.contexts, checked_mul(g.context_cap, sizeof(bamm_context)));
     BAMM_ASSERT(g.live_handles == 0, "handles left after shutdown");
@@ -750,9 +759,7 @@ int bamm_shutdown(void) {
                 "arena reservations left after shutdown");
     BAMM_ASSERT(g.live_committed_bytes == 0,
                 "committed pages left after shutdown");
-    if (g.handles)
-        sys_free(g.handles,
-                 checked_mul(g.handle_cap, sizeof(bamm_handle_entry)));
+    entry_chunks_free();
     if (g.arena_slots)
         sys_free(g.arena_slots,
                  checked_mul(g.arena_cap, sizeof(bamm_arena_slot)));
@@ -830,7 +837,7 @@ void bamm_subarena_close(bamm_arena_id id) {
     if (!top || top->kind != BAMM_CTX_SUBARENA || top->arena->id != id)
         bamm_panic("subarena_close: not the active subarena");
     bamm_arena *a = top->arena;
-    invalidate_handles_after(a, top->ckpt_order, 0);
+    invalidate_handles_after(a, top->ckpt_order, NULL);
     arena_rewind(a, top->ckpt_used);
     context_pop();
 }
@@ -895,19 +902,16 @@ bamm_handle bamm_handle_bind(void *ptr, size_t size, size_t align) {
     require_init();
     if (!ptr) bamm_panic("handle_bind: null pointer");
     align = check_align(align);
-    uint32_t idx;
-    bamm_handle_entry *e = handle_new_slot(&idx);
-    e->alive = 1;
+    bamm_handle_entry *e = entry_new();
     e->kind = BAMM_KIND_BOUND;
     e->order = ++g.next_order;
-    e->arena = NULL;
-    e->storage = NULL;
     e->base = ptr;
     e->size = size;
     e->align = align;
+    entry_link_bound(e);
     g.live_handles++;
     g.live_handle_bytes += size;
-    return handle_pack(idx, e->generation);
+    return handle_make(e);
 }
 
 void bamm_handle_release(bamm_handle h) {
@@ -922,7 +926,7 @@ void bamm_handle_release(bamm_handle h) {
         storage->owner = BAMM_HANDLE_NONE;
         e->storage = NULL;
     }
-    handle_release_index(handle_index(h));
+    entry_free(e);
     if (storage) arena_destroy(storage);
 }
 
@@ -999,7 +1003,6 @@ bamm_handle bamm_transmute(bamm_handle src, bamm_arena_id dest) {
     size_t align = se->align;
     int kind = se->kind == BAMM_KIND_BOUND ? BAMM_KIND_RAW : se->kind;
     bamm_arena *storage = se->storage;
-    uint32_t old_idx = handle_index(src);
     bamm_handle out = alloc_entry_in(a, size, align, kind);
     bamm_handle_entry *oe = entry_required(out, "transmute");
     if (size != 0) {
@@ -1008,9 +1011,9 @@ bamm_handle bamm_transmute(bamm_handle src, bamm_arena_id dest) {
     }
     oe->storage = storage;
     if (storage) storage->owner = out;
-    bamm_handle_entry *old = &g.handles[old_idx];
-    old->storage = NULL;
-    handle_release_index(old_idx);
+    se = entry_required(src, "transmute");
+    se->storage = NULL;
+    entry_free(se);
     return out;
 }
 
@@ -1053,19 +1056,24 @@ typedef struct bamm_clone_map {
 } bamm_clone_map;
 
 static size_t clone_map_hash(bamm_handle h) {
-    uint64_t x = h;
+    uint64_t x = (uint64_t)(uintptr_t)h.entry;
+    x ^= h.serial + UINT64_C(0x9e3779b97f4a7c15) + (x << 6) + (x >> 2);
     x ^= x >> 33;
     x *= UINT64_C(0xff51afd7ed558ccd);
     x ^= x >> 33;
     return (size_t)x;
 }
 
+static int handle_same(bamm_handle a, bamm_handle b) {
+    return a.entry == b.entry && a.serial == b.serial;
+}
+
 static size_t clone_map_slot(const bamm_clone_entry *entries, size_t cap,
                              bamm_handle old_handle) {
     size_t mask = cap - 1;
     size_t i = clone_map_hash(old_handle) & mask;
-    while (entries[i].old_handle != 0 &&
-           entries[i].old_handle != old_handle)
+    while (!handle_none(entries[i].old_handle) &&
+           !handle_same(entries[i].old_handle, old_handle))
         i = (i + 1) & mask;
     return i;
 }
@@ -1078,7 +1086,7 @@ static void clone_map_grow(bamm_clone_map *m) {
     if (m->entries) {
         for (size_t i = 0; i < m->cap; i++) {
             bamm_handle old_handle = m->entries[i].old_handle;
-            if (old_handle == 0) continue;
+            if (handle_none(old_handle)) continue;
             size_t slot = clone_map_slot(entries, new_cap, old_handle);
             entries[slot] = m->entries[i];
         }
@@ -1098,9 +1106,9 @@ void *bamm_clone_map_new(void) {
 bamm_handle bamm_clone_map_get(const void *ptr, bamm_handle old_handle) {
     require_init();
     const bamm_clone_map *m = ptr;
-    if (!m || old_handle == 0 || m->cap == 0) return BAMM_HANDLE_NONE;
+    if (!m || handle_none(old_handle) || m->cap == 0) return BAMM_HANDLE_NONE;
     size_t slot = clone_map_slot(m->entries, m->cap, old_handle);
-    if (m->entries[slot].old_handle == 0) return BAMM_HANDLE_NONE;
+    if (handle_none(m->entries[slot].old_handle)) return BAMM_HANDLE_NONE;
     return m->entries[slot].new_handle;
 }
 
@@ -1109,11 +1117,11 @@ void bamm_clone_map_put(void *ptr, bamm_handle old_handle,
     require_init();
     bamm_clone_map *m = ptr;
     if (!m) bamm_panic("clone_map_put: null map");
-    if (old_handle == 0) return;
+    if (handle_none(old_handle)) return;
     if (m->cap == 0 || checked_mul(m->len + 1, 4) > m->cap * 3)
         clone_map_grow(m);
     size_t slot = clone_map_slot(m->entries, m->cap, old_handle);
-    if (m->entries[slot].old_handle == 0) {
+    if (handle_none(m->entries[slot].old_handle)) {
         m->entries[slot].old_handle = old_handle;
         m->len++;
     }
@@ -1134,9 +1142,9 @@ void bamm_clone_map_invalidate_sources(void *ptr) {
     if (m->entries) {
         for (size_t i = 0; i < m->cap; i++) {
             bamm_handle old_handle = m->entries[i].old_handle;
-            if (old_handle == 0) continue;
-            if (!entry_of(old_handle)) continue;
-            invalidate_entry_index(handle_index(old_handle));
+            if (handle_none(old_handle)) continue;
+            bamm_handle_entry *e = entry_of(old_handle);
+            if (e) invalidate_entry(e);
         }
         sys_free(m->entries, checked_mul(m->cap, sizeof *m->entries));
     }
@@ -1146,9 +1154,7 @@ void bamm_clone_map_invalidate_sources(void *ptr) {
 void bamm_invalidate(bamm_handle h) {
     require_init();
     bamm_handle_entry *e = entry_required(h, "invalidate");
-    uint32_t idx = handle_index(h);
-    BAMM_ASSERT(e == &g.handles[idx], "handle index mismatch");
-    invalidate_entry_index(idx);
+    invalidate_entry(e);
 }
 
 bamm_handle bamm_escape(bamm_handle value) {
@@ -1169,12 +1175,11 @@ bamm_handle bamm_escape(bamm_handle value) {
     int kind = se->kind;
     size_t old_off = (size_t)((uintptr_t)se->base - (uintptr_t)sub->base);
     bamm_arena *storage = se->storage;
-    uint32_t old_idx = handle_index(value);
     size_t ckpt_used = top->ckpt_used;
     size_t old_used = sub->used;
     BAMM_ASSERT(old_off <= old_used && size <= old_used - old_off,
                 "escaped value outside subarena range");
-    invalidate_handles_after(sub, top->ckpt_order, old_idx);
+    invalidate_handles_after(sub, top->ckpt_order, se);
 
     // Rewind to the checkpoint before placing the escaped header. The
     // destination fits inside the old used range, so no growth/syscall.
@@ -1184,13 +1189,14 @@ bamm_handle bamm_escape(bamm_handle value) {
     size_t dest_off = (size_t)((uintptr_t)oe->base - (uintptr_t)sub->base);
     if (dest_off > ckpt_used)
         memset(sub->base + ckpt_used, 0, dest_off - ckpt_used);
-    move_bytes(oe->base, sub->base + old_off, size);
+    move_bytes(sub->base + dest_off, sub->base + old_off, size);
     if (sub->used < old_used)
         memset(sub->base + sub->used, 0, old_used - sub->used);
     oe->storage = storage;
     if (storage) storage->owner = out;
-    g.handles[old_idx].storage = NULL;
-    invalidate_entry_index(old_idx);
+    se = entry_required(value, "escape");
+    se->storage = NULL;
+    entry_free(se);
     context_pop();
     return out;
 }
@@ -1367,9 +1373,9 @@ static int format_piece_text(const bamm_piece *p, char *buf, size_t cap) {
     }
     case BAMM_PIECE_SLICE: {
         bamm_slice s;
-        s.storage = (bamm_handle)p->a;
-        s.offset = (size_t)p->b;
-        s.len = (size_t)p->c;
+        s.storage = p->storage;
+        s.offset = (size_t)p->a;
+        s.len = (size_t)p->b;
         slice_validate(&s, 1, "format");
         if (s.len > (size_t)INT32_MAX) bamm_panic("format: piece too long");
         if (buf) {

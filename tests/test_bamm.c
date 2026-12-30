@@ -11,6 +11,14 @@
 
 static int failures = 0;
 
+static int same_handle(bamm_handle a, bamm_handle b) {
+    return a.entry == b.entry && a.serial == b.serial;
+}
+
+static int is_none(bamm_handle h) {
+    return h.entry == NULL && h.serial == 0;
+}
+
 #define CHECK(cond)                                                            \
     do {                                                                       \
         if (!(cond)) {                                                         \
@@ -43,6 +51,14 @@ static void trap_dead_handle(void) {
 static void trap_bounds(void) {
     bamm_handle h = bamm_alloc(16, 8);
     (void)bamm_handle_at(h, 15, 2);
+}
+
+static void trap_stale_serial(void) {
+    bamm_handle old = bamm_alloc(8, 8);
+    bamm_invalidate(old);
+    bamm_handle fresh = bamm_alloc(8, 8);
+    (void)fresh;
+    (void)bamm_handle_size(old);
 }
 
 static void trap_copy_owning(void) {
@@ -214,10 +230,10 @@ static void test_growth(void) {
 }
 
 static void test_handles(void) {
-    CHECK(BAMM_HANDLE_NONE == 0);
+    CHECK(is_none(BAMM_HANDLE_NONE));
     CHECK(!bamm_handle_is_alive(BAMM_HANDLE_NONE));
     bamm_handle h = bamm_alloc(16, 8);
-    CHECK(h != BAMM_HANDLE_NONE);
+    CHECK(!is_none(h));
     CHECK(bamm_handle_is_alive(h));
     CHECK(bamm_handle_size(h) == 16);
     uint8_t *p = bamm_handle_at(h, 0, 16);
@@ -232,12 +248,78 @@ static void test_handles(void) {
     CHECK(!bamm_handle_is_alive(h));
 
     bamm_handle z = bamm_alloc(0, 1);
-    CHECK(z != BAMM_HANDLE_NONE);
+    CHECK(!is_none(z));
     CHECK(bamm_handle_is_alive(z));
     CHECK(bamm_handle_size(z) == 0);
     CHECK(bamm_handle_at(z, 0, 0) != NULL);
     bamm_invalidate(z);
     check_clean("handles");
+}
+
+static void test_entry_chunks(void) {
+    enum { COUNT = 1500 };
+    bamm_handle handles[COUNT];
+    for (int i = 0; i < COUNT; i++) {
+        handles[i] = bamm_alloc(8, 8);
+        uint64_t v = (uint64_t)i * 3 + 1;
+        bamm_handle_write(handles[i], 0, &v, sizeof v);
+    }
+    bamm_stats st;
+    bamm_stats_get(&st);
+    CHECK(st.live_handles == COUNT);
+    CHECK(st.live_bytes == COUNT * 8);
+    for (int i = 0; i < COUNT; i++) {
+        CHECK(bamm_handle_is_alive(handles[i]));
+        uint64_t v = 0;
+        bamm_handle_read(handles[i], 0, &v, sizeof v);
+        CHECK(v == (uint64_t)i * 3 + 1);
+    }
+    bamm_handle old = handles[COUNT - 1];
+    for (int i = 0; i < COUNT; i += 2) bamm_invalidate(handles[i]);
+    bamm_stats_get(&st);
+    CHECK(st.live_handles == COUNT / 2);
+    CHECK(st.live_bytes == (COUNT / 2) * 8);
+    bamm_handle fresh[COUNT / 2];
+    for (int i = 0; i < COUNT / 2; i++) {
+        fresh[i] = bamm_alloc(4, 4);
+        CHECK(!same_handle(fresh[i], handles[i * 2]));
+        CHECK(!bamm_handle_is_alive(handles[i * 2]));
+    }
+    CHECK(!same_handle(old, fresh[COUNT / 2 - 1]));
+    for (int i = 0; i < COUNT / 2; i++) bamm_invalidate(fresh[i]);
+    for (int i = 1; i < COUNT; i += 2) bamm_invalidate(handles[i]);
+    check_clean("entry_chunks");
+}
+
+static void test_arena_entries(void) {
+    enum { COUNT = 1200 };
+    bamm_arena_id a = bamm_arena_open("many-entries");
+    bamm_handle handles[COUNT];
+    for (int i = 0; i < COUNT; i++) {
+        handles[i] = bamm_alloc(16, 8);
+        uint64_t v = (uint64_t)i;
+        bamm_handle_write(handles[i], 0, &v, sizeof v);
+    }
+    bamm_stats st;
+    bamm_stats_get(&st);
+    CHECK(st.live_handles == COUNT);
+    CHECK(st.live_bytes == COUNT * 16);
+    CHECK(st.live_arenas == 2);
+    bamm_arena_close(a);
+    bamm_stats_get(&st);
+    CHECK(st.live_handles == 0);
+    CHECK(st.live_bytes == 0);
+    CHECK(st.live_arenas == 1);
+    for (int i = 0; i < COUNT; i++) CHECK(!bamm_handle_is_alive(handles[i]));
+    bamm_handle reused[COUNT];
+    for (int i = 0; i < COUNT; i++) {
+        reused[i] = bamm_alloc(16, 8);
+        CHECK(!same_handle(reused[i], handles[i]));
+        CHECK(!bamm_handle_is_alive(handles[i]));
+        CHECK(bamm_handle_is_alive(reused[i]));
+    }
+    for (int i = 0; i < COUNT; i++) bamm_invalidate(reused[i]);
+    check_clean("arena_entries");
 }
 
 static void test_escape_retract(void) {
@@ -444,7 +526,7 @@ static void test_subarena_and_escape(void) {
 
 static void test_owning_storage(void) {
     bamm_handle owner = bamm_alloc_owner(16, 8);
-    CHECK(owner != BAMM_HANDLE_NONE);
+    CHECK(!is_none(owner));
     bamm_arena_id storage = bamm_owner_storage(owner);
     CHECK(storage != BAMM_ARENA_NONE);
     bamm_using_open(owner);
@@ -548,7 +630,7 @@ static void test_movement(void) {
     bamm_handle_write(s, 0, &sv, sizeof sv);
     bamm_arena_id cdest = bamm_arena_open("clone-dest");
     bamm_handle sc = bamm_clone(s, cdest);
-    CHECK(sc != s);
+    CHECK(!same_handle(sc, s));
     CHECK(bamm_handle_is_alive(s));
     CHECK(bamm_handle_is_alive(sc));
     uint64_t cv = 0;
@@ -615,17 +697,17 @@ static void test_movement(void) {
 
 static void test_clone_map(void) {
     void *map = bamm_clone_map_new();
-    CHECK(bamm_clone_map_get(map, 0) == BAMM_HANDLE_NONE);
+    CHECK(is_none(bamm_clone_map_get(map, BAMM_HANDLE_NONE)));
     bamm_handle old1 = bamm_alloc(8, 8);
     bamm_handle old2 = bamm_alloc(8, 8);
     bamm_handle new1 = bamm_alloc(8, 8);
     bamm_handle new2 = bamm_alloc(8, 8);
-    CHECK(bamm_clone_map_get(map, old1) == BAMM_HANDLE_NONE);
+    CHECK(is_none(bamm_clone_map_get(map, old1)));
     bamm_clone_map_put(map, old1, new1);
     bamm_clone_map_put(map, old2, new2);
     bamm_clone_map_put(map, old1, new1);
-    CHECK(bamm_clone_map_get(map, old1) == new1);
-    CHECK(bamm_clone_map_get(map, old2) == new2);
+    CHECK(same_handle(bamm_clone_map_get(map, old1), new1));
+    CHECK(same_handle(bamm_clone_map_get(map, old2), new2));
     bamm_clone_map_free(map);
     bamm_invalidate(old1);
     bamm_invalidate(old2);
@@ -721,7 +803,7 @@ static void test_slice_append(void) {
     bamm_slice six;
     bamm_slice_append(&s, &next, sizeof next, 4, &six);
     CHECK(bamm_slice_len(&six) == 6);
-    CHECK(six.storage != arr);
+    CHECK(!same_handle(six.storage, arr));
     for (int i = 0; i < 6; i++) {
         int32_t *v = bamm_slice_at(&six, sizeof(int32_t), (size_t)i);
         CHECK(v && *v == i + 1);
@@ -731,7 +813,7 @@ static void test_slice_append(void) {
     bamm_slice seven;
     bamm_slice_append(&six, &seven_val, sizeof seven_val, 4, &seven);
     CHECK(bamm_slice_len(&seven) == 7);
-    CHECK(seven.storage == six.storage);
+    CHECK(same_handle(seven.storage, six.storage));
     int32_t *last = bamm_slice_at(&seven, sizeof(int32_t), 6);
     CHECK(last && *last == 7);
 
@@ -741,7 +823,7 @@ static void test_slice_append(void) {
     bamm_slice moved;
     bamm_slice_append(&mid, &extra, sizeof extra, 4, &moved);
     CHECK(bamm_slice_len(&moved) == 3);
-    CHECK(moved.storage != seven.storage);
+    CHECK(!same_handle(moved.storage, seven.storage));
     CHECK(moved.offset == 0);
     CHECK(*(int32_t *)bamm_slice_at(&moved, sizeof(int32_t), 0) == 3);
     CHECK(*(int32_t *)bamm_slice_at(&moved, sizeof(int32_t), 1) == 4);
@@ -829,7 +911,7 @@ static void test_table_find(void) {
 static void test_bound_handles(void) {
     int32_t buf[4] = {1, 2, 3, 4};
     bamm_handle h = bamm_handle_bind(buf, sizeof buf, 4);
-    CHECK(h != BAMM_HANDLE_NONE);
+    CHECK(!is_none(h));
     CHECK(bamm_handle_is_alive(h));
     CHECK(bamm_handle_size(h) == sizeof buf);
     int32_t got = 0;
@@ -865,13 +947,13 @@ static void test_bound_handles(void) {
     CHECK(!bamm_handle_is_alive(h));
 
     bamm_handle h2 = bamm_handle_bind(buf, sizeof buf, 4);
-    CHECK(h2 != h);
+    CHECK(!same_handle(h2, h));
     CHECK(bamm_handle_is_alive(h2));
     bamm_handle_release(h2);
     CHECK(!bamm_handle_is_alive(h2));
 
     bamm_handle h3 = bamm_handle_bind(buf, sizeof buf, 4);
-    CHECK(h3 != h2);
+    CHECK(!same_handle(h3, h2));
     bamm_arena_id ta = bamm_arena_open("bound-transmute");
     bamm_handle moved = bamm_transmute(h3, ta);
     CHECK(!bamm_handle_is_alive(h3));
@@ -920,10 +1002,11 @@ static void trap_format_dead_slice(void) {
     bamm_slice_all(storage, 1, &sl);
     bamm_invalidate(storage);
     bamm_piece pieces[1];
+    memset(pieces, 0, sizeof pieces);
     pieces[0].kind = BAMM_PIECE_SLICE;
-    pieces[0].a = sl.storage;
-    pieces[0].b = sl.offset;
-    pieces[0].c = sl.len;
+    pieces[0].storage = sl.storage;
+    pieces[0].a = sl.offset;
+    pieces[0].b = sl.len;
     bamm_slice out;
     bamm_format(bamm_main_arena(), pieces, 1, &out);
 }
@@ -937,38 +1020,32 @@ static void test_builtin_format(void) {
     float f = 1.5f;
     double d = 2.25;
     bamm_piece pieces[8];
+    memset(pieces, 0, sizeof pieces);
     pieces[0].kind = BAMM_PIECE_STATIC;
     pieces[0].a = (uint64_t)(uintptr_t)"a";
     pieces[0].b = 1;
-    pieces[0].c = 0;
     pieces[1].kind = BAMM_PIECE_SIGNED;
     pieces[1].a = (uint64_t)(int64_t)-7;
     pieces[1].b = 0;
-    pieces[1].c = 0;
     pieces[2].kind = BAMM_PIECE_UNSIGNED;
     pieces[2].a = UINT64_C(18446744073709551615);
     pieces[2].b = 0;
-    pieces[2].c = 0;
     pieces[3].kind = BAMM_PIECE_SLICE;
-    pieces[3].a = sl.storage;
-    pieces[3].b = (uint64_t)sl.offset;
-    pieces[3].c = (uint64_t)sl.len;
+    pieces[3].storage = sl.storage;
+    pieces[3].a = (uint64_t)sl.offset;
+    pieces[3].b = (uint64_t)sl.len;
     pieces[4].kind = BAMM_PIECE_F32;
     pieces[4].a = (uint64_t)(uintptr_t)&f;
     pieces[4].b = 0;
-    pieces[4].c = 0;
     pieces[5].kind = BAMM_PIECE_F64;
     pieces[5].a = (uint64_t)(uintptr_t)&d;
     pieces[5].b = 0;
-    pieces[5].c = 0;
     pieces[6].kind = BAMM_PIECE_BOOL;
     pieces[6].a = 1;
     pieces[6].b = 0;
-    pieces[6].c = 0;
     pieces[7].kind = BAMM_PIECE_BOOL;
     pieces[7].a = 0;
     pieces[7].b = 0;
-    pieces[7].c = 0;
     bamm_slice out;
     bamm_format(a, pieces, 8, &out);
     const char *expected =
@@ -981,7 +1058,7 @@ static void test_builtin_format(void) {
     bamm_format(a, NULL, 0, &empty);
     CHECK(empty.len == 0);
     CHECK(empty.offset == 0);
-    CHECK(empty.storage != BAMM_HANDLE_NONE);
+    CHECK(!is_none(empty.storage));
     CHECK(bamm_handle_is_alive(empty.storage));
     CHECK(bamm_handle_size(empty.storage) == 0);
 
@@ -1042,6 +1119,8 @@ int main(int argc, char **argv) {
 
     test_reserve_commit();
     test_handles();
+    test_entry_chunks();
+    test_arena_entries();
     test_escape_retract();
     test_growth();
     test_subarena_inline();
@@ -1060,6 +1139,7 @@ int main(int argc, char **argv) {
     test_builtin_write_stdout();
 
     expect_trap(trap_dead_handle, "dead handle");
+    expect_trap(trap_stale_serial, "stale serial");
     expect_trap(trap_bounds, "bounds");
     expect_trap(trap_copy_owning, "copy owning");
     expect_trap(trap_clone_owning, "clone owning");

@@ -107,7 +107,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         let mut call_args = Vec::new();
         let out_slot = if is_slice_like(&info.ret) {
-            let slot = self.alloc_slot(24);
+            let slot = self.alloc_slot(32);
             call_args.push(format!("l {slot}"));
             Some(slot)
         } else {
@@ -150,7 +150,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
         };
         let out_slot = if is_slice_like(&info.ret) {
-            let slot = self.alloc_slot(24);
+            let slot = self.alloc_slot(32);
             call_args.push(format!("l {slot}"));
             Some(slot)
         } else {
@@ -179,6 +179,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             format!("{} {}", q.as_str(), val.str())
         } else if matches!(ty, Ty::Void) {
             String::new()
+        } else if self.md.is_runtime_handle(ty) {
+            self.handle_arg(val.str())
         } else {
             format!("l {}", val.str())
         }
@@ -189,6 +191,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             None
         } else if let Some(q) = scalar_qty(ty) {
             Some(q)
+        } else if self.md.is_runtime_handle(ty) {
+            Some(QTy::Handle)
         } else {
             Some(QTy::L)
         }
@@ -210,6 +214,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let temp = result.ok_or_else(|| "missing call result".to_string())?;
         if let Some(q) = scalar_qty(ret_ty) {
             Ok(Val::typed_qty(&temp, q))
+        } else if self.md.is_runtime_handle(ret_ty) {
+            Ok(Val::Handle(temp))
         } else {
             Ok(Val::Long(temp))
         }
@@ -240,7 +246,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.store_to_ptr(&buf, *offset, field_ty, val)?;
         }
         self.write_bytes_to_handle(&handle, 0, &buf, info.layout.size);
-        Ok(Val::Long(handle))
+        Ok(Val::Handle(handle))
     }
 
     fn lower_array_constructor(
@@ -317,13 +323,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         active: &mut HashSet<String>,
     ) -> Result<Val, String> {
         if self.md.is_unboxed_option(ty) {
-            return Ok(Val::Long("0".to_string()));
+            return Ok(self.zero_handle_val());
         }
         if let Some(info) = self.md.agg_info(ty) {
             let handle = self.stack_handle(info.layout.size, info.layout.align);
             let key = type_key(ty);
             if !active.insert(key.clone()) {
-                return Ok(Val::Long(handle));
+                return Ok(Val::Handle(handle));
             }
             let buf = self.alloc_slot(info.layout.size);
             for (_, offset, field_ty) in &info.fields {
@@ -336,7 +342,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
             active.remove(&key);
             self.write_bytes_to_handle(&handle, 0, &buf, info.layout.size);
-            return Ok(Val::Long(handle));
+            return Ok(Val::Handle(handle));
         }
         match ty {
             Ty::Slice(item) | Ty::Growable(item) => {
@@ -375,7 +381,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let lay = self.md.value_layout(&ty);
             let size = lay.size.max(1);
             let align = lay.align.max(1);
-            let alloc = self.call_l(
+            let alloc = self.call_handle(
                 "$bamm_alloc_in",
                 &[
                     format!("l {target}"),
@@ -420,16 +426,17 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 Val::Slice(p) => self.ptr_reg(p),
                 _ => return Err("string initializer did not produce a slice".to_string()),
             };
-            let len = self.load_raw_l(&src_slot, 16);
-            let storage = self.call_l(
+            let len = self.load_raw_l(&src_slot, 24);
+            let storage = self.call_handle(
                 "$bamm_alloc_in",
                 &[format!("l {target}"), format!("l {len}"), "l 1".to_string()],
             );
-            let out = self.alloc_slot(24);
+            let out = self.alloc_slot(32);
+            let harg = self.handle_arg(&storage);
             self.call_void(
                 "$bamm_slice_all",
                 &[
-                    format!("l {storage}"),
+                    harg,
                     "l 1".to_string(),
                     format!("l {out}"),
                 ],
@@ -454,7 +461,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let count = self.to_size_l(count_val, &count_ty)?;
         let bytes = self.b.temp();
         self.b.emit(format!("{bytes} =l mul {count}, {elem_size}"));
-        let storage = self.call_l(
+        let storage = self.call_handle(
             "$bamm_alloc_in",
             &[
                 format!("l {target}"),
@@ -462,11 +469,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 format!("l {align}"),
             ],
         );
-        let out = self.alloc_slot(24);
+        let out = self.alloc_slot(32);
+        let harg = self.handle_arg(&storage);
         self.call_void(
             "$bamm_slice_all",
             &[
-                format!("l {storage}"),
+                harg,
                 format!("l {elem_size}"),
                 format!("l {out}"),
             ],
@@ -508,7 +516,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let elem_size = elem_lay.size.max(1);
         let align = elem_lay.align.max(1);
         let bytes = len.saturating_mul(elem_size);
-        let storage = self.call_l(
+        let storage = self.call_handle(
             "$bamm_alloc_in",
             &[
                 format!("l {target}"),
@@ -516,11 +524,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 format!("l {align}"),
             ],
         );
-        let out = self.alloc_slot(24);
+        let out = self.alloc_slot(32);
+        let harg = self.handle_arg(&storage);
         self.call_void(
             "$bamm_slice_all",
             &[
-                format!("l {storage}"),
+                harg,
                 format!("l {elem_size}"),
                 format!("l {out}"),
             ],
@@ -562,7 +571,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let align = self.md.value_layout(elem_ty).align.max(1);
         let bytes = (values.len() as u64).saturating_mul(elem_size);
         let (buf, storage, in_region) = if let Some(target) = target {
-            let storage = self.call_l(
+            let storage = self.call_handle(
                 "$bamm_alloc_in",
                 &[
                     format!("l {target}"),
@@ -658,7 +667,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         } else {
             "$bamm_alloc_in"
         };
-        let handle = self.call_l(
+        let handle = self.call_handle(
             alloc,
             &[
                 format!("l {target}"),
@@ -667,7 +676,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             ],
         );
         let child_target = if info.owning {
-            self.call_l("$bamm_owner_storage", &[format!("l {handle}")])
+            let harg = self.handle_arg(&handle);
+            self.call_l("$bamm_owner_storage", &[harg])
         } else {
             target.to_string()
         };
@@ -687,7 +697,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         active.remove(&key);
         self.write_bytes_to_handle(&handle, 0, &buf, info.layout.size);
-        Ok(Val::Long(handle))
+        Ok(Val::Handle(handle))
     }
 
     fn needs_blank_init(&self, ty: &Ty) -> bool {
@@ -707,7 +717,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         active: &mut HashSet<String>,
     ) -> Result<Val, String> {
         if self.md.is_unboxed_option(ty) {
-            return Ok(Val::Long("0".to_string()));
+            return Ok(self.zero_handle_val());
         }
         if let Some(info) = self.md.agg_info(ty) {
             let alloc = if info.owning {
@@ -715,7 +725,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             } else {
                 "$bamm_alloc_in"
             };
-            let handle = self.call_l(
+            let handle = self.call_handle(
                 alloc,
                 &[
                     format!("l {target}"),
@@ -725,10 +735,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             );
             let key = type_key(ty);
             if !active.insert(key.clone()) {
-                return Ok(Val::Long(handle));
+                return Ok(Val::Handle(handle));
             }
             let child_target = if info.owning {
-                self.call_l("$bamm_owner_storage", &[format!("l {handle}")])
+                let harg = self.handle_arg(&handle);
+                self.call_l("$bamm_owner_storage", &[harg])
             } else {
                 target.to_string()
             };
@@ -761,14 +772,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 }
             }
             active.remove(&key);
-            return Ok(Val::Long(handle));
+            return Ok(Val::Handle(handle));
         }
         match ty {
             Ty::Slice(item) | Ty::Growable(item) => {
                 let item_layout = self.md.value_layout(item);
                 let elem_size = item_layout.size.max(1);
                 let align = item_layout.align.max(1);
-                let storage = self.call_l(
+                let storage = self.call_handle(
                     "$bamm_alloc_in",
                     &[
                         format!("l {target}"),
@@ -776,11 +787,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         format!("l {align}"),
                     ],
                 );
-                let slot = self.alloc_slot(24);
+                let slot = self.alloc_slot(32);
+                let harg = self.handle_arg(&storage);
                 self.call_void(
                     "$bamm_slice_all",
                     &[
-                        format!("l {storage}"),
+                        harg,
                         format!("l {elem_size}"),
                         format!("l {slot}"),
                     ],
@@ -829,7 +841,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let raw_dest = self.region_arg(&args[1])?;
         let dest = self.movement_dest(&args[1], raw_dest)?;
         if is_slice_like(&src_ty) {
-            let slot = self.alloc_slot(24);
+            let slot = self.alloc_slot(32);
             match &src {
                 Val::Slice(ptr) => self.copy_slice_bytes(&slot, 0, ptr, 0),
                 _ => return Err("expected slice value for copy".to_string()),
@@ -838,14 +850,16 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         if self.md.is_unboxed_option(&src_ty) {
             return self.option_handle_result(&src_ty, &src, |this, handle| {
-                let out = this.call_l("$bamm_copy", &[format!("l {handle}"), format!("l {dest}")]);
-                Ok(Val::Long(out))
+                let harg = this.handle_arg(handle);
+                let out = this.call_handle("$bamm_copy", &[harg, format!("l {dest}")]);
+                Ok(Val::Handle(out))
             });
         }
         if self.md.is_runtime_handle(&src_ty) {
             let handle = self.ptr_reg(src.str());
-            let out = self.call_l("$bamm_copy", &[format!("l {handle}"), format!("l {dest}")]);
-            return Ok(Val::Long(out));
+            let harg = self.handle_arg(&handle);
+            let out = self.call_handle("$bamm_copy", &[harg, format!("l {dest}")]);
+            return Ok(Val::Handle(out));
         }
         Ok(src)
     }
@@ -865,7 +879,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 _ => return Err("expected slice value for clone".to_string()),
             };
             let map = self.call_l("$bamm_clone_map_new", &[]);
-            let out = self.alloc_slot(24);
+            let out = self.alloc_slot(32);
             self.call_void(
                 &symbol,
                 &[
@@ -881,17 +895,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         if self.md.is_runtime_handle(&src_ty) {
             let symbol = self.md.ensure_clone_handle(&src_ty);
             let handle = self.ptr_reg(src.str());
+            let harg = self.handle_arg(&handle);
             let map = self.call_l("$bamm_clone_map_new", &[]);
-            let out = self.call_l(
+            let out = self.call_handle(
                 &symbol,
-                &[
-                    format!("l {handle}"),
-                    format!("l {dest}"),
-                    format!("l {map}"),
-                ],
+                &[harg, format!("l {dest}"), format!("l {map}")],
             );
             self.call_void("$bamm_clone_map_free", &[format!("l {map}")]);
-            return Ok(Val::Long(out));
+            return Ok(Val::Handle(out));
         }
         Ok(src)
     }
@@ -909,33 +920,34 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 Val::Slice(ptr) => self.ptr_reg(ptr),
                 _ => return Err("expected slice value for transmute".to_string()),
             };
-            let storage = self.load_raw_l(&src_ptr, 0);
-            let moved = self.call_l(
+            let harg = self.handle_arg(&src_ptr);
+            let moved = self.call_handle(
                 "$bamm_transmute",
-                &[format!("l {storage}"), format!("l {dest}")],
+                &[harg, format!("l {dest}")],
             );
-            let out = self.alloc_slot(24);
+            let out = self.alloc_slot(32);
             self.copy_slice_bytes(&out, 0, &src_ptr, 0);
-            let p = self.temp_ptr_offset(&out, 0);
-            self.b.emit(format!("storel {moved}, {p}"));
+            self.copy_handle_bytes(&out, 0, &moved, 0);
             return Ok(Val::Slice(out));
         }
         if self.md.is_unboxed_option(&src_ty) {
             return self.option_handle_result(&src_ty, &src, |this, handle| {
-                let out = this.call_l(
+                let harg = this.handle_arg(handle);
+                let out = this.call_handle(
                     "$bamm_transmute",
-                    &[format!("l {handle}"), format!("l {dest}")],
+                    &[harg, format!("l {dest}")],
                 );
-                Ok(Val::Long(out))
+                Ok(Val::Handle(out))
             });
         }
         if self.md.is_runtime_handle(&src_ty) {
             let handle = self.ptr_reg(src.str());
-            let out = self.call_l(
+            let harg = self.handle_arg(&handle);
+            let out = self.call_handle(
                 "$bamm_transmute",
-                &[format!("l {handle}"), format!("l {dest}")],
+                &[harg, format!("l {dest}")],
             );
-            return Ok(Val::Long(out));
+            return Ok(Val::Handle(out));
         }
         Ok(src)
     }
@@ -957,7 +969,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 }
             };
             let map = self.call_l("$bamm_clone_map_new", &[]);
-            let out = self.alloc_slot(24);
+            let out = self.alloc_slot(32);
             self.call_void(
                 &symbol,
                 &[
@@ -976,39 +988,33 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         if self.md.is_unboxed_option(&src_ty) {
             let symbol = self.md.ensure_clone_handle(&src_ty);
             return self.option_handle_result(&src_ty, &src, |this, handle| {
+                let harg = this.handle_arg(handle);
                 let map = this.call_l("$bamm_clone_map_new", &[]);
-                let out = this.call_l(
+                let out = this.call_handle(
                     &symbol,
-                    &[
-                        format!("l {handle}"),
-                        format!("l {dest}"),
-                        format!("l {map}"),
-                    ],
+                    &[harg, format!("l {dest}"), format!("l {map}")],
                 );
                 this.call_void(
                     "$bamm_clone_map_invalidate_sources",
                     &[format!("l {map}")],
                 );
-                Ok(Val::Long(out))
+                Ok(Val::Handle(out))
             });
         }
         if self.md.is_runtime_handle(&src_ty) {
             let symbol = self.md.ensure_clone_handle(&src_ty);
             let old = self.ptr_reg(src.str());
+            let harg = self.handle_arg(&old);
             let map = self.call_l("$bamm_clone_map_new", &[]);
-            let out = self.call_l(
+            let out = self.call_handle(
                 &symbol,
-                &[
-                    format!("l {old}"),
-                    format!("l {dest}"),
-                    format!("l {map}"),
-                ],
+                &[harg, format!("l {dest}"), format!("l {map}")],
             );
             self.call_void(
                 "$bamm_clone_map_invalidate_sources",
                 &[format!("l {map}")],
             );
-            return Ok(Val::Long(out));
+            return Ok(Val::Handle(out));
         }
         Ok(src)
     }
@@ -1024,16 +1030,18 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 Val::Slice(ptr) => self.ptr_reg(ptr),
                 _ => return Err("expected slice value for invalidate".to_string()),
             };
-            let storage = self.load_raw_l(&ptr, 0);
-            self.call_void("$bamm_invalidate", &[format!("l {storage}")]);
+            let harg = self.handle_arg(&ptr);
+            self.call_void("$bamm_invalidate", &[harg]);
         } else if self.md.is_unboxed_option(&src_ty) {
             self.if_option_handle_some(&src, |this, handle| {
-                this.call_void("$bamm_invalidate", &[format!("l {handle}")]);
+                let harg = this.handle_arg(handle);
+                this.call_void("$bamm_invalidate", &[harg]);
                 Ok(())
             })?;
         } else if self.md.is_runtime_handle(&src_ty) {
             let handle = self.ptr_reg(src.str());
-            self.call_void("$bamm_invalidate", &[format!("l {handle}")]);
+            let harg = self.handle_arg(&handle);
+            self.call_void("$bamm_invalidate", &[harg]);
         }
         Ok(Val::Void)
     }
@@ -1049,22 +1057,23 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 Val::Slice(ptr) => self.ptr_reg(ptr),
                 _ => return Err("expected slice value for `escape`".to_string()),
             };
-            let storage = self.load_raw_l(&slice_ptr, 0);
-            let moved = self.call_l("$bamm_escape", &[format!("l {storage}")]);
-            let out = self.alloc_slot(24);
+            let harg = self.handle_arg(&slice_ptr);
+            let moved = self.call_handle("$bamm_escape", &[harg]);
+            let out = self.alloc_slot(32);
             self.copy_slice_bytes(&out, 0, &slice_ptr, 0);
-            let storage_ptr = self.temp_ptr_offset(&out, 0);
-            self.b.emit(format!("storel {moved}, {storage_ptr}"));
+            self.copy_handle_bytes(&out, 0, &moved, 0);
             Val::Slice(out)
         } else if self.md.is_unboxed_option(&src_ty) {
             self.option_handle_result(&src_ty, &src, |this, handle| {
-                let out = this.call_l("$bamm_escape", &[format!("l {handle}")]);
-                Ok(Val::Long(out))
+                let harg = this.handle_arg(handle);
+                let out = this.call_handle("$bamm_escape", &[harg]);
+                Ok(Val::Handle(out))
             })?
         } else {
             let handle = self.ptr_reg(src.str());
-            let out = self.call_l("$bamm_escape", &[format!("l {handle}")]);
-            Val::Long(out)
+            let harg = self.handle_arg(&handle);
+            let out = self.call_handle("$bamm_escape", &[harg]);
+            Val::Handle(out)
         };
         let escaped_slot = self
             .subregion_escapes
@@ -1141,7 +1150,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let bytes = self.b.temp();
         self.b.emit(format!("{bytes} =l mul {len}, {out_size}"));
         let target = self.target_id();
-        let storage = self.call_l(
+        let storage = self.call_handle(
             "$bamm_alloc_in",
             &[
                 format!("l {target}"),
@@ -1149,11 +1158,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 format!("l {out_align}"),
             ],
         );
-        let out_slot = self.alloc_slot(24);
+        let out_slot = self.alloc_slot(32);
+        let harg = self.handle_arg(&storage);
         self.call_void(
             "$bamm_slice_all",
             &[
-                format!("l {storage}"),
+                harg,
                 format!("l {out_size}"),
                 format!("l {out_slot}"),
             ],
@@ -1178,7 +1188,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             call_args.push(format!("env {env}"));
         }
         let ret_out_slot = if is_slice_like(&out_elem) {
-            let slot = self.alloc_slot(24);
+            let slot = self.alloc_slot(32);
             call_args.push(format!("l {slot}"));
             Some(slot)
         } else {
@@ -1258,7 +1268,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let bytes = self.b.temp();
         self.b.emit(format!("{bytes} =l mul {len}, {entry_size}"));
         let target = self.target_id();
-        let storage = self.call_l(
+        let storage = self.call_handle(
             "$bamm_alloc_in",
             &[
                 format!("l {target}"),
@@ -1266,11 +1276,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 format!("l {entry_align}"),
             ],
         );
-        let out_slot = self.alloc_slot(24);
+        let out_slot = self.alloc_slot(32);
+        let harg = self.handle_arg(&storage);
         self.call_void(
             "$bamm_slice_all",
             &[
-                format!("l {storage}"),
+                harg,
                 format!("l {entry_size}"),
                 format!("l {out_slot}"),
             ],
@@ -1288,7 +1299,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.b.branch(&more, &body_lbl, &done_lbl);
         self.b.start_label(&body_lbl);
         let entry_target = self.target_id();
-        let entry_handle = self.call_l(
+        let entry_handle = self.call_handle(
             "$bamm_alloc_in",
             &[
                 format!("l {entry_target}"),
@@ -1317,7 +1328,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let val_val = self.load_from_ptr(&val_ptr, 0, &val_ty)?;
         self.write_to_handle(&entry_handle, value_off, &value_field_ty, &val_val)?;
         let out_ptr = self.slice_at_pointer(&out_val, &entry_ty, &i)?;
-        self.store_to_ptr(&out_ptr, 0, &entry_ty, &Val::Long(entry_handle))?;
+        self.store_to_ptr(&out_ptr, 0, &entry_ty, &Val::Handle(entry_handle))?;
         let next = self.b.temp();
         self.b.emit(format!("{next} =l add {i}, 1"));
         let i_ptr = self.ptr_reg(&i_slot);
@@ -1392,7 +1403,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     Val::Slice(slot) => slot.clone(),
                     _ => return Err("`append` needs a slice".to_string()),
                 };
-                let outer = self.alloc_slot(24);
+                let outer = self.alloc_slot(32);
                 self.copy_slice_bytes(&outer, 0, &base_slice, 0);
                 let index_val = self.lower_expr(index)?;
                 let index_ty = self.expr_ty(index.span)?;
@@ -1418,12 +1429,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
 
         let current = match &place {
             Place::Local(slot) => {
-                let current = self.alloc_slot(24);
+                let current = self.alloc_slot(32);
                 self.copy_slice_bytes(&current, 0, slot, 0);
                 current
             }
             Place::Capture { env, offset } => {
-                let current = self.alloc_slot(24);
+                let current = self.alloc_slot(32);
                 self.copy_slice_bytes(&current, 0, env, *offset);
                 current
             }
@@ -1440,12 +1451,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 index,
             } => {
                 let ptr = self.slice_at_pointer(&Val::Slice(outer.clone()), elem_ty, index)?;
-                let current = self.alloc_slot(24);
+                let current = self.alloc_slot(32);
                 self.copy_slice_bytes(&current, 0, &ptr, 0);
                 current
             }
         };
-        let updated = self.alloc_slot(24);
+        let updated = self.alloc_slot(32);
         let current_ptr = self.ptr_reg(&current);
         let updated_ptr = self.ptr_reg(&updated);
         self.call_void(
@@ -1529,24 +1540,26 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let len_val = self.coerce_to(len_val, &len_ty, &Ty::Int(Int::U64))?;
         let len = self.to_size_l(len_val, &Ty::Int(Int::U64))?;
         let target = self.target_id();
-        let storage = self.call_l(
+        let storage = self.call_handle(
             "$bamm_alloc_in",
             &[format!("l {target}"), format!("l {len}"), "l 1".to_string()],
         );
+        let harg = self.handle_arg(&storage);
         self.call_void(
             "$bamm_handle_write",
             &[
-                format!("l {storage}"),
+                harg,
                 "l 0".to_string(),
                 format!("l {ptr}"),
                 format!("l {len}"),
             ],
         );
-        let out = self.alloc_slot(24);
+        let out = self.alloc_slot(32);
+        let harg = self.handle_arg(&storage);
         self.call_void(
             "$bamm_slice_all",
             &[
-                format!("l {storage}"),
+                harg,
                 "l 1".to_string(),
                 format!("l {out}"),
             ],
@@ -1591,10 +1604,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 let layout = extern_c_layout(&param, self.md)
                     .ok_or_else(|| format!("missing C layout for extern argument {param}"))?;
                 let slot = self.alloc_slot(layout.size);
+                let h = self.ptr_reg(val.str());
+                let harg = self.handle_arg(&h);
                 self.call_void(
                     "$bamm_handle_read",
                     &[
-                        format!("l {}", val.str()),
+                        harg,
                         "l 0".to_string(),
                         format!("l {slot}"),
                         format!("l {}", layout.size),
@@ -1623,7 +1638,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 ));
                 let handle = self.stack_handle(layout.size, layout.align);
                 self.write_bytes_to_handle(&handle, 0, &result, layout.size);
-                Ok(Val::Long(handle))
+                Ok(Val::Handle(handle))
             }
             _ => {
                 let abity = extern_abity(&ret)
@@ -1761,7 +1776,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let id_slot = self.alloc_slot(8);
         self.b.emit(format!("storel {id}, {id_slot}"));
         let dest = self.load_raw_l(&id_slot, 0);
-        let out = self.alloc_slot(24);
+        let out = self.alloc_slot(32);
         let pieces_ptr = if count == 0 {
             "0".to_string()
         } else {
@@ -1792,7 +1807,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let pieces = self.build_format_pieces(args)?;
         let (piece_slot, count) = self.store_format_pieces(pieces)?;
         let target = self.target_id();
-        let out = self.alloc_slot(24);
+        let out = self.alloc_slot(32);
         let pieces_ptr = if count == 0 {
             "0".to_string()
         } else {
@@ -1868,16 +1883,17 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         pieces: Vec<FormatPiece>,
     ) -> Result<(String, u64), String> {
         let count = pieces.len() as u64;
-        let slot = self.alloc_slot(count.saturating_mul(32));
+        let slot = self.alloc_slot(count.saturating_mul(40));
         for (index, piece) in pieces.into_iter().enumerate() {
-            let off = (index as u64) * 32;
+            let off = (index as u64) * 40;
             match piece {
                 FormatPiece::Static(label, len) => {
                     let ptr = self.ptr_reg(&label);
                     self.store_piece_l(&slot, off, "0");
-                    self.store_piece_l(&slot, off + 8, &ptr);
-                    self.store_piece_l(&slot, off + 16, &len.to_string());
-                    self.store_piece_l(&slot, off + 24, "0");
+                    self.store_piece_l(&slot, off + 8, "0");
+                    self.store_piece_l(&slot, off + 16, "0");
+                    self.store_piece_l(&slot, off + 24, &ptr);
+                    self.store_piece_l(&slot, off + 32, &len.to_string());
                 }
                 FormatPiece::Value(ty, val) => {
                     self.store_value_piece(&slot, off, &ty, &val)?;
@@ -1899,6 +1915,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         ty: &Ty,
         val: &Val,
     ) -> Result<(), String> {
+        let zero_storage = |this: &mut Self, base: &str, off: u64| {
+            this.store_piece_l(base, off + 8, "0");
+            this.store_piece_l(base, off + 16, "0");
+        };
         match ty {
             Ty::Bool => {
                 let w = self.ensure_word(val);
@@ -1907,25 +1927,25 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 let bits = self.b.temp();
                 self.b.emit(format!("{bits} =l extuw {norm}"));
                 self.store_piece_l(base, off, "6");
-                self.store_piece_l(base, off + 8, &bits);
-                self.store_piece_l(base, off + 16, "0");
-                self.store_piece_l(base, off + 24, "0");
+                zero_storage(self, base, off);
+                self.store_piece_l(base, off + 24, &bits);
+                self.store_piece_l(base, off + 32, "0");
                 Ok(())
             }
             _ if is_signed_int(ty) => {
                 let v = self.coerce_to(val.clone(), ty, &Ty::Int(Int::I64))?;
                 self.store_piece_l(base, off, "2");
-                self.store_piece_l(base, off + 8, v.str());
-                self.store_piece_l(base, off + 16, "0");
-                self.store_piece_l(base, off + 24, "0");
+                zero_storage(self, base, off);
+                self.store_piece_l(base, off + 24, v.str());
+                self.store_piece_l(base, off + 32, "0");
                 Ok(())
             }
             _ if is_unsigned_int(ty) => {
                 let v = self.coerce_to(val.clone(), ty, &Ty::Int(Int::U64))?;
                 self.store_piece_l(base, off, "3");
-                self.store_piece_l(base, off + 8, v.str());
-                self.store_piece_l(base, off + 16, "0");
-                self.store_piece_l(base, off + 24, "0");
+                zero_storage(self, base, off);
+                self.store_piece_l(base, off + 24, v.str());
+                self.store_piece_l(base, off + 32, "0");
                 Ok(())
             }
             Ty::Float(Float::F32) => {
@@ -1933,9 +1953,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 self.store_to_ptr(&slot, 0, ty, val)?;
                 let ptr = self.ptr_reg(&slot);
                 self.store_piece_l(base, off, "4");
-                self.store_piece_l(base, off + 8, &ptr);
-                self.store_piece_l(base, off + 16, "0");
-                self.store_piece_l(base, off + 24, "0");
+                zero_storage(self, base, off);
+                self.store_piece_l(base, off + 24, &ptr);
+                self.store_piece_l(base, off + 32, "0");
                 Ok(())
             }
             Ty::Float(Float::F64) => {
@@ -1943,9 +1963,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 self.store_to_ptr(&slot, 0, ty, val)?;
                 let ptr = self.ptr_reg(&slot);
                 self.store_piece_l(base, off, "5");
-                self.store_piece_l(base, off + 8, &ptr);
-                self.store_piece_l(base, off + 16, "0");
-                self.store_piece_l(base, off + 24, "0");
+                zero_storage(self, base, off);
+                self.store_piece_l(base, off + 24, &ptr);
+                self.store_piece_l(base, off + 32, "0");
                 Ok(())
             }
             Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..) => {
@@ -1953,13 +1973,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     Val::Slice(slot) => slot.clone(),
                     _ => return Err(format!("expected slice value for {ty}")),
                 };
-                let storage = self.load_raw_l(&src, 0);
-                let offset = self.load_raw_l(&src, 8);
-                let len = self.load_raw_l(&src, 16);
+                let offset = self.load_raw_l(&src, 16);
+                let len = self.load_raw_l(&src, 24);
                 self.store_piece_l(base, off, "1");
-                self.store_piece_l(base, off + 8, &storage);
-                self.store_piece_l(base, off + 16, &offset);
-                self.store_piece_l(base, off + 24, &len);
+                self.copy_handle_bytes(base, off + 8, &src, 0);
+                self.store_piece_l(base, off + 24, &offset);
+                self.store_piece_l(base, off + 32, &len);
                 Ok(())
             }
             other => Err(format!("cannot format value of type {other}")),

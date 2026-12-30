@@ -46,6 +46,14 @@ fn call_l(b: &mut Builder, func: &str, args: &[String]) -> String {
     emit_call(b, func, args, Some(QTy::L)).unwrap()
 }
 
+fn call_handle(b: &mut Builder, func: &str, args: &[String]) -> String {
+    emit_call(b, func, args, Some(QTy::Handle)).unwrap()
+}
+
+fn handle_arg(addr: &str) -> String {
+    format!(":bamm_handle {addr}")
+}
+
 fn ptr_reg(b: &mut Builder, ptr: &str) -> String {
     if ptr.starts_with('%') {
         ptr.to_string()
@@ -80,7 +88,15 @@ fn store_l(b: &mut Builder, base: &str, offset: u64, val: &str) {
 }
 
 fn copy_meta(b: &mut Builder, dst: &str, dst_off: u64, src: &str, src_off: u64) {
-    for i in 0..3u64 {
+    for i in 0..4u64 {
+        let off = i * 8;
+        let v = load_l(b, src, src_off + off);
+        store_l(b, dst, dst_off + off, &v);
+    }
+}
+
+fn copy_handle(b: &mut Builder, dst: &str, dst_off: u64, src: &str, src_off: u64) {
+    for i in 0..2u64 {
         let off = i * 8;
         let v = load_l(b, src, src_off + off);
         store_l(b, dst, dst_off + off, &v);
@@ -111,7 +127,7 @@ fn emit_clone_field(
                 b,
                 "$bamm_handle_read",
                 &[
-                    format!("l {src}"),
+                    handle_arg(src),
                     format!("l {offset}"),
                     format!("l {slot}"),
                     format!("l {}", lay.size),
@@ -132,7 +148,7 @@ fn emit_clone_field(
                 b,
                 "$bamm_handle_write",
                 &[
-                    format!("l {out}"),
+                    handle_arg(out),
                     format!("l {offset}"),
                     format!("l {out_slot}"),
                     format!("l {}", lay.size),
@@ -152,24 +168,27 @@ fn emit_clone_field(
                 b,
                 "$bamm_handle_read",
                 &[
-                    format!("l {src}"),
+                    handle_arg(src),
                     format!("l {offset}"),
                     format!("l {slot}"),
                     format!("l {}", lay.size),
                 ],
             );
-            let old = load_l(b, &slot, 0);
-            let new = call_l(
+            let new = call_handle(
                 b,
                 &sym,
-                &[format!("l {old}"), format!("l {dest_arena}"), format!("l {map}")],
+                &[
+                    handle_arg(&slot),
+                    format!("l {dest_arena}"),
+                    format!("l {map}"),
+                ],
             );
-            store_l(b, &slot, 0, &new);
+            copy_handle(b, &slot, 0, &new, 0);
             call_void(
                 b,
                 "$bamm_handle_write",
                 &[
-                    format!("l {out}"),
+                    handle_arg(out),
                     format!("l {offset}"),
                     format!("l {slot}"),
                     format!("l {}", lay.size),
@@ -236,24 +255,30 @@ impl<'a> Lowerer<'a> {
             let mut b = Builder::new();
             let none_lbl = b.label("clone_none");
             let some_lbl = b.label("clone_some");
+            let entry = load_l(&mut b, "%src", 0);
             let is_none = b.temp();
-            b.emit(format!("{is_none} =w ceql %src, 0"));
+            b.emit(format!("{is_none} =w ceql {entry}, 0"));
             b.branch(&is_none, &none_lbl, &some_lbl);
             b.start_label(&some_lbl);
-            let out = call_l(
+            let out = call_handle(
                 &mut b,
                 &inner,
                 &[
-                    "l %src".to_string(),
+                    handle_arg("%src"),
                     "l %dest".to_string(),
                     "l %map".to_string(),
                 ],
             );
             b.ret(Some(&out));
             b.start_label(&none_lbl);
-            b.ret(Some("0"));
+            let zero = b.alloc_slot(16);
+            store_l(&mut b, &zero, 0, "0");
+            store_l(&mut b, &zero, 8, "0");
+            b.ret(Some(&zero));
             let mut text = String::new();
-            text.push_str(&format!("function l {symbol}(l %src, l %dest, l %map) {{\n"));
+            text.push_str(&format!(
+                "function :bamm_handle {symbol}(:bamm_handle %src, l %dest, l %map) {{\n"
+            ));
             text.push_str(&b.finish());
             text.push_str("}\n");
             return Ok(text);
@@ -262,13 +287,14 @@ impl<'a> Lowerer<'a> {
             .agg_info(ty)
             .ok_or_else(|| format!("cannot clone {ty} as a handle"))?;
         let mut b = Builder::new();
-        let existing = call_l(
+        let existing = call_handle(
             &mut b,
             "$bamm_clone_map_get",
-            &["l %map".to_string(), "l %src".to_string()],
+            &["l %map".to_string(), handle_arg("%src")],
         );
+        let existing_entry = load_l(&mut b, &existing, 0);
         let found = b.temp();
-        b.emit(format!("{found} =w cnel {existing}, 0"));
+        b.emit(format!("{found} =w cnel {existing_entry}, 0"));
         let hit_lbl = b.label("clone_hit");
         let miss_lbl = b.label("clone_miss");
         b.branch(&found, &hit_lbl, &miss_lbl);
@@ -280,7 +306,7 @@ impl<'a> Lowerer<'a> {
         } else {
             "$bamm_alloc_in"
         };
-        let out = call_l(
+        let out = call_handle(
             &mut b,
             alloc_fn,
             &[
@@ -294,12 +320,12 @@ impl<'a> Lowerer<'a> {
             "$bamm_clone_map_put",
             &[
                 "l %map".to_string(),
-                "l %src".to_string(),
-                format!("l {out}"),
+                handle_arg("%src"),
+                handle_arg(&out),
             ],
         );
         let dest_arena = if info.owning {
-            call_l(&mut b, "$bamm_owner_storage", &[format!("l {out}")])
+            call_l(&mut b, "$bamm_owner_storage", &[handle_arg(&out)])
         } else {
             "%dest".to_string()
         };
@@ -309,7 +335,7 @@ impl<'a> Lowerer<'a> {
                 &mut b,
                 "$bamm_handle_read",
                 &[
-                    "l %src".to_string(),
+                    handle_arg("%src"),
                     "l 0".to_string(),
                     format!("l {tmp}"),
                     format!("l {}", info.layout.size),
@@ -319,7 +345,7 @@ impl<'a> Lowerer<'a> {
                 &mut b,
                 "$bamm_handle_write",
                 &[
-                    format!("l {out}"),
+                    handle_arg(&out),
                     "l 0".to_string(),
                     format!("l {tmp}"),
                     format!("l {}", info.layout.size),
@@ -353,7 +379,7 @@ impl<'a> Lowerer<'a> {
                 &mut b,
                 "$bamm_handle_read",
                 &[
-                    "l %src".to_string(),
+                    handle_arg("%src"),
                     format!("l {}", info.tag_offset),
                     format!("l {tag_slot}"),
                     "l 4".to_string(),
@@ -387,7 +413,9 @@ impl<'a> Lowerer<'a> {
         }
         b.ret(Some(&out));
         let mut text = String::new();
-        text.push_str(&format!("function l {symbol}(l %src, l %dest, l %map) {{\n"));
+        text.push_str(&format!(
+            "function :bamm_handle {symbol}(:bamm_handle %src, l %dest, l %map) {{\n"
+        ));
         text.push_str(&b.finish());
         text.push_str("}\n");
         Ok(text)
@@ -419,11 +447,10 @@ impl<'a> Lowerer<'a> {
             ),
         };
         let mut b = Builder::new();
-        let old_storage = load_l(&mut b, "%src", 0);
-        let len = load_l(&mut b, "%src", 16);
+        let len = load_l(&mut b, "%src", 24);
         let bytes = b.temp();
         b.emit(format!("{bytes} =l mul {len}, {elem_size}"));
-        let storage = call_l(
+        let storage = call_handle(
             &mut b,
             "$bamm_alloc_in",
             &[
@@ -437,15 +464,15 @@ impl<'a> Lowerer<'a> {
             "$bamm_clone_map_put",
             &[
                 "l %map".to_string(),
-                format!("l {old_storage}"),
-                format!("l {storage}"),
+                handle_arg("%src"),
+                handle_arg(&storage),
             ],
         );
         call_void(
             &mut b,
             "$bamm_slice_all",
             &[
-                format!("l {storage}"),
+                handle_arg(&storage),
                 format!("l {elem_size}"),
                 "l %out".to_string(),
             ],
@@ -507,12 +534,11 @@ impl<'a> Lowerer<'a> {
                             format!("l {i}"),
                         ],
                     );
-                    let old = load_l(&mut b, &sp, 0);
-                    let new = call_l(
+                    let new = call_handle(
                         &mut b,
                         &helper,
                         &[
-                            format!("l {old}"),
+                            handle_arg(&sp),
                             "l %dest".to_string(),
                             "l %map".to_string(),
                         ],
@@ -526,7 +552,7 @@ impl<'a> Lowerer<'a> {
                             format!("l {i}"),
                         ],
                     );
-                    store_l(&mut b, &dp, 0, &new);
+                    copy_handle(&mut b, &dp, 0, &new, 0);
                 }
                 CloneKind::Shallow => {}
             }

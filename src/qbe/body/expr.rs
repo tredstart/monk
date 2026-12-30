@@ -54,6 +54,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 QTy::D => return Ok(Val::Double(format!("d_{value}"))),
                 QTy::L => return Ok(Val::Long(value.to_string())),
                 QTy::W => return Ok(Val::Word(value.to_string())),
+                QTy::Handle => unreachable!("handles are not scalar ints"),
             }
         }
         Ok(Val::Word(value.to_string()))
@@ -73,8 +74,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let (_ptr, handle) = self.stack_storage(len, 1);
         if len > 0 {
             let src = self.ptr_reg(&label);
+            let harg = self.handle_arg(&handle);
             let args = vec![
-                format!("l {handle}"),
+                harg,
                 "l 0".to_string(),
                 format!("l {src}"),
                 format!("l {len}"),
@@ -191,7 +193,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 format!("l {key_ptr}"),
             ],
         );
-        let keys_len = self.load_raw_l(&keys_ptr, 16);
+        let keys_len = self.load_raw_l(&keys_ptr, 24);
         let found = self.b.temp();
         self.b.emit(format!("{found} =w csltl {idx}, {keys_len}"));
         let option_ty = Ty::Option(Box::new(val_ty.clone()));
@@ -204,8 +206,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let some = self.b.label("table_some");
         let done = self.b.label("table_read_done");
         if self.md.is_unboxed_option(&option_ty) {
-            let out_slot = self.alloc_slot(8);
-            self.b.emit(format!("storel 0, {out_slot}"));
+            let out_slot = self.alloc_slot(16);
+            self.zero_slot(&out_slot, 16);
             self.b.branch(&found, &some, &done);
             self.b.start_label(&some);
             let elem_ptr = self.call_l(
@@ -220,7 +222,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.store_to_ptr(&out_slot, 0, &option_ty, &v)?;
             self.b.jump(&done);
             self.b.start_label(&done);
-            return Ok(Val::Long(self.load_raw_l(&out_slot, 0)));
+            return self.load_from_ptr(&out_slot, 0, &option_ty);
         }
         let out_handle = self.stack_handle(info.layout.size, info.layout.align);
         let buf = self.alloc_slot(info.layout.size);
@@ -246,7 +248,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.b.jump(&done);
         self.b.start_label(&done);
         self.write_bytes_to_handle(&out_handle, 0, &buf, info.layout.size);
-        Ok(Val::Long(out_handle))
+        Ok(Val::Handle(out_handle))
     }
 
     fn lower_slice(
@@ -272,9 +274,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let ty = self.expr_ty(expr.span)?;
             self.to_size_l(val, &ty)?
         } else {
-            self.load_raw_l(&slice_ptr, 16)
+            self.load_raw_l(&slice_ptr, 24)
         };
-        let out = self.alloc_slot(24);
+        let out = self.alloc_slot(32);
         let args = vec![
             format!("l {slice_ptr}"),
             format!("l {start_l}"),
@@ -291,7 +293,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 unreachable!();
             };
             return match name {
-                "none" => Ok(Val::Long("0".to_string())),
+                "none" => Ok(self.zero_handle_val()),
                 "some" => {
                     let expr = payload
                         .first()
@@ -328,7 +330,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.store_to_ptr(&buf, info.payload_offset, &pt, &pv)?;
         }
         self.write_bytes_to_handle(&handle, 0, &buf, info.layout.size);
-        Ok(Val::Long(handle))
+        Ok(Val::Handle(handle))
     }
 
     pub(super) fn coerce_to(&mut self, val: Val, from: &Ty, to: &Ty) -> Result<Val, String> {
@@ -358,7 +360,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 self.store_to_ptr(&buf, info.tag_offset, &Ty::Int(Int::U32), &tag)?;
                 self.store_to_ptr(&buf, info.payload_offset, inner, &payload)?;
                 self.write_bytes_to_handle(&handle, 0, &buf, info.layout.size);
-                return Ok(Val::Long(handle));
+                return Ok(Val::Handle(handle));
             }
         }
         if is_scalar(from) && is_scalar(to) {
@@ -784,6 +786,26 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 right.str()
             ));
             return Ok(Val::Word(t));
+        }
+        if self.md.is_runtime_handle(ty) {
+            let a = self.ptr_reg(left.str());
+            let b = self.ptr_reg(right.str());
+            let a0 = self.load_raw_l(&a, 0);
+            let b0 = self.load_raw_l(&b, 0);
+            let a1 = self.load_raw_l(&a, 8);
+            let b1 = self.load_raw_l(&b, 8);
+            let e0 = self.b.temp();
+            self.b.emit(format!("{e0} =w ceql {a0}, {b0}"));
+            let e1 = self.b.temp();
+            self.b.emit(format!("{e1} =w ceql {a1}, {b1}"));
+            let eq = self.b.temp();
+            self.b.emit(format!("{eq} =w and {e0}, {e1}"));
+            if name == "not=" {
+                let ne = self.b.temp();
+                self.b.emit(format!("{ne} =w xor {eq}, 1"));
+                return Ok(Val::Word(ne));
+            }
+            return Ok(Val::Word(eq));
         }
         let a = self.ptr_reg(left.str());
         let b = self.ptr_reg(right.str());
