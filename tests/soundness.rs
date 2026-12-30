@@ -582,6 +582,13 @@ bad-view =
 end
 "#);
     rejects(r#"
+--@ []i32
+bad-local =
+  local := [1 2 3]
+  local
+end
+"#);
+    rejects(r#"
 type box =
   items []i32
 end

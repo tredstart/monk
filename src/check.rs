@@ -1939,6 +1939,8 @@ impl<'a> Checker<'a> {
         }
         let copyable = !is_void(&ty)
             && self.is_copyable_value_ty(&ty, &mut Vec::new());
+        let slice_view = matches!(self.resolved(&sig.ret), Ty::Slice(_) | Ty::Growable(_))
+            && matches!(ty, Ty::Array(..));
         let ret_region = if is_void(&ty) || is_void(&self.resolved(&sig.ret)) {
             ReturnRegion::Caller
         } else {
@@ -1951,7 +1953,7 @@ impl<'a> Checker<'a> {
                     ReturnRegion::Caller
                 } else if let Some(required) = self.required_region_name(*region) {
                     ReturnRegion::Required(required)
-                } else if kind == Some(RegionKind::Block) && copyable {
+                } else if kind == Some(RegionKind::Block) && copyable && !slice_view {
                     ReturnRegion::Caller
                 } else {
                     let label = self.region_label(*region);
