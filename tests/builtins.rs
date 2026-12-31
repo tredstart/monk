@@ -58,6 +58,41 @@ fn stdout_text(output: &Output) -> String {
 }
 
 #[test]
+fn infers_literal_bindings_from_return_context() {
+    let dir = temp_dir("literal-context");
+    write(
+        &dir,
+        "main.mk",
+        r#"
+--@ u64 u64
+pow2 n =
+    mut res := 1
+    mut i := 0
+    while (< i n)
+        res = (* res 2)
+        i = (+ i 1)
+    end
+    res
+end
+
+--@ u64
+arith-return =
+    mut x := 1
+    x = (* x 3)
+    (+ x 2)
+end
+
+main =
+    (println "{} {}" (pow2 40) (arith-return))
+end
+"#,
+    );
+    let output = build_and_run(&dir, &[]);
+    assert_eq!(stdout_text(&output), "1099511627776 5\n");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn runs_format_arguments_in_order_and_once() {
     let dir = temp_dir("arg-order");
     write(

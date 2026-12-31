@@ -43,7 +43,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 "table-entries" => return self.lower_table_entries(args),
                 "as" => return self.lower_as(expr, args),
                 "len" => return self.lower_len(args),
-                "+" | "-" | "*" | "/" | "%" => return self.lower_arith(name, args),
+                "+" | "-" | "*" | "/" | "%" => {
+                    return self.lower_arith(expr, name, args)
+                }
                 "<" | "<=" | ">" | ">=" => return self.lower_compare(name, args),
                 "=" | "not=" => return self.lower_equality(name, args),
                 "and" | "or" => return self.lower_bool_op(name, args),
@@ -97,7 +99,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         .get(value_index)
                         .cloned()
                         .ok_or_else(|| format!("missing argument type for `{name}`"))?;
-                    let actual = self.expr_ty(arg.span)?;
+                    let actual = self.value_ty(arg)?;
                     let val = self.lower_expr(arg)?;
                     let val = self.coerce_to(val, &actual, &expected)?;
                     value_args.push(self.call_arg(&expected, &val));

@@ -1937,6 +1937,9 @@ impl<'a> Checker<'a> {
                 "capturing closure cannot outlive the scope that created it",
             );
         }
+        // Returned fresh literals are lowered into caller-provided backing,
+        // so scalar-only aggregates can return from the function's block.
+        // Store checks must not use this: the backend keeps them as handles.
         let copyable = !is_void(&ty)
             && self.is_copyable_value_ty(&ty, &mut Vec::new());
         let slice_view = matches!(self.resolved(&sig.ret), Ty::Slice(_) | Ty::Growable(_))
@@ -2850,7 +2853,10 @@ impl<'a> Checker<'a> {
         let expected_ty = self.resolved(expected);
         if matches!(ty, Ty::IntLit) {
             match expected_ty {
-                Ty::Int(int) => ty = Ty::Int(int),
+                Ty::Int(int) => {
+                    ty = Ty::Int(int);
+                    self.refine(expr, &ty);
+                }
                 Ty::Float(float) => ty = Ty::Float(float),
                 _ => {}
             }
@@ -2883,10 +2889,17 @@ impl<'a> Checker<'a> {
             }
             Ty::Named(name, _) => matches!(
                 self.types.get(&name).map(|def| &def.shape),
-                Some(TypeShape::Product(_) | TypeShape::Union(_))
+                Some(TypeShape::Product(_) | TypeShape::Union(_) | TypeShape::Enum(_))
             ),
             _ => false,
         }
+    }
+
+    fn is_inline_scalar_ty(&self, ty: &Ty) -> bool {
+        matches!(
+            self.resolved(ty),
+            Ty::Void | Ty::Bool | Ty::Int(_) | Ty::IntLit | Ty::Float(_)
+        )
     }
 
     fn is_unboxed_option(&self, ty: &Ty) -> bool {
@@ -4218,10 +4231,7 @@ impl<'a> Checker<'a> {
         owner_storage: Option<RegionId>,
         what: &str,
     ) {
-        if !self.region_value_ty(ty) {
-            return;
-        }
-        if self.is_copyable_value_ty(ty, &mut Vec::new()) {
+        if self.is_inline_scalar_ty(ty) {
             return;
         }
         let Some(info) = self.value_regions.get(&value.span) else {
@@ -6846,16 +6856,31 @@ impl<'a> Checker<'a> {
     }
 
     fn has_handle(&self, ty: &Ty) -> bool {
-        self.has_handle_seen(ty, &mut Vec::new())
+        match self.resolved(ty) {
+            Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..) | Ty::Option(_) | Ty::Result(..) => {
+                true
+            }
+            Ty::Named(name, _) => self.types.get(&name).map_or(false, |def| {
+                def.owning
+                    || matches!(
+                        def.shape,
+                        TypeShape::Product(_) | TypeShape::Union(_) | TypeShape::Enum(_)
+                    )
+            }),
+            _ => false,
+        }
     }
 
-    fn has_handle_seen(&self, ty: &Ty, seen: &mut Vec<String>) -> bool {
+    /// A shallow `copy` of a scalar-only product copies its bytes and needs no
+    /// live source afterward; types containing handles still need the source
+    /// storage to outlive the destination.
+    fn has_nested_handle(&self, ty: &Ty, seen: &mut Vec<String>) -> bool {
         let ty = self.resolved(ty);
         match &ty {
             Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..) => true,
-            Ty::Option(item) => self.has_handle_seen(item, seen),
+            Ty::Option(item) => self.has_nested_handle(item, seen),
             Ty::Result(ok, err) => {
-                self.has_handle_seen(ok, seen) || self.has_handle_seen(err, seen)
+                self.has_nested_handle(ok, seen) || self.has_nested_handle(err, seen)
             }
             Ty::Named(name, args) => {
                 let Some(def) = self.types.get(name) else {
@@ -6870,12 +6895,12 @@ impl<'a> Checker<'a> {
                 seen.push(name.clone());
                 let subst = subst_for(&def.params, args);
                 let result = match &def.shape {
-                    TypeShape::Product(fields) => fields
-                        .iter()
-                        .any(|(_, ty)| self.has_handle_seen(&substitute(ty, &subst), seen)),
+                    TypeShape::Product(fields) => fields.iter().any(|(_, ty)| {
+                        self.has_nested_handle(&substitute(ty, &subst), seen)
+                    }),
                     TypeShape::Union(variants) => variants.iter().any(|(_, payload)| {
                         payload.as_ref().map_or(false, |ty| {
-                            self.has_handle_seen(&substitute(ty, &subst), seen)
+                            self.has_nested_handle(&substitute(ty, &subst), seen)
                         })
                     }),
                     TypeShape::Enum(_) | TypeShape::Fn(_, _) => false,
@@ -7264,7 +7289,7 @@ impl<'a> Checker<'a> {
                         span,
                         format!("`copy` cannot copy owning type {ty}; use `clone`"),
                     );
-                } else if self.has_handle(&ty) {
+                } else if self.has_nested_handle(&ty, &mut Vec::new()) {
                     if let Some(dest) = destination {
                         if source_regions
                             .iter()

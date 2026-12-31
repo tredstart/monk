@@ -812,6 +812,397 @@ end
 }
 
 #[test]
+fn scalar_only_struct_store_from_callee_stack_is_rejected() {
+    rejects(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+--@ box void
+stash b =
+  p := (point 42)
+  b.p = p
+end
+
+main =
+  mut b := (new box)
+  (stash b)
+end
+"#);
+    accepts(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+--@ box point void
+stash b p =
+  b.p = p
+end
+
+main =
+  mut b := (new box)
+  p := (new point 42)
+  (stash b p)
+end
+"#);
+}
+
+#[test]
+fn scalar_only_struct_loop_value_in_outer_struct_is_rejected() {
+    rejects(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+main =
+  mut b := (new box)
+  mut i := 0
+  while (< i 2)
+    p := (point i)
+    b.p = p
+    i = (+ i 1)
+  end
+end
+"#);
+    accepts(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+main =
+  region same
+    mut b := (new box)
+    mut i := 0
+    while (< i 2)
+      p := (new point i)
+      b.p = p
+      i = (+ i 1)
+    end
+  end
+end
+"#);
+}
+
+#[test]
+fn fixed_array_field_store_requires_outlives() {
+    rejects(r#"
+type array-box =
+  xs [3]i32
+end
+
+main =
+  mut b := (new array-box)
+  region scratch
+    local := [1 2 3]
+    b.xs = local
+  end
+end
+"#);
+    accepts(r#"
+type array-box =
+  xs [3]i32
+end
+
+main =
+  mut b := (array-box [0 0 0])
+  local := [1 2 3]
+  b.xs = local
+  (println b.xs[0])
+end
+"#);
+    accepts(r#"
+type array-box =
+  xs [3]i32
+end
+
+main =
+  region same
+    mut b := (new array-box)
+    b.xs = [1 2 3]
+  end
+end
+"#);
+}
+
+#[test]
+fn scalar_only_struct_option_payload_requires_outlives() {
+    rejects(r#"
+type point =
+  x i32
+end
+
+type maybe-box =
+  p (option point)
+end
+
+main =
+  mut b := (new maybe-box)
+  region scratch
+    p := (point 42)
+    b.p = (.some p)
+  end
+end
+"#);
+    rejects(r#"
+type point =
+  x i32
+end
+
+type maybe-box =
+  p (option point)
+end
+
+main =
+  region long
+    mut b := (new maybe-box)
+    region short
+      p := (new point 42)
+      b.p = (.some p)
+    end
+  end
+end
+"#);
+    accepts(r#"
+type point =
+  x i32
+end
+
+type maybe-box =
+  p (option point)
+end
+
+main =
+  region same
+    mut b := (new maybe-box)
+    p := (new point 42)
+    b.p = (.some p)
+  end
+end
+"#);
+}
+
+#[test]
+fn scalar_only_struct_append_requires_outlives() {
+    rejects(r#"
+type point =
+  x i32
+end
+
+main =
+  region long
+    mut xs := (new [..]point 0)
+    region short
+      p := (point 42)
+      (append xs p)
+    end
+  end
+end
+"#);
+    accepts(r#"
+type point =
+  x i32
+end
+
+main =
+  region same
+    mut xs := (new [..]point 0)
+    p := (new point 42)
+    (append xs p)
+  end
+end
+"#);
+}
+
+#[test]
+fn scalar_only_struct_match_binding_requires_outlives() {
+    rejects(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+main =
+  region long
+    mut b := (new box)
+    region short
+      p := (point 42)
+      o := (.some p)
+      match o
+      .some q
+        b.p = q
+      .none
+        (say "-")
+      end
+    end
+  end
+end
+"#);
+    accepts(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+main =
+  region same
+    mut b := (new box)
+    p := (new point 42)
+    o := (.some p)
+    match o
+    .some q
+      b.p = q
+    .none
+      (say "-")
+    end
+  end
+end
+"#);
+}
+
+#[test]
+fn scalar_only_struct_if_branch_requires_outlives() {
+    rejects(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+main =
+  region long
+    mut b := (new box)
+    region short
+      p := (point 42)
+      b.p = if true
+        p
+      else
+        (point 0)
+      end
+    end
+  end
+end
+"#);
+    accepts(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+main =
+  region same
+    mut b := (new box)
+    p := (new point 42)
+    b.p = if true
+      p
+    else
+      (new point 0)
+    end
+  end
+end
+"#);
+}
+
+#[test]
+fn scalar_only_struct_callee_field_store_requires_outlives() {
+    rejects(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+--@ box void
+stash b =
+  p := (new point 42)
+  b.p = p
+end
+
+main =
+  mut b := (new box)
+  region short
+    (stash b)
+  end
+  (println "{}" b.p.x)
+end
+"#);
+    rejects(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+--@ box point void
+stash b p =
+  b.p = p
+end
+
+main =
+  mut b := (new box)
+  region short
+    p := (new point 42)
+    (stash b p)
+  end
+  (println "{}" b.p.x)
+end
+"#);
+    accepts(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+--@ box point void
+stash b p =
+  b.p = p
+end
+
+main =
+  region same
+    mut b := (new box)
+    p := (new point 42)
+    (stash b p)
+    (println "{}" b.p.x)
+  end
+end
+"#);
+}
+
+#[test]
 fn stack_values_stay_valid_while_in_scope() {
     accepts(r#"
 --@ []i32 i32

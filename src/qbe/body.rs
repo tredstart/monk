@@ -61,6 +61,21 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.resolve_ty(&ty)
     }
 
+    pub(crate) fn value_ty(&self, expr: &Expr) -> Result<Ty, String> {
+        if let ExprKind::Name(name) = &expr.kind {
+            if let Some(local) = self.lookup_local(name) {
+                return self.resolve_ty(&local.ty);
+            }
+            if let Some(cap) = self.lookup_capture(name) {
+                return self.resolve_ty(&cap.ty);
+            }
+            if let Some(ty) = self.md.global_types.get(name) {
+                return self.resolve_ty(ty);
+            }
+        }
+        self.expr_ty(expr.span)
+    }
+
     pub(crate) fn binding_ty(&self, span: Span) -> Result<Ty, String> {
         let ty = self
             .md
@@ -712,6 +727,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     }
 
     pub(crate) fn lower_stmt(&mut self, stmt: &Stmt, tail_ty: Option<&Ty>) -> Result<Val, String> {
+        let result = self.lower_stmt_inner(stmt, tail_ty);
+        at_span(stmt.span, result)
+    }
+
+    fn lower_stmt_inner(&mut self, stmt: &Stmt, tail_ty: Option<&Ty>) -> Result<Val, String> {
         match &stmt.kind {
             StmtKind::Let {
                 name,
@@ -757,7 +777,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         return Err(format!("cannot assign to immutable `{name}`"));
                     };
                     let val = self.lower_expr(value)?;
-                    let vt = self.expr_ty(value.span)?;
+                    let vt = self.value_ty(value)?;
                     let val = self.coerce_to(val, &vt, &local.ty)?;
                     return self.store_to_ptr(&slot, 0, &local.ty, &val);
                 }
@@ -766,7 +786,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         format!("capture `{name}` used without closure environment")
                     })?;
                     let val = self.lower_expr(value)?;
-                    let vt = self.expr_ty(value.span)?;
+                    let vt = self.value_ty(value)?;
                     let val = self.coerce_to(val, &vt, &cap.ty)?;
                     return self.store_to_ptr(&env, cap.offset, &cap.ty, &val);
                 }
@@ -798,7 +818,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 };
                 let slice_val = self.lower_expr(slice_expr)?;
                 let index_val = self.lower_expr(index)?;
-                let index_ty = self.expr_ty(index.span)?;
+                let index_ty = self.value_ty(index)?;
                 let index_l = self.to_size_l(index_val, &index_ty)?;
                 let val = self.lower_store_value(value, &elem_ty, slice_val.str())?;
                 let ptr = self.slice_at_pointer(&slice_val, &elem_ty, &index_l)?;
@@ -1037,7 +1057,8 @@ impl<'a> Lowerer<'a> {
         )?;
         if fb.md.needs_backing(&ret_ty) { fb.storage.mark_results(&body); }
         let result = fb.lower_block(&body, &ret_ty)?;
-        fb.emit_return(&result, &ret_ty, &mut param_defs)?;
+        let return_span = body.stmts.last().map_or(body.span, |stmt| stmt.span);
+        at_span(return_span, fb.emit_return(&result, &ret_ty, &mut param_defs))?;
         let header = fb.return_header_qty(&ret_ty);
         Ok(fb.finish_fn(&work.symbol, &param_defs, header))
     }
@@ -1066,7 +1087,12 @@ impl<'a> Lowerer<'a> {
         )?;
         if fb.md.needs_backing(&work.ret) { fb.storage.mark_results(&work.body); }
         let result = fb.lower_block(&work.body, &work.ret)?;
-        fb.emit_return(&result, &work.ret, &mut param_defs)?;
+        let return_span = work
+            .body
+            .stmts
+            .last()
+            .map_or(work.body.span, |stmt| stmt.span);
+        at_span(return_span, fb.emit_return(&result, &work.ret, &mut param_defs))?;
         let header = fb.return_header_qty(&work.ret);
         Ok(fb.finish_fn(&work.symbol, &param_defs, header))
     }

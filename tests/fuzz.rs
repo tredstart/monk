@@ -31,6 +31,8 @@ enum Stmt {
     NewList(Var),
     Set(Var, Field, Var),
     Clear(Var, Field),
+    NewPoint(Var),
+    SetPoint(Var, Var),
     Rename(Var),
     Load(Var, Field, Var, Vec<Stmt>),
     ListPush(Var, Var),
@@ -94,7 +96,13 @@ impl Gen<'_> {
         }
     }
 
-    fn body(&mut self, depth: usize, nodes: &mut Vec<Var>, lists: &mut Vec<Var>) -> Vec<Stmt> {
+    fn body(
+        &mut self,
+        depth: usize,
+        nodes: &mut Vec<Var>,
+        lists: &mut Vec<Var>,
+        points: &mut Vec<Var>,
+    ) -> Vec<Stmt> {
         let mut out = Vec::new();
         let len = 1 + self.rng.below(if depth == 0 { 7 } else { 4 });
         for _ in 0..len {
@@ -102,7 +110,7 @@ impl Gen<'_> {
                 break;
             }
             self.budget -= 1;
-            self.stmt(depth, nodes, lists, &mut out);
+            self.stmt(depth, nodes, lists, points, &mut out);
         }
         if out.is_empty() {
             let v = self.id();
@@ -118,11 +126,17 @@ impl Gen<'_> {
         depth: usize,
         nodes: &[Var],
         lists: &[Var],
+        points: &[Var],
         extra: Option<Var>,
     ) -> Vec<Stmt> {
         let mut nodes = nodes.to_vec();
         nodes.extend(extra);
-        self.body(depth + 1, &mut nodes, &mut lists.to_vec())
+        self.body(
+            depth + 1,
+            &mut nodes,
+            &mut lists.to_vec(),
+            &mut points.to_vec(),
+        )
     }
 
     fn stmt(
@@ -130,12 +144,14 @@ impl Gen<'_> {
         depth: usize,
         nodes: &mut Vec<Var>,
         lists: &mut Vec<Var>,
+        points: &mut Vec<Var>,
         out: &mut Vec<Stmt>,
     ) {
-        let choice = self.rng.below(20);
+        let choice = self.rng.below(24);
         let a = self.pick(nodes);
         let b = self.pick(nodes);
         let list = self.pick(lists);
+        let point = self.pick(points);
         let (Some(a), Some(b)) = (a, b) else {
             let v = self.id();
             out.push(Stmt::New(v));
@@ -148,11 +164,20 @@ impl Gen<'_> {
                 out.push(Stmt::New(v));
                 nodes.push(v);
             }
-            3..=6 => {
+            3..=5 => {
                 let f = self.field();
                 out.push(Stmt::Set(a, f, b));
             }
-            7 => {
+            6..=7 if point.is_some() => {
+                let p = point.unwrap();
+                out.push(Stmt::SetPoint(a, p));
+            }
+            8 => {
+                let v = self.id();
+                out.push(Stmt::NewPoint(v));
+                points.push(v);
+            }
+            9 => {
                 let f = self.field();
                 out.push(if self.rng.below(2) == 0 {
                     Stmt::Clear(a, f)
@@ -160,19 +185,19 @@ impl Gen<'_> {
                     Stmt::Rename(a)
                 });
             }
-            8..=9 if depth < 3 => {
+            10..=11 if depth < 3 => {
                 let (f, m) = (self.field(), self.id());
-                let body = self.scoped(depth, nodes, lists, Some(m));
+                let body = self.scoped(depth, nodes, lists, points, Some(m));
                 out.push(Stmt::Load(a, f, m, body));
             }
-            10 if depth < 3 => {
+            12 if depth < 3 => {
                 let m = self.id();
-                let body = self.scoped(depth, nodes, lists, Some(m));
+                let body = self.scoped(depth, nodes, lists, points, Some(m));
                 out.push(Stmt::Returned(a, m, body));
             }
-            11..=13 if depth < 3 => {
+            13..=15 if depth < 3 => {
                 let r = self.id();
-                let body = self.scoped(depth, nodes, lists, None);
+                let body = self.scoped(depth, nodes, lists, points, None);
                 out.push(Stmt::Block(self.rng.below(4) == 0, r, body));
                 if self.in_main {
                     for v in nodes.iter().copied().filter(|v| !self.dead.contains(v)) {
@@ -180,10 +205,10 @@ impl Gen<'_> {
                     }
                 }
             }
-            14..=15 if self.callable > 0 => {
+            16..=17 if self.callable > 0 => {
                 out.push(Stmt::Call(self.rng.below(self.callable), a, b));
             }
-            16 if self.in_main => match list {
+            18 if self.in_main => match list {
                 Some(l) => {
                     let v = self.id();
                     out.push(Stmt::ListPush(l, v));
@@ -195,14 +220,14 @@ impl Gen<'_> {
                     lists.push(l);
                 }
             },
-            17 if self.in_main && depth < 3 => {
+            19 if self.in_main && depth < 3 => {
                 if let Some(l) = list {
                     let m = self.id();
-                    let body = self.scoped(depth, nodes, lists, Some(m));
+                    let body = self.scoped(depth, nodes, lists, points, Some(m));
                     out.push(Stmt::ListLoad(l, m, body));
                 }
             }
-            18 if self.in_main => {
+            20 if self.in_main => {
                 let v = match list {
                     Some(l) if self.rng.below(2) == 0 => l,
                     _ => a,
@@ -210,7 +235,7 @@ impl Gen<'_> {
                 out.push(Stmt::Invalidate(v));
                 self.dead.insert(v);
             }
-            19 if self.in_main => {
+            21 if self.in_main => {
                 let v = self.id();
                 out.push(Stmt::Clone(v, a));
                 nodes.push(v);
@@ -232,7 +257,7 @@ fn generate(rng: &mut Rng) -> Program {
             in_main: false,
             dead: HashSet::new(),
         };
-        funcs.push(g.body(1, &mut vec![0, 1], &mut Vec::new()));
+        funcs.push(g.body(1, &mut vec![0, 1], &mut Vec::new(), &mut Vec::new()));
     }
     let mut g = Gen {
         rng,
@@ -242,14 +267,19 @@ fn generate(rng: &mut Rng) -> Program {
         in_main: true,
         dead: HashSet::new(),
     };
-    let main = g.body(0, &mut Vec::new(), &mut Vec::new());
+    let main = g.body(0, &mut Vec::new(), &mut Vec::new(), &mut Vec::new());
     Program { funcs, main }
 }
 
 // ---------------------------------------------------------------- printer
 
-const PRELUDE: &str = r#"type node =
+const PRELUDE: &str = r#"type point =
+  x i32
+end
+
+type node =
   name []u8
+  pt point
   next (option node)
   prev (option node)
 end
@@ -266,6 +296,7 @@ end
 --@ node void
 show x =
   (say x.name)
+  (println "{}" x.pt.x)
   match x.next
   .some a
     (say a.name)
@@ -325,10 +356,16 @@ fn print_body(out: &mut String, n: usize, body: &[Stmt]) {
     }
     for stmt in body {
         match stmt {
-            Stmt::New(v) => line(out, n, &format!("mut v{v} := (new node (.name \"v{v}\"))")),
+            Stmt::New(v) => line(
+                out,
+                n,
+                &format!("mut v{v} := (new node (.name \"v{v}\" .pt (new point 0)))"),
+            ),
             Stmt::NewList(v) => line(out, n, &format!("mut v{v} := (list .none)")),
             Stmt::Set(a, f, b) => line(out, n, &format!("v{a}.{} = (.some v{b})", field_name(*f))),
             Stmt::Clear(a, f) => line(out, n, &format!("v{a}.{} = .none", field_name(*f))),
+            Stmt::NewPoint(v) => line(out, n, &format!("mut v{v} := (new point {v})")),
+            Stmt::SetPoint(a, b) => line(out, n, &format!("v{a}.pt = v{b}")),
             Stmt::Rename(a) => line(out, n, &format!("v{a}.name = (new []u8 \"zz\")")),
             Stmt::Load(a, f, m, body) => {
                 matched(out, n, &format!("v{a}.{}", field_name(*f)), *m, body)
@@ -338,7 +375,7 @@ fn print_body(out: &mut String, n: usize, body: &[Stmt]) {
                 line(
                     out,
                     n + 1,
-                    &format!("mut v{v} := (new node (.name \"v{v}\"))"),
+                    &format!("mut v{v} := (new node (.name \"v{v}\" .pt (new point 0)))"),
                 );
                 line(out, n + 1, &format!("v{l}.head = (.some v{v})"));
                 line(out, n, "end");
@@ -397,8 +434,12 @@ fn source(p: &Program) -> String {
 
 enum Data {
     Str,
+    Point {
+        x: i32,
+    },
     Node {
         name: usize,
+        pt: usize,
         next: Option<usize>,
         prev: Option<usize>,
     },
@@ -436,10 +477,16 @@ impl Model<'_> {
         id
     }
 
+    fn point(&mut self, x: i32) -> usize {
+        self.alloc(Data::Point { x })
+    }
+
     fn node(&mut self) -> usize {
         let name = self.alloc(Data::Str);
+        let pt = self.point(0);
         self.alloc(Data::Node {
             name,
+            pt,
             next: None,
             prev: None,
         })
@@ -501,6 +548,11 @@ impl Model<'_> {
 
     fn show(&mut self, id: usize) -> Run<()> {
         self.puts(id)?;
+        let pt = match self.live(id)? {
+            Data::Node { pt, .. } => *pt,
+            _ => return Err("model: not a node"),
+        };
+        self.live(pt)?;
         for f in [Field::Next, Field::Prev] {
             if let Some(a) = self.read(id, f)? {
                 self.puts(a)?;
@@ -517,9 +569,22 @@ impl Model<'_> {
             return Ok(*new);
         }
         self.puts(id)?;
+        let pt = match self.live(id)? {
+            Data::Node { pt, .. } => *pt,
+            _ => return Err("model: not a node"),
+        };
+        let x = match self.live(pt)? {
+            Data::Point { x } => *x,
+            _ => return Err("model: not a point"),
+        };
         let next = self.read(id, Field::Next)?;
         let prev = self.read(id, Field::Prev)?;
         let new = self.node();
+        let new_pt = self.point(x);
+        match self.live(new)? {
+            Data::Node { pt, .. } => *pt = new_pt,
+            _ => return Err("model: not a node"),
+        }
         map.insert(id, new);
         for (f, old) in [(Field::Next, next), (Field::Prev, prev)] {
             if let Some(old) = old {
@@ -559,6 +624,18 @@ impl Model<'_> {
                     self.write(get(env, a)?, *f, Some(value))?;
                 }
                 Stmt::Clear(a, f) => self.write(get(env, a)?, *f, None)?,
+                Stmt::NewPoint(v) => {
+                    let id = self.point(*v as i32);
+                    env.insert(*v, id);
+                }
+                Stmt::SetPoint(a, b) => {
+                    let value = get(env, b)?;
+                    let node = get(env, a)?;
+                    match self.live(node)? {
+                        Data::Node { pt, .. } => *pt = value,
+                        _ => return Err("model: not a node"),
+                    }
+                }
                 Stmt::Rename(a) => {
                     let new = self.alloc(Data::Str);
                     match self.live(get(env, a)?)? {
@@ -729,6 +806,9 @@ fn shape(p: &Program) -> String {
         for stmt in body {
             let kind = match stmt {
                 Stmt::New(_) if in_fn => "alloc-in-callee",
+                Stmt::NewPoint(_) if in_fn => "alloc-in-callee",
+                Stmt::NewPoint(_) => "point",
+                Stmt::SetPoint(..) => "point-store",
                 Stmt::Rename(_) if in_fn => "alloc-in-callee",
                 Stmt::Rename(_) => "rename",
                 Stmt::Load(..) => "load",

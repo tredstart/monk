@@ -14,6 +14,19 @@ pub fn lower(program: &Program, checked: &Checked) -> Result<String, String> {
     Lowerer::new(program, checked)?.run()
 }
 
+pub(crate) fn at_span<T>(span: Span, result: Result<T, String>) -> Result<T, String> {
+    result.map_err(|message| {
+        if message.contains(" at line ") {
+            message
+        } else {
+            format!(
+                "{message} at line {}, column {}",
+                span.line, span.column
+            )
+        }
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Layout {
     size: u64,

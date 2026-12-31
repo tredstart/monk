@@ -10,12 +10,17 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     // Implicit wrappers (e.g. T -> option T) must use the same destination
     // as explicit constructors, including when returning from a branch.
     pub(super) fn lower_typed(&mut self, expr: &Expr, expected: Option<&Ty>) -> Result<Val, String> {
+        let result = self.lower_typed_inner(expr, expected);
+        at_span(expr.span, result)
+    }
+
+    fn lower_typed_inner(&mut self, expr: &Expr, expected: Option<&Ty>) -> Result<Val, String> {
         let saved = self.storage.returning;
         self.storage.returning = self.storage.results.contains(&expr.span);
         let value = self.lower_expr_inner(expr)?;
         let value = match expected {
             Some(ty) if !matches!(value, Val::Void) && !matches!(ty, Ty::Void) => {
-                let actual = self.expr_ty(expr.span)?;
+                let actual = self.value_ty(expr)?;
                 self.coerce_to(value, &actual, ty)?
             }
             _ => value,
@@ -484,7 +489,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         } else {
             to
         };
-        if from == to {
+        let val_q = val.qty();
+        if from == to && (val_q.is_none() || val_q == scalar_qty(to)) {
             return Ok(val);
         }
         if matches!(to, Ty::Bool) {
@@ -555,7 +561,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 }
                 return Ok(out);
             }
-            let from_q = scalar_qty(from).unwrap_or(QTy::W);
+            let from_q = val.qty().unwrap_or_else(|| scalar_qty(from).unwrap_or(QTy::W));
             let from_signed = matches!(from, Ty::Int(_)) && is_signed_int(from);
             if matches!(from, Ty::Bool) {
                 let out = if out_q == QTy::L {
@@ -637,14 +643,20 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         val
     }
 
-    pub(super) fn lower_arith(&mut self, name: &str, args: &[Expr]) -> Result<Val, String> {
+    pub(super) fn lower_arith(
+        &mut self,
+        expr: &Expr,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Val, String> {
         if args.len() < 2 {
             return Err(format!("`{name}` takes at least 2 arguments"));
         }
         let arg_tys = args
             .iter()
-            .map(|a| self.expr_ty(a.span))
+            .map(|arg| self.value_ty(arg))
             .collect::<Result<Vec<_>, _>>()?;
+        let result_ty = self.expr_ty(expr.span)?;
         let mut common = None;
         for ty in &arg_tys {
             if is_scalar(ty) {
@@ -668,7 +680,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 }
             }
         }
-        let op_ty = common.unwrap_or(Ty::Int(Int::I32));
+        let op_ty = match (&common, &result_ty) {
+            (Some(Ty::Float(_)), _) => common.clone().unwrap(),
+            (_, Ty::Float(_)) => result_ty.clone(),
+            (Some(Ty::Int(a)), Ty::Int(b)) if b.bits() < a.bits() => Ty::Int(*a),
+            (_, Ty::Int(_)) => result_ty.clone(),
+            (Some(ty), _) => ty.clone(),
+            (None, _) => Ty::Int(Int::I32),
+        };
         let mut vals = Vec::with_capacity(args.len());
         for (arg, ty) in args.iter().zip(arg_tys.iter()) {
             let v = self.lower_expr(arg)?;
@@ -770,6 +789,16 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
             return Ok(left.clone());
         }
+        if matches!(left, Ty::IntLit) {
+            if matches!(right, Ty::Int(_) | Ty::Float(_)) {
+                return Ok(right.clone());
+            }
+        }
+        if matches!(right, Ty::IntLit) {
+            if matches!(left, Ty::Int(_) | Ty::Float(_)) {
+                return Ok(left.clone());
+            }
+        }
         if left == right {
             return Ok(left.clone());
         }
@@ -832,8 +861,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             return Err(format!("`{name}` takes at least 2 arguments"));
         }
         if args.len() == 2 {
-            let lt = self.expr_ty(args[0].span)?;
-            let rt = self.expr_ty(args[1].span)?;
+            let lt = self.value_ty(&args[0])?;
+            let rt = self.value_ty(&args[1])?;
             let ct = self.compare_type(&lt, &rt)?;
             let lv = self.lower_expr(&args[0])?;
             let rv = self.lower_expr(&args[1])?;
@@ -842,10 +871,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             return self.emit_compare(name, lv, rv, &ct);
         }
         let mut prev_val = self.lower_expr(&args[0])?;
-        let mut prev_ty = self.expr_ty(args[0].span)?;
+        let mut prev_ty = self.value_ty(&args[0])?;
         let mut result: Option<Val> = None;
         for arg in &args[1..] {
-            let rt = self.expr_ty(arg.span)?;
+            let rt = self.value_ty(arg)?;
             let ct = self.compare_type(&prev_ty, &rt)?;
             let lv = self.coerce_to(prev_val.clone(), &prev_ty, &ct)?;
             let rv = self.lower_expr(arg)?;
@@ -873,9 +902,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         let mut result: Option<Val> = None;
         let mut prev_val = self.lower_expr(&args[0])?;
-        let mut prev_ty = self.expr_ty(args[0].span)?;
+        let mut prev_ty = self.value_ty(&args[0])?;
         for arg in &args[1..] {
-            let rt = self.expr_ty(arg.span)?;
+            let rt = self.value_ty(arg)?;
             let ct = self.compare_type(&prev_ty, &rt)?;
             let lv = self.coerce_to(prev_val.clone(), &prev_ty, &ct)?;
             let rv = self.lower_expr(arg)?;

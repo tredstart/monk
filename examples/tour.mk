@@ -355,7 +355,7 @@ end
 local-fixed-count =
   --@ [4]i32
   local := [10 20 30 40]
-  buffer := (new fixed-buffer (.values local))
+  buffer := (new fixed-buffer (.values [10 20 30 40]))
   (+ (fixed-length local) (fixed-length buffer.values))
 end
 
