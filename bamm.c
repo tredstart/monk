@@ -1530,4 +1530,33 @@ void bamm_write_stdout(const bamm_slice *s, int newline) {
     }
 }
 
+void bamm_assert_fail(const bamm_slice *msg) {
+    require_init();
+    if (!msg) bamm_panic("assert_fail: null slice");
+    slice_validate(msg, 1, "assert_fail");
+    const uint8_t *src =
+        (const uint8_t *)bamm_handle_at(msg->storage, msg->offset, msg->len);
+    const char prefix[] = "assertion failed: ";
+    size_t pos = 0;
+    while (pos < sizeof(prefix) - 1) {
+        ssize_t n = write(STDERR_FILENO, prefix + pos, sizeof(prefix) - 1 - pos);
+        if (n <= 0) break;
+        pos += (size_t)n;
+    }
+    size_t written = 0;
+    while (written < msg->len) {
+        ssize_t n = write(STDERR_FILENO, src + written, msg->len - written);
+        if (n <= 0) break;
+        written += (size_t)n;
+    }
+    const char nl = '\n';
+    size_t done = 0;
+    while (done < 1) {
+        ssize_t n = write(STDERR_FILENO, &nl + done, 1 - done);
+        if (n <= 0) break;
+        done += (size_t)n;
+    }
+    _exit(1);
+}
+
 // --- non-owning slices ------------------------------------------------------

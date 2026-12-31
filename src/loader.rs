@@ -317,6 +317,9 @@ fn validate_reserved_program(program: &Program, errors: &mut Vec<Error>) {
                 validate_reserved_name(name, item.span, errors);
                 validate_reserved_params(params, errors);
             }
+            ItemKind::Test { body, .. } => {
+                validate_reserved_block(body, errors);
+            }
         }
     }
 }
@@ -498,6 +501,7 @@ fn qualify_program(
                     .entry(name.clone())
                     .or_insert_with(|| format!("extern#{module_key}#{name}"));
             }
+            ItemKind::Test { .. } => {}
         }
     }
     let mut seen_externs = HashSet::new();
@@ -674,6 +678,17 @@ fn qualify_program(
                         },
                         variants,
                     },
+                    span,
+                });
+            }
+            ItemKind::Test { name, body } => {
+                qualifier.scopes.clear();
+                qualifier.type_params.clear();
+                let body = qualifier.rewrite_block(body);
+                out.push(Item {
+                    annotations,
+                    module,
+                    kind: ItemKind::Test { name, body },
                     span,
                 });
             }
@@ -1179,6 +1194,7 @@ fn shift_program(program: &mut Program, base: usize) {
                 }
             }
             ItemKind::Enum { .. } => {}
+            ItemKind::Test { body, .. } => shift_block(body, base),
         }
     }
 }

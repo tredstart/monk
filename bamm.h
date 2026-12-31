@@ -230,4 +230,7 @@ void bamm_format(bamm_arena_id dest, const bamm_piece *pieces, size_t count,
 // partial writes and ignores write errors.
 void bamm_write_stdout(const bamm_slice *s, int newline);
 
+// Report a failed assertion to stderr and terminate with exit status 1.
+void bamm_assert_fail(const bamm_slice *msg);
+
 #endif // BAMM_H

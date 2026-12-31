@@ -45,6 +45,10 @@ pub enum ItemKind {
         symbol: String,
         params: Vec<Param>,
     },
+    Test {
+        name: String,
+        body: Block,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

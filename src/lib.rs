@@ -8,13 +8,14 @@ pub mod qbe;
 pub mod span;
 pub mod summary;
 pub mod template;
+pub mod test_runner;
 
 pub use ast::*;
 pub use check::{check, check_all, check_typed};
 pub use lexer::{Token, TokenKind, lex};
 pub use loader::{Loaded, LoadedFile, load_file, load_file_with_sources};
 pub use parser::parse;
-pub use qbe::lower;
+pub use qbe::{lower, lower_entry};
 pub use span::{Error, Span};
 
 /// Directory containing the BAMM runtime and `core/` library.

@@ -265,7 +265,7 @@ fn build_targets(analysis: &mut Analysis) {
             | ItemKind::Union { head, .. }
             | ItemKind::Enum { head, .. } => ("type", head.name.clone()),
             ItemKind::Extern { name, .. } => ("extern", name.clone()),
-            ItemKind::Import { .. } => continue,
+            ItemKind::Import { .. } | ItemKind::Test { .. } => continue,
         };
         let local_name = name_span_in(&file_tokens[file_index], local_item, &name);
         let target = Target {
@@ -313,6 +313,7 @@ fn hover_item(
             Some(format_extern(name, def))
         }
         ItemKind::Import { path, .. } => Some(format!("module {name} = import \"{path}\"")),
+        ItemKind::Test { .. } => None,
     }
 }
 
@@ -797,7 +798,9 @@ pub(crate) fn walk_item_nodes<'a>(
     match &item.kind {
         ItemKind::Import { .. } | ItemKind::Extern { .. } => {}
         ItemKind::Let { value, .. } => walk_expr_nodes(value, on_expr, on_type),
-        ItemKind::Fn { body, .. } => walk_block_nodes(body, on_expr, on_type),
+        ItemKind::Fn { body, .. } | ItemKind::Test { body, .. } => {
+            walk_block_nodes(body, on_expr, on_type)
+        }
         ItemKind::Type { body, .. } => match body {
             TypeBody::Fields(fields) => {
                 for field in fields {
@@ -964,6 +967,7 @@ fn raw_item_kind_name(item: &Item) -> Option<(&'static str, &str)> {
         ItemKind::Union { head, .. } => Some(("union", &head.name)),
         ItemKind::Enum { head, .. } => Some(("enum", &head.name)),
         ItemKind::Extern { name, .. } => Some(("extern", name)),
+        ItemKind::Test { .. } => None,
     }
 }
 
@@ -2270,6 +2274,7 @@ fn identifier_candidates(repaired: &Repaired, _scan: &CursorScan) -> Vec<Candida
         ("print", "builtin function"),
         ("println", "builtin function"),
         ("format", "builtin function"),
+        ("assert", "builtin function"),
         ("abs", "builtin function"),
         ("min", "builtin function"),
         ("max", "builtin function"),
@@ -2304,7 +2309,7 @@ fn identifier_candidates(repaired: &Repaired, _scan: &CursorScan) -> Vec<Candida
     const KEYWORDS: &[&str] = &[
         "if", "else", "while", "match", "end", "fn", "region", "subregion", "using",
         "owning", "consume", "mut", "type", "union", "enum", "extern", "import",
-        "true", "false", "null", "fail", "and", "or", "not",
+        "test", "true", "false", "null", "fail", "and", "or", "not",
     ];
     let mut out = Vec::new();
     let offset = repaired.marker_start;
@@ -2421,6 +2426,7 @@ fn identifier_candidates(repaired: &Repaired, _scan: &CursorScan) -> Vec<Candida
                     rank: 2,
                 });
             }
+            ItemKind::Test { .. } => {}
         }
     }
     for (name, detail) in BUILTINS {

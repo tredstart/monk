@@ -27,6 +27,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 "print" => return self.lower_print(false, args),
                 "println" => return self.lower_print(true, args),
                 "format" => return self.lower_format(args),
+                "assert" => return self.lower_assert(args),
                 "abs" | "min" | "max" | "clamp" | "mod" => {
                     return self.lower_numeric_builtin(expr, name, args)
                 }
@@ -1700,6 +1701,27 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let env_ptr = self.temp_ptr_offset(&record, 8);
         self.b.emit(format!("storel {env_slot}, {env_ptr}"));
         Ok(Val::Long(record))
+    }
+
+    fn lower_assert(&mut self, args: &[Expr]) -> Result<Val, String> {
+        if args.len() != 2 {
+            return Err("`assert` takes a condition and a message".to_string());
+        }
+        let cond = self.lower_expr(&args[0])?;
+        let cond_w = self.ensure_word(&cond);
+        let ok = self.b.label("assert_ok");
+        let fail = self.b.label("assert_fail");
+        self.b.branch(&cond_w, &ok, &fail);
+        self.b.start_label(&fail);
+        let msg = self.lower_expr(&args[1])?;
+        let ptr = match &msg {
+            Val::Slice(slot) => self.ptr_reg(slot),
+            _ => return Err("assert message is not a slice".to_string()),
+        };
+        self.call_void("$bamm_assert_fail", &[format!("l {ptr}")]);
+        self.b.jump(&ok);
+        self.b.start_label(&ok);
+        Ok(Val::Void)
     }
 
     fn lower_print(&mut self, newline: bool, args: &[Expr]) -> Result<Val, String> {

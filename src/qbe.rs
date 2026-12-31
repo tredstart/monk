@@ -11,7 +11,11 @@ mod frame;
 use frame::{Frames, Size};
 
 pub fn lower(program: &Program, checked: &Checked) -> Result<String, String> {
-    Lowerer::new(program, checked)?.run()
+    lower_entry(program, checked, "main")
+}
+
+pub fn lower_entry(program: &Program, checked: &Checked, entry: &str) -> Result<String, String> {
+    Lowerer::new(program, checked, entry)?.run()
 }
 
 pub(crate) fn at_span<T>(span: Span, result: Result<T, String>) -> Result<T, String> {
@@ -559,9 +563,9 @@ fn pure_initializer(expr: &Expr) -> bool {
     }
 }
 
-fn reachable_values(program: &Program) -> HashSet<&str> {
+fn reachable_values<'a>(program: &'a Program, entry: &'a str) -> HashSet<&'a str> {
     let mut defs = HashMap::new();
-    let mut pending = vec!["main"];
+    let mut pending = vec![entry];
     for item in &program.items {
         match &item.kind {
             ItemKind::Let { name, value } => {
@@ -599,6 +603,7 @@ fn reachable_values(program: &Program) -> HashSet<&str> {
 struct Lowerer<'a> {
     program: &'a Program,
     checked: &'a Checked,
+    entry: String,
     global_types: HashMap<String, Ty>,
     global_order: Vec<String>,
     global_syms: HashMap<String, String>,
@@ -619,10 +624,11 @@ struct Lowerer<'a> {
 }
 
 impl<'a> Lowerer<'a> {
-    fn new(program: &'a Program, checked: &'a Checked) -> Result<Self, String> {
+    fn new(program: &'a Program, checked: &'a Checked, entry: &str) -> Result<Self, String> {
         let mut lowerer = Lowerer {
             program,
             checked,
+            entry: entry.to_string(),
             global_types: HashMap::new(),
             global_order: Vec::new(),
             global_syms: HashMap::new(),
@@ -641,7 +647,7 @@ impl<'a> Lowerer<'a> {
             closure_id: 0,
             extern_type_defs: Vec::new(),
         };
-        let reachable = reachable_values(program);
+        let reachable = reachable_values(program, entry);
         for (index, item) in program.items.iter().enumerate() {
             match &item.kind {
                 ItemKind::Let { name, .. } if reachable.contains(name.as_str()) => {
@@ -744,16 +750,17 @@ impl<'a> Lowerer<'a> {
         }
         // Checking has already visited every definition. Emit only functions
         // reached from global initializers and main, including function values.
-        if !self.fn_items.contains_key("main") {
-            return Err("program has no `main`".to_string());
+        let entry = self.entry.clone();
+        if !self.fn_items.contains_key(&entry) {
+            return Err(format!("program has no `{entry}`"));
         }
         let main_sig = self
             .checked
             .values
-            .get("main")
+            .get(&entry)
             .and_then(|v| v.sig.clone())
-            .ok_or_else(|| "missing signature for `main`".to_string())?;
-        let main_symbol = self.ensure_top_fn("main", TypeSubst::default());
+            .ok_or_else(|| format!("missing signature for `{entry}`"))?;
+        let main_symbol = self.ensure_top_fn(&entry, TypeSubst::default());
 
         while let Some(work) = self.queue.pop_front() {
             match work {

@@ -68,6 +68,30 @@ monk path/to/program.mk
 
 Set `MONK_HOME` to override the runtime and `core/` library location.
 
+# Tests
+
+Tests can live in any `.mk` file as top-level `test` blocks:
+
+```monk
+test "addition" =
+  (assert (= (+ 1 2) 3) "1 + 2 should be 3")
+end
+```
+
+Run the tests in one file:
+
+```sh
+monk test path/to/file.mk
+```
+
+Run every `.mk` file with tests under the current directory (skipping hidden directories, `build/`, and `target/`):
+
+```sh
+monk test
+```
+
+Each passing test prints `test "<name>" ... ok`. `(assert condition "message")` exits with status 1 and prints `assertion failed: <message>` to stderr when the condition is `false`. Test blocks are ignored during normal compilation and are not included in the resulting binary.
+
 # Development
 
 Checkout builds reuse `build/bamm.o` and rebuild it when `bamm.c` or `bamm.h` changes.

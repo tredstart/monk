@@ -52,7 +52,14 @@ impl Parser {
         if self.at_word("import") {
             return Err(self.error("imports must be bound: `name = import \"path\"`"));
         }
-        let kind = if self.at_word("type") {
+        let kind = if self.at_word("test")
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|token| &token.kind),
+                Some(TokenKind::Str(_))
+            )
+        {
+            self.test_decl()?
+        } else if self.at_word("type") {
             self.type_decl()?
         } else if self.at_word("union") {
             self.union_decl()?
@@ -101,6 +108,43 @@ impl Parser {
         Ok(ItemKind::Let { name, value })
     }
 
+
+    fn test_decl(&mut self) -> Result<ItemKind, Error> {
+        let start = self.peek().span;
+        self.expect_word("test")?;
+        let name = match self.peek().kind.clone() {
+            TokenKind::Str(name) => {
+                self.bump();
+                name
+            }
+            _ => return Err(self.error("test needs a string name")),
+        };
+        let eq = self.expect(&TokenKind::Eq, "`=`")?.span;
+        let body = if self.at_word("end") {
+            self.bump();
+            Block {
+                stmts: Vec::new(),
+                span: self.span_from(start),
+            }
+        } else if self.peek().span.line > eq.line {
+            let body = self.block_until(&["end"])?;
+            self.expect_word("end")?;
+            body
+        } else {
+            let value = self.expr(true)?;
+            self.expect_word("end")?;
+            let span = self.span_from(value.span);
+            Block {
+                stmts: vec![Stmt {
+                    annotations: Vec::new(),
+                    kind: StmtKind::Expr(value),
+                    span,
+                }],
+                span,
+            }
+        };
+        Ok(ItemKind::Test { name, body })
+    }
 
     fn extern_decl(&mut self) -> Result<ItemKind, Error> {
         self.expect_word("extern")?;

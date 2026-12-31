@@ -22,7 +22,7 @@ fn item<'a>(program: &'a monk::Program, name: &str) -> &'a ItemKind {
                 head: monk::TypeHead { name: item, .. },
                 ..
             } => item == name,
-            ItemKind::Import { .. } | ItemKind::Extern { .. } => false,
+            ItemKind::Import { .. } | ItemKind::Extern { .. } | ItemKind::Test { .. } => false,
         })
         .unwrap()
 }
@@ -503,4 +503,32 @@ fn rejects_non_positive_fixed_array_lengths() {
             error.message
         );
     }
+}
+
+#[test]
+fn parses_test_blocks() {
+    let program = parse(
+        r#"
+test "one line" = (assert true "ok") end
+
+test "block" =
+  x := 1
+  (assert (= x 1) "x")
+end
+
+// a definition may still be named test
+test = 1
+"#,
+    )
+    .unwrap();
+    let tests: Vec<_> = program
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Test { name, body } => Some((name.as_str(), body.stmts.len())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tests, vec![("one line", 1), ("block", 2)]);
+    assert!(matches!(item(&program, "test"), ItemKind::Let { .. }));
 }

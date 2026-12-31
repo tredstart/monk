@@ -4003,7 +4003,7 @@ impl<'a> Checker<'a> {
                     "as" | "len" | "invalidate" | "append" | "table-entries"
                     | "not" | "+" | "-" | "*" | "/" | "%" | "<" | "<=" | ">" | ">="
                     | "=" | "not=" | "and" | "or" | "abs" | "min" | "max" | "clamp"
-                    | "mod" | "print" | "println" => {}
+                    | "mod" | "print" | "println" | "assert" => {}
                     _ if self.types.contains_key(name) => {
                         out.insert(self.summary_alloc_origin());
                     }
@@ -8037,6 +8037,7 @@ impl<'a> Checker<'a> {
         match name {
             "print" | "println" => Some(self.print_call(name, args, span)),
             "format" => Some(self.format_call(args, span)),
+            "assert" => Some(self.assert_call(args, span)),
             "abs" | "min" | "max" | "clamp" | "mod" => {
                 Some(self.numeric_builtin_call(name, args, span, expected))
             }
@@ -8053,6 +8054,26 @@ impl<'a> Checker<'a> {
 
     fn print_call(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
         self.check_format_call(name, args, span);
+        self.set_last_region(self.current_region());
+        Ty::Void
+    }
+
+    fn assert_call(&mut self, args: &[Expr], span: Span) -> Ty {
+        if !self.check_arity("assert", args, 2, span) {
+            self.set_last_region(self.current_region());
+            return Ty::Void;
+        }
+        self.expr(&args[0], &Ty::Bool);
+        let actual = self.expr(&args[1], &Ty::Unknown);
+        let actual = self.resolved(&actual);
+        if !matches!(actual, Ty::Unknown | Ty::Slice(_))
+            || matches!(&actual, Ty::Slice(inner) if !matches!(self.resolved(inner), Ty::Int(Int::U8)))
+        {
+            self.error(
+                args[1].span,
+                format!("`assert` needs a byte-slice message, found {actual}"),
+            );
+        }
         self.set_last_region(self.current_region());
         Ty::Void
     }
@@ -9624,7 +9645,7 @@ fn format_variants(names: &[String]) -> String {
 pub(crate) fn is_reserved_name(name: &str) -> bool {
     matches!(
         name,
-        "print" | "println" | "format" | "abs" | "min" | "max" | "clamp" | "mod"
+        "print" | "println" | "format" | "assert" | "abs" | "min" | "max" | "clamp" | "mod"
     )
 }
 

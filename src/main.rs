@@ -95,6 +95,7 @@ fn main() {
         Some("definition") => run_definition(&argv[1..]),
         Some("symbols") => run_symbols(&argv[1..]),
         Some("complete") => run_complete(&argv[1..]),
+        Some("test") => run_test(&argv[1..]),
         _ => run_compile(argv),
     };
     process::exit(code);
@@ -175,7 +176,132 @@ fn run_compile(argv: Vec<String>) -> i32 {
 }
 
 fn usage() -> &'static str {
-    "usage: monk [--emit-qbe] [-L dir] [-l lib] <file.mk>\n       monk check [--stdin] <file.mk>\n       monk hover [--stdin] <file.mk> <line> <col>\n       monk definition [--stdin] <file.mk> <line> <col>\n       monk symbols [--stdin] <file.mk>\n       monk complete [--stdin] <file.mk> <line> <col>"
+    "usage: monk [--emit-qbe] [-L dir] [-l lib] <file.mk>\n       monk check [--stdin] <file.mk>\n       monk hover [--stdin] <file.mk> <line> <col>\n       monk definition [--stdin] <file.mk> <line> <col>\n       monk symbols [--stdin] <file.mk>\n       monk complete [--stdin] <file.mk> <line> <col>\n       monk test [file.mk]"
+}
+
+fn run_test(args: &[String]) -> i32 {
+    match args {
+        [] => run_all_tests(),
+        [path] if !path.starts_with('-') => run_test_path(Path::new(path)),
+        _ => {
+            eprintln!("monk test: expected at most one file\n{}", usage());
+            2
+        }
+    }
+}
+
+fn run_test_path(path: &Path) -> i32 {
+    let fallback = path.to_string_lossy().into_owned();
+    let loaded = monk::load_file_with_sources(path, None, &HashMap::new());
+    if !loaded.errors.is_empty() {
+        print_errors(&loaded, &loaded.errors, &fallback);
+        return 1;
+    }
+    let Some(entry) = loaded.files.iter().find(|file| file.entry) else {
+        eprintln!("{fallback}: no entry file loaded");
+        return 1;
+    };
+    let Some(prepared) = monk::test_runner::prepare_tests(&loaded.program, entry.start, entry.end())
+    else {
+        println!("no tests found in {}", path.display());
+        return 0;
+    };
+    let checked = match monk::check_typed(&prepared.program) {
+        Ok(checked) => checked,
+        Err(errors) => {
+            print_errors(&loaded, &errors, &fallback);
+            return 1;
+        }
+    };
+    let qbe = match monk::lower_entry(&prepared.program, &checked, &prepared.entry) {
+        Ok(qbe) => qbe,
+        Err(error) => {
+            eprintln!("{fallback}: {error}");
+            return 1;
+        }
+    };
+    let binary = match build(path, &qbe, &[], &[]) {
+        Ok(binary) => binary,
+        Err(error) => {
+            eprintln!("{fallback}: {error}");
+            return 1;
+        }
+    };
+    run_test_binary(&binary, &fallback)
+}
+
+fn run_test_binary(binary: &Path, fallback: &str) -> i32 {
+    match Command::new(binary).status() {
+        Ok(status) => {
+            if status.success() {
+                0
+            } else {
+                status.code().unwrap_or(1).max(1)
+            }
+        }
+        Err(error) => {
+            eprintln!("{fallback}: failed to run tests: {error}");
+            1
+        }
+    }
+}
+
+fn collect_test_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if name.starts_with('.') || matches!(name.as_ref(), "build" | "target") {
+                continue;
+            }
+            collect_test_files(&path, out);
+        } else if file_type.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("mk") {
+            out.push(path);
+        }
+    }
+}
+
+fn run_all_tests() -> i32 {
+    let mut files = Vec::new();
+    collect_test_files(Path::new("."), &mut files);
+    let mut found = false;
+    let mut failed = false;
+    for path in files {
+        let Ok(source) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(program) = monk::parse(&source) else {
+            continue;
+        };
+        if !program
+            .items
+            .iter()
+            .any(|item| matches!(item.kind, monk::ItemKind::Test { .. }))
+        {
+            continue;
+        }
+        found = true;
+        if run_test_path(&path) != 0 {
+            failed = true;
+        }
+    }
+    if !found {
+        println!("no tests found");
+        0
+    } else if failed {
+        1
+    } else {
+        0
+    }
 }
 
 fn error_path(loaded: &monk::Loaded, span: monk::Span, fallback: &str) -> String {
