@@ -32,13 +32,23 @@ build/bamm.o: bamm.c bamm.h
 	$(CC) $(CFLAGS) -fPIC -c bamm.c -o $@.tmp
 	mv $@.tmp $@
 
-install: build/bamm.o
+build/bamm-prof.o: bamm.c bamm.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -DBAMM_PROFILE -g -fPIC -c bamm.c -o $@.tmp
+	mv $@.tmp $@
+
+build/monk-profile: scripts/monk-profile.mk build/bamm.o
+	cargo build --release --target-dir "$(CARGO_TARGET_DIR)"
+	MONK_HOME="$(CURDIR)" "$(CARGO_TARGET_DIR)/release/monk" scripts/monk-profile.mk
+
+install: build/bamm.o build/bamm-prof.o build/monk-profile
 	cargo build --release --target-dir "$(CARGO_TARGET_DIR)"
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -d $(DESTDIR)$(PREFIX)/lib/monk/core
 	install -m 755 $(CARGO_TARGET_DIR)/release/monk $(DESTDIR)$(PREFIX)/bin/monk
+	install -m 755 build/monk-profile $(DESTDIR)$(PREFIX)/bin/monk-profile
 	install -m 644 bamm.c bamm.h $(DESTDIR)$(PREFIX)/lib/monk/
-	install -m 644 build/bamm.o $(DESTDIR)$(PREFIX)/lib/monk/
+	install -m 644 build/bamm.o build/bamm-prof.o $(DESTDIR)$(PREFIX)/lib/monk/
 	install -m 644 core/*.mk $(DESTDIR)$(PREFIX)/lib/monk/core/
 
 clean:

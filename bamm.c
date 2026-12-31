@@ -8,6 +8,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef BAMM_PROFILE
+#include <elf.h>
+#include <link.h>
+#endif
 
 int bamm_argc = 0;
 char **bamm_argv = NULL;
@@ -129,6 +133,54 @@ typedef struct bamm_state {
 
 static bamm_state g;
 
+#ifdef BAMM_PROFILE
+typedef struct bamm_profile_site {
+    uintptr_t site;
+    size_t live_handles;
+    size_t live_bytes;
+    size_t peak_handles;
+    size_t peak_bytes;
+    size_t allocs;
+    size_t total_bytes;
+} bamm_profile_site;
+
+typedef struct bamm_profile_entry {
+    bamm_handle_entry *entry;
+    size_t site;
+} bamm_profile_entry;
+
+typedef struct bamm_profile {
+    bamm_profile_site *sites;
+    size_t site_len;
+    size_t site_cap;
+    bamm_profile_entry *entries;
+    size_t entry_cap;
+    size_t entry_len;
+    size_t entry_fill;
+    size_t live_handles;
+    size_t live_bytes;
+    size_t peak_handles;
+    size_t peak_bytes;
+    size_t allocs;
+    size_t total_bytes;
+} bamm_profile;
+
+typedef struct bamm_elf {
+    uint8_t *data;
+    size_t size;
+    Elf64_Sym *syms;
+    size_t n_syms;
+    const char *strs;
+    size_t str_size;
+    uintptr_t bias;
+} bamm_elf;
+
+static bamm_profile p;
+static bamm_elf elf_syms;
+
+#define BAMM_PROFILE_TOMBSTONE ((bamm_handle_entry *)(uintptr_t)1)
+#endif
+
 #define BAMM_ASSERT(cond, msg)                                                 \
     do {                                                                       \
         if (!(cond)) bamm_panic("assert failed: %s", msg);                    \
@@ -220,6 +272,361 @@ static void sys_free(void *p, size_t size) {
     g.live_meta_bytes -= n;
     if (munmap(p, n) != 0) bamm_panic("munmap failed");
 }
+
+#ifdef BAMM_PROFILE
+static size_t profile_hash(const void *ptr) {
+    uint64_t x = (uint64_t)(uintptr_t)ptr;
+    x ^= x >> 33;
+    x *= UINT64_C(0xff51afd7ed558ccd);
+    x ^= x >> 33;
+    return (size_t)x;
+}
+
+static void profile_map_grow(void) {
+    size_t cap = p.entry_cap ? p.entry_cap * 2 : 64;
+    bamm_profile_entry *tab = calloc(cap, sizeof *tab);
+    if (!tab) bamm_panic("out of memory");
+    for (size_t i = 0; i < p.entry_cap; i++) {
+        bamm_handle_entry *e = p.entries[i].entry;
+        if (!e || e == BAMM_PROFILE_TOMBSTONE) continue;
+        size_t slot = profile_hash(e) & (cap - 1);
+        while (tab[slot].entry) slot = (slot + 1) & (cap - 1);
+        tab[slot] = p.entries[i];
+    }
+    free(p.entries);
+    p.entries = tab;
+    p.entry_cap = cap;
+    p.entry_fill = p.entry_len;
+}
+
+static void profile_map_put(bamm_handle_entry *e, size_t site) {
+    if (p.entry_cap == 0 || (p.entry_fill + 1) * 4 > p.entry_cap * 3)
+        profile_map_grow();
+    size_t mask = p.entry_cap - 1;
+    size_t i = profile_hash(e) & mask;
+    size_t tomb = SIZE_MAX;
+    while (p.entries[i].entry != NULL) {
+        if (p.entries[i].entry == BAMM_PROFILE_TOMBSTONE) {
+            if (tomb == SIZE_MAX) tomb = i;
+        } else if (p.entries[i].entry == e) {
+            p.entries[i].site = site;
+            return;
+        }
+        i = (i + 1) & mask;
+    }
+    if (tomb == SIZE_MAX) {
+        p.entry_fill++;
+        tomb = i;
+    }
+    p.entries[tomb].entry = e;
+    p.entries[tomb].site = site;
+    p.entry_len++;
+}
+
+static size_t profile_map_find(bamm_handle_entry *e) {
+    if (p.entry_cap == 0) return SIZE_MAX;
+    size_t mask = p.entry_cap - 1;
+    size_t i = profile_hash(e) & mask;
+    while (p.entries[i].entry != NULL) {
+        if (p.entries[i].entry == e) return i;
+        i = (i + 1) & mask;
+    }
+    return SIZE_MAX;
+}
+static size_t profile_site_index(uintptr_t site) {
+    for (size_t i = 0; i < p.site_len; i++)
+        if (p.sites[i].site == site) return i;
+    if (p.site_len == p.site_cap) {
+        size_t cap = p.site_cap ? p.site_cap * 2 : 32;
+        bamm_profile_site *sites = realloc(p.sites, cap * sizeof *sites);
+        if (!sites) bamm_panic("out of memory");
+        memset(sites + p.site_len, 0,
+               (cap - p.site_len) * sizeof *sites);
+        p.sites = sites;
+        p.site_cap = cap;
+    }
+    size_t idx = p.site_len++;
+    p.sites[idx].site = site;
+    return idx;
+}
+
+static void bamm_profile_alloc(bamm_handle_entry *e, size_t size,
+                               void *site) {
+    size_t idx = profile_site_index((uintptr_t)site);
+    bamm_profile_site *s = &p.sites[idx];
+    s->allocs++;
+    s->total_bytes += size;
+    s->live_handles++;
+    s->live_bytes += size;
+    if (s->live_handles > s->peak_handles) s->peak_handles = s->live_handles;
+    if (s->live_bytes > s->peak_bytes) s->peak_bytes = s->live_bytes;
+    p.allocs++;
+    p.total_bytes += size;
+    p.live_handles++;
+    p.live_bytes += size;
+    if (p.live_handles > p.peak_handles) p.peak_handles = p.live_handles;
+    if (p.live_bytes > p.peak_bytes) p.peak_bytes = p.live_bytes;
+    profile_map_put(e, idx);
+}
+
+static void bamm_profile_free(bamm_handle_entry *e) {
+    size_t slot = profile_map_find(e);
+    if (slot == SIZE_MAX) return;
+    bamm_profile_site *s = &p.sites[p.entries[slot].site];
+    size_t size = e->size;
+    BAMM_ASSERT(s->live_handles > 0 && s->live_bytes >= size,
+                "profile site accounting underflow");
+    BAMM_ASSERT(p.live_handles > 0 && p.live_bytes >= size,
+                "profile total accounting underflow");
+    s->live_handles--;
+    s->live_bytes -= size;
+    p.live_handles--;
+    p.live_bytes -= size;
+    p.entries[slot].entry = BAMM_PROFILE_TOMBSTONE;
+    p.entry_len--;
+}
+
+static int profile_find_base(struct dl_phdr_info *info, size_t size,
+                             void *data) {
+    (void)size;
+    if (info->dlpi_name == NULL || info->dlpi_name[0] == '\0') {
+        *(uintptr_t *)data = (uintptr_t)info->dlpi_addr;
+        return 1;
+    }
+    return 0;
+}
+
+static void profile_elf_free(void) {
+    free(elf_syms.data);
+    memset(&elf_syms, 0, sizeof elf_syms);
+}
+
+static void profile_elf_load(void) {
+    memset(&elf_syms, 0, sizeof elf_syms);
+    FILE *f = fopen("/proc/self/exe", "rb");
+    if (!f) return;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return; }
+    long end = ftell(f);
+    if (end <= 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return; }
+    uint8_t *data = malloc((size_t)end);
+    if (!data) { fclose(f); return; }
+    if (fread(data, 1, (size_t)end, f) != (size_t)end) {
+        free(data);
+        fclose(f);
+        return;
+    }
+    fclose(f);
+    if ((size_t)end < sizeof(Elf64_Ehdr)) { free(data); return; }
+    Elf64_Ehdr *eh = (Elf64_Ehdr *)data;
+    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 ||
+        eh->e_ident[EI_CLASS] != ELFCLASS64 ||
+        eh->e_ident[EI_DATA] != ELFDATA2LSB || eh->e_shoff == 0 ||
+        eh->e_shentsize < sizeof(Elf64_Shdr) || eh->e_shnum == 0) {
+        free(data);
+        return;
+    }
+    size_t sh_bytes = (size_t)eh->e_shnum * eh->e_shentsize;
+    if (eh->e_shoff > (uint64_t)end ||
+        sh_bytes > (size_t)end - (size_t)eh->e_shoff) {
+        free(data);
+        return;
+    }
+    Elf64_Shdr *sections = (Elf64_Shdr *)(data + eh->e_shoff);
+    uintptr_t bias = 0;
+    dl_iterate_phdr(profile_find_base, &bias);
+    for (int pass = 0; pass < 2 && !elf_syms.syms; pass++) {
+        uint32_t want = pass == 0 ? SHT_SYMTAB : SHT_DYNSYM;
+        for (size_t i = 0; i < eh->e_shnum; i++) {
+            Elf64_Shdr *sym_sh = &sections[i];
+            if (sym_sh->sh_type != want || sym_sh->sh_entsize == 0 ||
+                sym_sh->sh_link >= eh->e_shnum ||
+                sym_sh->sh_size % sym_sh->sh_entsize != 0)
+                continue;
+            Elf64_Shdr *str_sh = &sections[sym_sh->sh_link];
+            if (sym_sh->sh_offset > (uint64_t)end ||
+                sym_sh->sh_size > (uint64_t)end - sym_sh->sh_offset ||
+                str_sh->sh_offset > (uint64_t)end ||
+                str_sh->sh_size > (uint64_t)end - str_sh->sh_offset ||
+                str_sh->sh_size == 0)
+                continue;
+            elf_syms.syms = (Elf64_Sym *)(data + sym_sh->sh_offset);
+            elf_syms.n_syms = sym_sh->sh_size / sym_sh->sh_entsize;
+            elf_syms.strs = (const char *)(data + str_sh->sh_offset);
+            elf_syms.str_size = str_sh->sh_size;
+            break;
+        }
+    }
+    if (!elf_syms.syms) { free(data); return; }
+    elf_syms.data = data;
+    elf_syms.size = (size_t)end;
+    elf_syms.bias = bias;
+}
+static const char *profile_symbol_name(uintptr_t addr, uintptr_t *start) {
+    if (!elf_syms.syms) return NULL;
+    const char *best = NULL;
+    uintptr_t best_val = 0;
+    size_t best_size = 0;
+    for (size_t i = 0; i < elf_syms.n_syms; i++) {
+        Elf64_Sym *sym = &elf_syms.syms[i];
+        if (sym->st_shndx == SHN_UNDEF ||
+            ELF64_ST_TYPE(sym->st_info) != STT_FUNC || sym->st_name == 0 ||
+            sym->st_name >= elf_syms.str_size)
+            continue;
+        const char *name = elf_syms.strs + sym->st_name;
+        if (!*name ||
+            !memchr(name, '\0', elf_syms.str_size - sym->st_name))
+            continue;
+        uintptr_t val = elf_syms.bias + (uintptr_t)sym->st_value;
+        size_t size = (size_t)sym->st_size;
+        int hit = size ? (addr >= val && addr - val < size) : addr == val;
+        if (!hit) continue;
+        if (!best || (size && (!best_size || size < best_size))) {
+            best = name;
+            best_val = val;
+            best_size = size;
+        }
+    }
+    if (best) *start = best_val;
+    return best;
+}
+
+static void profile_describe(uintptr_t addr, char *buf, size_t cap) {
+    uintptr_t start = 0;
+    const char *name = profile_symbol_name(addr, &start);
+    if (!name) {
+        snprintf(buf, cap, "0x%lx", (unsigned long)addr);
+        return;
+    }
+    uintptr_t off = addr - start;
+    if (off)
+        snprintf(buf, cap, "%s+0x%lx", name, (unsigned long)off);
+    else
+        snprintf(buf, cap, "%s", name);
+}
+
+static int profile_site_cmp(const void *a, const void *b) {
+    const bamm_profile_site *x = a;
+    const bamm_profile_site *y = b;
+    if (x->live_bytes != y->live_bytes)
+        return x->live_bytes < y->live_bytes ? 1 : -1;
+    if (x->peak_bytes != y->peak_bytes)
+        return x->peak_bytes < y->peak_bytes ? 1 : -1;
+    if (x->total_bytes != y->total_bytes)
+        return x->total_bytes < y->total_bytes ? 1 : -1;
+    return x->site < y->site ? -1 : x->site > y->site ? 1 : 0;
+}
+
+static void bamm_profile_start(void) {
+    memset(&p, 0, sizeof p);
+}
+
+static void bamm_profile_release(void) {
+    free(p.entries);
+    free(p.sites);
+    memset(&p, 0, sizeof p);
+}
+static void profile_write_tsv(FILE *out, const bamm_stats *st,
+                              const bamm_profile_site *sites) {
+    fprintf(out, "version\t1\n");
+    fprintf(out,
+            "totals\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t"
+            "%zu\t%zu\t%zu\t%zu\n",
+            p.live_handles, p.live_bytes, p.peak_handles, p.peak_bytes,
+            p.allocs, p.total_bytes, st->committed_bytes, st->arena_bytes,
+            st->internal_bytes, st->live_arenas, st->storage_arenas,
+            st->open_contexts, st->orphan_storages);
+    for (size_t i = 0; i < p.site_len; i++) {
+        const bamm_profile_site *s = &sites[i];
+        char name[256];
+        profile_describe(s->site, name, sizeof name);
+        fprintf(out, "site\t%lx\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t%s\n",
+                (unsigned long)s->site, s->live_handles, s->live_bytes,
+                s->peak_handles, s->peak_bytes, s->allocs, s->total_bytes,
+                name);
+    }
+}
+
+static void profile_write_human(FILE *out, const bamm_stats *st,
+                                const bamm_profile_site *sites) {
+    size_t churn = p.total_bytes >= p.live_bytes
+                       ? p.total_bytes - p.live_bytes : 0;
+    size_t gap = p.peak_bytes >= p.live_bytes
+                     ? p.peak_bytes - p.live_bytes : 0;
+    size_t unused = st->committed_bytes >= p.live_bytes
+                        ? st->committed_bytes - p.live_bytes : 0;
+    fprintf(out, "bamm memory profile (compile-time BAMM_PROFILE)\n");
+    fprintf(out, "  live: %zu B in %zu handles\n", p.live_bytes,
+            p.live_handles);
+    fprintf(out, "  peak: %zu B in %zu handles\n", p.peak_bytes,
+            p.peak_handles);
+    fprintf(out, "  allocated: %zu B in %zu allocations\n", p.total_bytes,
+            p.allocs);
+    fprintf(out,
+            "  committed: %zu B, arena reserved: %zu B, metadata: %zu B\n",
+            st->committed_bytes, st->arena_bytes, st->internal_bytes);
+    fprintf(out,
+            "  churn (allocated-live): %zu B, peak-live: %zu B, "
+            "committed-live: %zu B\n",
+            churn, gap, unused);
+    fprintf(out, "  %-12s %-12s %-8s %-8s %-12s %s\n", "live_B", "peak_B",
+            "live_h", "allocs", "total_B", "site");
+    for (size_t i = 0; i < p.site_len; i++) {
+        const bamm_profile_site *s = &sites[i];
+        char name[256];
+        profile_describe(s->site, name, sizeof name);
+        fprintf(out, "  %-12zu %-12zu %-8zu %-8zu %-12zu %s\n",
+                s->live_bytes, s->peak_bytes, s->live_handles, s->allocs,
+                s->total_bytes, name);
+    }
+}
+
+static void bamm_profile_report(void) {
+    bamm_stats st;
+    bamm_stats_get(&st);
+    profile_elf_load();
+    bamm_profile_site *sorted = NULL;
+    if (p.site_len) {
+        sorted = malloc(p.site_len * sizeof *sorted);
+        if (sorted) {
+            memcpy(sorted, p.sites, p.site_len * sizeof *sorted);
+            qsort(sorted, p.site_len, sizeof *sorted, profile_site_cmp);
+        }
+    }
+    const bamm_profile_site *sites = sorted ? sorted : p.sites;
+    const char *path = getenv("BAMM_PROFILE_OUT");
+    FILE *f = path && *path ? fopen(path, "w") : NULL;
+    if (f) {
+        profile_write_tsv(f, &st, sites);
+        fclose(f);
+    } else {
+        if (path && *path)
+            fprintf(stderr, "bamm profile: cannot write %s\n", path);
+        profile_write_human(stderr, &st, sites);
+    }
+    free(sorted);
+    profile_elf_free();
+}
+
+#endif
+
+#ifdef BAMM_PROFILE
+#define BAMM_SITE() __builtin_return_address(0)
+#define BAMM_SITE_PARAM , void *site
+#define BAMM_SITE_ARG(site) , (site)
+#define BAMM_PROFILE_ALLOC(e, size, site) bamm_profile_alloc((e), (size), (site))
+#define BAMM_PROFILE_FREE(e) bamm_profile_free(e)
+#define BAMM_PROFILE_START() bamm_profile_start()
+#define BAMM_PROFILE_REPORT() bamm_profile_report()
+#define BAMM_PROFILE_RELEASE() bamm_profile_release()
+#else
+#define BAMM_SITE_PARAM
+#define BAMM_SITE_ARG(site)
+#define BAMM_PROFILE_ALLOC(e, size, site) ((void)0)
+#define BAMM_PROFILE_FREE(e) ((void)0)
+#define BAMM_PROFILE_START() ((void)0)
+#define BAMM_PROFILE_REPORT() ((void)0)
+#define BAMM_PROFILE_RELEASE() ((void)0)
+#endif
 
 static uint8_t *arena_map(size_t reserve, size_t align, uintptr_t residue) {
     if (align <= g.page_size) {
@@ -379,6 +786,7 @@ static void entry_free(bamm_handle_entry *e) {
     BAMM_ASSERT(e->alive, "releasing non-live handle entry");
     if (entry_is_local(e))
         bamm_panic("entry_free: stack/static handle entry is not runtime-owned");
+    BAMM_PROFILE_FREE(e);
     entry_unlink(e);
     size_t size = e->size;
     uint64_t serial = e->serial + 1;
@@ -622,7 +1030,7 @@ static void arena_destroy(bamm_arena *a) {
 }
 
 static bamm_handle alloc_entry_in(bamm_arena *a, size_t size, size_t align,
-                                  int kind) {
+                                  int kind BAMM_SITE_PARAM) {
     if (!a || a->destroying) bamm_panic("allocation in dead arena");
     align = check_align(align);
     uint8_t *base = arena_bump(a, size, align);
@@ -636,6 +1044,7 @@ static bamm_handle alloc_entry_in(bamm_arena *a, size_t size, size_t align,
     entry_link_arena(e, a);
     g.live_handles++;
     g.live_handle_bytes += size;
+    BAMM_PROFILE_ALLOC(e, size, site);
     return handle_make(e);
 }
 
@@ -652,8 +1061,9 @@ static void attach_storage(bamm_handle h, bamm_arena *storage) {
 }
 
 static bamm_handle alloc_owner_in(bamm_arena *dest, size_t size, size_t align,
-                                  int kind) {
-    bamm_handle h = alloc_entry_in(dest, size, align, kind);
+                                  int kind BAMM_SITE_PARAM) {
+    bamm_handle h =
+        alloc_entry_in(dest, size, align, kind BAMM_SITE_ARG(site));
     bamm_arena *st = arena_new(BAMM_ARENA_STORAGE, "storage");
     attach_storage(h, st);
     return h;
@@ -664,7 +1074,8 @@ static void invalidate_handles_after(bamm_arena *a, uint64_t order,
     bamm_handle_entry *e = a->entries;
     while (e) {
         bamm_handle_entry *next = e->next;
-        if (e != skip && e->order > order) invalidate_entry(e);
+        if (e->order <= order) break;
+        if (e != skip) invalidate_entry(e);
         e = next;
     }
 }
@@ -688,6 +1099,7 @@ void bamm_init(int argc, char **argv) {
     g.page_size = (size_t)ps;
     if ((g.page_size & (g.page_size - 1)) != 0)
         bamm_panic("page size is not a power of two");
+    BAMM_PROFILE_START();
 
     g.arena_cap = 32;
     g.arena_slots = sys_alloc(g.arena_cap * sizeof(bamm_arena_slot));
@@ -753,6 +1165,7 @@ const char *bamm_get_argv(int index) {
 int bamm_shutdown(void) {
     require_init();
     int clean = bamm_leak_check(NULL);
+    BAMM_PROFILE_REPORT();
     for (uint32_t i = 1; i < g.arena_high; i++) {
         if (!g.arena_slots[i].alive) continue;
         bamm_arena *a = g.arena_slots[i].arena;
@@ -769,6 +1182,7 @@ int bamm_shutdown(void) {
                 "arena reservations left after shutdown");
     BAMM_ASSERT(g.live_committed_bytes == 0,
                 "committed pages left after shutdown");
+    BAMM_PROFILE_RELEASE();
     entry_chunks_free();
     if (g.arena_slots)
         sys_free(g.arena_slots,
@@ -893,8 +1307,14 @@ _Static_assert(sizeof(bamm_handle_entry) == 88, "update QBE local entry size");
 bamm_handle bamm_local_init(void *slot, size_t size, size_t align,
                             bamm_arena_id dest, void *scope, int owning) {
     require_init();
-    if (dest) return owning ? bamm_alloc_owner_in(dest, size, align)
-                            : bamm_alloc_in(dest, size, align);
+    if (dest) {
+        bamm_arena *a = arena_required(dest, "local_init");
+        return owning
+                   ? alloc_owner_in(a, size, align, BAMM_KIND_OWNER
+                                    BAMM_SITE_ARG(BAMM_SITE()))
+                   : alloc_entry_in(a, size, align, BAMM_KIND_RAW
+                                    BAMM_SITE_ARG(BAMM_SITE()));
+    }
     if (!slot || check_align(align) > 8) bamm_panic("invalid local storage");
     bamm_handle_entry *e = slot;
     *e = (bamm_handle_entry){
@@ -918,29 +1338,36 @@ void bamm_scope_end(void *scope) {
 
 bamm_handle bamm_alloc(size_t size, size_t align) {
     require_init();
-    return alloc_entry_in(current_target(), size, align, BAMM_KIND_RAW);
+    return alloc_entry_in(current_target(), size, align, BAMM_KIND_RAW
+                          BAMM_SITE_ARG(BAMM_SITE()));
 }
 
 bamm_handle bamm_alloc_owner(size_t size, size_t align) {
     require_init();
-    return alloc_owner_in(current_target(), size, align, BAMM_KIND_OWNER);
+    return alloc_owner_in(current_target(), size, align, BAMM_KIND_OWNER
+                          BAMM_SITE_ARG(BAMM_SITE()));
 }
 
 bamm_handle bamm_alloc_in(bamm_arena_id dest, size_t size, size_t align) {
     require_init();
     bamm_arena *a = arena_required(dest, "alloc_in");
-    return alloc_entry_in(a, size, align, BAMM_KIND_RAW);
+    return alloc_entry_in(a, size, align, BAMM_KIND_RAW
+                          BAMM_SITE_ARG(BAMM_SITE()));
 }
 
 bamm_handle bamm_alloc_array_in(bamm_arena_id dest, size_t count,
                                 size_t elem_size, size_t align) {
-    return bamm_alloc_in(dest, checked_mul(count, elem_size), align);
+    require_init();
+    bamm_arena *a = arena_required(dest, "alloc_in");
+    return alloc_entry_in(a, checked_mul(count, elem_size), align,
+                          BAMM_KIND_RAW BAMM_SITE_ARG(BAMM_SITE()));
 }
 
 bamm_handle bamm_alloc_owner_in(bamm_arena_id dest, size_t size, size_t align) {
     require_init();
     bamm_arena *a = arena_required(dest, "alloc_owner_in");
-    return alloc_owner_in(a, size, align, BAMM_KIND_OWNER);
+    return alloc_owner_in(a, size, align, BAMM_KIND_OWNER
+                          BAMM_SITE_ARG(BAMM_SITE()));
 }
 
 int bamm_handle_is_alive(bamm_handle h) {
@@ -1007,7 +1434,8 @@ bamm_handle bamm_copy(bamm_handle src, bamm_arena_id dest) {
     bamm_arena *a = arena_required(dest, "copy");
     size_t size = se->size;
     size_t align = se->align;
-    bamm_handle out = alloc_entry_in(a, size, align, BAMM_KIND_RAW);
+    bamm_handle out = alloc_entry_in(a, size, align, BAMM_KIND_RAW
+                                     BAMM_SITE_ARG(BAMM_SITE()));
     bamm_handle_entry *oe = entry_required(out, "copy");
     if (size != 0) {
         bamm_handle_entry *cur = entry_required(src, "copy");
@@ -1024,7 +1452,8 @@ bamm_handle bamm_transmute(bamm_handle src, bamm_arena_id dest) {
     size_t align = se->align;
     int kind = entry_is_local(se) ? BAMM_KIND_RAW : se->kind;
     bamm_arena *storage = se->storage;
-    bamm_handle out = alloc_entry_in(a, size, align, kind);
+    bamm_handle out = alloc_entry_in(a, size, align, kind
+                                     BAMM_SITE_ARG(BAMM_SITE()));
     bamm_handle_entry *oe = entry_required(out, "transmute");
     if (size != 0) {
         bamm_handle_entry *cur = entry_required(src, "transmute");
@@ -1048,7 +1477,8 @@ bamm_handle bamm_clone(bamm_handle src, bamm_arena_id dest) {
     if (se->kind == BAMM_KIND_RAW || entry_is_local(se)) {
         size_t size = se->size;
         size_t align = se->align;
-        bamm_handle out = alloc_entry_in(a, size, align, BAMM_KIND_RAW);
+        bamm_handle out = alloc_entry_in(a, size, align, BAMM_KIND_RAW
+                                         BAMM_SITE_ARG(BAMM_SITE()));
         bamm_handle_entry *oe = entry_required(out, "clone");
         if (size != 0) {
             bamm_handle_entry *cur = entry_required(src, "clone");
@@ -1208,7 +1638,8 @@ bamm_handle bamm_escape(bamm_handle value) {
     // Rewind to the checkpoint before placing the escaped header. The
     // destination fits inside the old used range, so no growth/syscall.
     sub->used = ckpt_used;
-    bamm_handle out = alloc_entry_in(sub, size, align, kind);
+    bamm_handle out = alloc_entry_in(sub, size, align, kind
+                                     BAMM_SITE_ARG(BAMM_SITE()));
     bamm_handle_entry *oe = entry_required(out, "escape");
     size_t dest_off = (size_t)((uintptr_t)oe->base - (uintptr_t)sub->base);
     if (dest_off > ckpt_used)
@@ -1257,7 +1688,9 @@ void *bamm_slice_cstr(const bamm_slice *s, bamm_arena_id dest) {
     slice_validate(s, 1, "slice_cstr");
     size_t len = s->len;
     size_t bytes = checked_add(len, 1);
-    bamm_handle h = bamm_alloc_in(dest, bytes, 1);
+    bamm_arena *a = arena_required(dest, "slice_cstr");
+    bamm_handle h = alloc_entry_in(a, bytes, 1, BAMM_KIND_RAW
+                                   BAMM_SITE_ARG(BAMM_SITE()));
     char *out = bamm_handle_at(h, 0, bytes);
     const char *src = bamm_handle_at(s->storage, s->offset, len);
     if (len) memcpy(out, src, len);
@@ -1335,7 +1768,8 @@ void bamm_slice_append(const bamm_slice *s, const void *value,
         cap *= 2;
     }
     size_t bytes = checked_mul(cap, elem_size);
-    bamm_handle out_handle = alloc_entry_in(a, bytes, elem_align, BAMM_KIND_RAW);
+    bamm_handle out_handle = alloc_entry_in(a, bytes, elem_align, BAMM_KIND_RAW
+                                            BAMM_SITE_ARG(BAMM_SITE()));
     bamm_handle_entry *oe = entry_required(out_handle, "slice_append");
     if (s->len != 0) {
         se = entry_required(s->storage, "slice_append");
@@ -1486,11 +1920,12 @@ void bamm_format(bamm_arena_id dest, const bamm_piece *pieces, size_t count,
     require_init();
     if (!out || (count != 0 && !pieces))
         bamm_panic("format: invalid argument");
-    arena_required(dest, "format");
+    bamm_arena *format_arena = arena_required(dest, "format");
     size_t total = 0;
     for (size_t i = 0; i < count; i++)
         total = checked_add(total, format_piece_len(&pieces[i]));
-    bamm_handle h = bamm_alloc_in(dest, total, 1);
+    bamm_handle h = alloc_entry_in(format_arena, total, 1, BAMM_KIND_RAW
+                                   BAMM_SITE_ARG(BAMM_SITE()));
     char *dst = total ? (char *)bamm_handle_at(h, 0, total) : NULL;
     size_t pos = 0;
     for (size_t i = 0; i < count; i++) {

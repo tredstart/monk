@@ -54,7 +54,7 @@ hash -r
 
 If you add that `export` to your shell config, new terminals will find the user-local `monk` first. Use `make install` rather than `cargo install --path .`: `cargo install` only installs the executable, not the BAMM runtime or `core/` library. If an older `monk` exists in `~/.cargo/bin`, remove it or make sure `~/.local/bin` comes first in `PATH`.
 
-`make install` puts the compiler in `$(PREFIX)/bin` and the precompiled BAMM runtime (`bamm.o`) and `core/` library in `$(PREFIX)/lib/monk`. Rerun it after changing the runtime. Check the active binary with:
+`make install` puts the compiler and `monk-profile` in `$(PREFIX)/bin`, and the precompiled BAMM runtimes (`bamm.o` for normal builds, `bamm-prof.o` for `--profile` builds) plus `core/` library in `$(PREFIX)/lib/monk`. Rerun it after changing the runtime. Check the active binary with:
 
 ```sh
 command -v monk
@@ -91,6 +91,35 @@ monk test
 ```
 
 Each passing test prints `test "<name>" ... ok`. `(assert condition "message")` exits with status 1 and prints `assertion failed: <message>` to stderr when the condition is `false`. Test blocks are ignored during normal compilation and are not included in the resulting binary.
+
+# Profiling
+
+Normal builds link `bamm.o`. Profiling code is compiled out of that object, so normal executables have no instrumentation overhead or runtime branch checks. Profile builds link `bamm-prof.o` (compiled with `-DBAMM_PROFILE`) using:
+
+```sh
+monk --profile program.mk
+```
+
+Installed distributions include both runtime objects (`bamm.o` and `bamm-prof.o`), so profiling works without rebuilding the runtime. `make install` also installs the visualizer as `monk-profile`; in a checkout, run `make build/monk-profile` and use `build/monk-profile`.
+
+The profiled binary reports BAMM handle allocations by caller site at exit:
+
+- With no environment variable it prints a human-readable table to stderr.
+- With `BAMM_PROFILE_OUT=path` it writes tab-separated data for visual reports.
+
+Generate visual HTML reports with `monk-profile`:
+
+```sh
+monk-profile mem -o memory.html -- ./build/program
+monk-profile cpu -o cpu.html -- ./build/program
+monk-profile all -o report.html -- ./build/program
+```
+
+- `mem` requires a binary built with `monk --profile`. It shows live/peak/allocated bytes, committed and reserved memory, metadata, churn, peak-live gap, unused committed pages, and a sortable per-site table with live/peak/total bytes, handles, allocation counts, and churn. An already-built normal binary cannot record allocation sites; rebuild it with `--profile`.
+- `cpu` runs the command under Valgrind Callgrind (requires `valgrind`) and works on any binary, profile build or normal build. It renders a flamegraph plus self and inclusive instruction (Ir) tables; use it to locate hot call paths, not wall-clock waits.
+- `all` runs once under Callgrind with memory profiling enabled and combines both views. If the binary was not built with `--profile`, it still produces the CPU report and notes that memory data was unavailable.
+
+Profiler bookkeeping uses libc allocation, not BAMM arenas, so it does not pollute BAMM statistics. Caller symbols are resolved from the executable's ELF symbol table at shutdown; no `-rdynamic` or QBE output changes are needed.
 
 # Development
 

@@ -16,8 +16,9 @@ fn run(command: &mut Command) -> Result<(), String> {
     }
 }
 
-fn runtime_input(root: &Path) -> Result<PathBuf, String> {
-    let installed = root.join("bamm.o");
+fn runtime_input(root: &Path, profile: bool) -> Result<PathBuf, String> {
+    let name = if profile { "bamm-prof.o" } else { "bamm.o" };
+    let installed = root.join(name);
     if installed.is_file() {
         return Ok(installed);
     }
@@ -25,13 +26,16 @@ fn runtime_input(root: &Path) -> Result<PathBuf, String> {
     let source = root.join("bamm.c");
     // Keep source-only MONK_HOME overrides working without writing into them.
     if root != Path::new(env!("CARGO_MANIFEST_DIR")) {
+        if !source.is_file() {
+            return Err(format!("runtime source missing: {}", source.display()));
+        }
         return Ok(source);
     }
 
     // Development builds share the object even when compiling in different
     // working directories. Publish only complete objects to parallel callers.
     let dir = root.join("build");
-    let object = dir.join("bamm.o");
+    let object = dir.join(name);
     let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified());
     if let Ok(built) = modified(&object) {
         if [&source, &root.join("bamm.h")]
@@ -42,12 +46,13 @@ fn runtime_input(root: &Path) -> Result<PathBuf, String> {
         }
     }
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create runtime directory: {e}"))?;
-    let tmp = dir.join(format!("bamm.{}.tmp", process::id()));
-    run(Command::new("cc")
-        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-fPIC", "-c"])
-        .arg(&source)
-        .arg("-o")
-        .arg(&tmp))?;
+    let tmp = dir.join(format!("{name}.{}.tmp", process::id()));
+    let mut cc = Command::new("cc");
+    cc.args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-fPIC", "-c"]);
+    if profile {
+        cc.args(["-DBAMM_PROFILE", "-g"]);
+    }
+    run(cc.arg(&source).arg("-o").arg(&tmp))?;
     fs::rename(&tmp, &object).map_err(|e| format!("cannot install runtime object: {e}"))?;
     Ok(object)
 }
@@ -57,6 +62,7 @@ fn build(
     qbe: &str,
     link_paths: &[String],
     link_libs: &[String],
+    profile: bool,
 ) -> Result<PathBuf, String> {
     // Temporary: write the QBE file to disk first so I can review the
     // generated output and verify we're producing correct code.
@@ -73,8 +79,11 @@ fn build(
     fs::write(&qbe_path, qbe)
         .map_err(|error| format!("failed to write {}: {error}", qbe_path.display()))?;
     run(Command::new("qbe").arg("-o").arg(&asm_path).arg(&qbe_path))?;
-    let runtime = runtime_input(&monk::runtime_root())?;
+    let runtime = runtime_input(&monk::runtime_root(), profile)?;
     let mut cc = Command::new("cc");
+    if profile {
+        cc.args(["-DBAMM_PROFILE", "-g"]);
+    }
     cc.arg(runtime).arg(&asm_path);
     for dir in link_paths {
         cc.arg(format!("-L{dir}"));
@@ -104,12 +113,14 @@ fn main() {
 fn run_compile(argv: Vec<String>) -> i32 {
     let mut args = argv.into_iter();
     let mut emit_qbe = false;
+    let mut profile = false;
     let mut path = None;
     let mut link_paths = Vec::new();
     let mut link_libs = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--emit-qbe" => emit_qbe = true,
+            "--profile" => profile = true,
             "-l" => {
                 let Some(lib) = args.next() else {
                     eprintln!("monk: `-l` needs a library name");
@@ -153,7 +164,7 @@ fn run_compile(argv: Vec<String>) -> i32 {
                 print!("{qbe}");
                 0
             }
-            Ok(qbe) => match build(Path::new(&path), &qbe, &link_paths, &link_libs) {
+            Ok(qbe) => match build(Path::new(&path), &qbe, &link_paths, &link_libs, profile) {
                 Ok(output) => {
                     println!("built {}", output.display());
                     0
@@ -176,7 +187,7 @@ fn run_compile(argv: Vec<String>) -> i32 {
 }
 
 fn usage() -> &'static str {
-    "usage: monk [--emit-qbe] [-L dir] [-l lib] <file.mk>\n       monk check [--stdin] <file.mk>\n       monk hover [--stdin] <file.mk> <line> <col>\n       monk definition [--stdin] <file.mk> <line> <col>\n       monk symbols [--stdin] <file.mk>\n       monk complete [--stdin] <file.mk> <line> <col>\n       monk test [file.mk]"
+    "usage: monk [--emit-qbe] [--profile] [-L dir] [-l lib] <file.mk>\n       monk check [--stdin] <file.mk>\n       monk hover [--stdin] <file.mk> <line> <col>\n       monk definition [--stdin] <file.mk> <line> <col>\n       monk symbols [--stdin] <file.mk>\n       monk complete [--stdin] <file.mk> <line> <col>\n       monk test [file.mk]"
 }
 
 fn run_test(args: &[String]) -> i32 {
@@ -220,7 +231,7 @@ fn run_test_path(path: &Path) -> i32 {
             return 1;
         }
     };
-    let binary = match build(path, &qbe, &[], &[]) {
+    let binary = match build(path, &qbe, &[], &[], false) {
         Ok(binary) => binary,
         Err(error) => {
             eprintln!("{fallback}: {error}");
