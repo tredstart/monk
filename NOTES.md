@@ -76,10 +76,12 @@ one module per commit, into `src/check/` using line-range cuts.
   append/map: `special_form`, `cast_expr`, `product_fields`,
   `check_initializer_value`, `new_expr`, `check_initializer_arg_unknown`,
   `movement`, `top_level_array_ty`, `append_expr`, `map_expr`.
-- `src/check/mutation.rs` — destinations, moves, invalidation, escape:
+- `src/check/mutation.rs` — destinations, moves, invalidation:
   `check_destination`, `handle_storage_ty`, `needs_deep_move`, `take_source`,
   `var_points_into_storage`, `var_stores_into_storage`, `invalidate_storage`,
-  `invalidate_source`, `invalidate_expr`, `escape_expr`.
+  `invalidate_source`, `invalidate_expr`.
+- `src/check/escape.rs` — flatness, traceability, child lifetimes, escape
+  and recursion warnings.
 - `src/check/builtins.rs` — builtins, formatting, numeric/compare/equality, FFI/
   extern calls: `builtin_call`, `print_call`, `assert_call`, `format_call`,
   `check_format_call`, `check_format_arg`, `format_value_ok`,
@@ -116,14 +118,57 @@ one module per commit, into `src/check/` using line-range cuts.
 - Verified: full `cargo test` passes (14/0/4/94/1/13/0+1 ignored/15/5/6/21/2/
   5/56/4), `make test` and `make test-sanitize` pass.
 
-## Tasks 3-7 (not started)
+Unrelated pre-existing working-tree edits in `bamm.c`, `proposals.md`, and
+`tests/test_bamm.c` were left untouched during Task 2.
 
-- Task 3: nothing allocates under an open subregion; remove side arenas.
-- Task 4: `escape` and `escape/deep`.
+## Task 3 (done)
+
+- Added allocation checks in `src/check/allocations.rs`. An open subregion
+  blocks allocation in its dynamic parent, including through named regions,
+  parameter stores, slice growth, table insertion and callbacks. An escape
+  in one branch leaves the checkpoint open on other paths.
+- Function summaries propagate allocation destinations through calls. A
+  function parameter with an unknown callback uses the union of matching
+  function signatures. This can conservatively reject a safe callback.
+- Removed side arenas and `bamm_outer_arena`. QBE now passes the selected
+  target to `bamm_subarena_open_in` so a named `using` checkpoints the
+  correct arena. The existing C entry point still uses the current target.
+- The fuzzer models suspended parent arenas and generates fresh point
+  stores and scalar appends. Added checker, runtime and end-to-end tests.
+- Full `cargo test` passed (255 passed, one ignored). The separate 50,000
+  program fuzz run accepted 39,600 and found no counterexamples. The final
+  10,000-program rerun accepted 7,894 with no counterexamples. A 100-program
+  runtime comparison agreed on all 78 accepted programs.
+- `make -B CC=clang test test-sanitize` and the handle integration tests
+  passed with ASan and UBSan using 0xA5 free fill. GCC's sanitizer libraries
+  were missing on this machine. QBE 1.2 was built under `/tmp/monk-qbe`.
+
+## Task 4 (done)
+
+- Flat `escape` checks the allocation for embedded handles. Both forms
+  close the checkpoint and return older handles unchanged. An older
+  binding keeps its lifetime and an alias gains no creator rights.
+- `src/qbe/trace.rs` generates per-type callbacks for products, active
+  union, option and result payloads, arrays and whole slice backings.
+  Closures, function handles and tables are rejected. When a generic
+  parameter hides one of these types, lowering checks it at specialization.
+- BAMM traces cycles and shared children with a worklist, then compacts
+  survivors oldest first using `memmove`. Entries and serials stay stable.
+  Survivor storage stays in place and transfers to the parent scope.
+  Unmarked entries and their storage are invalidated. Entry slots through
+  the last survivor stay reserved.
+- The checker follows named children for later mutations and reports
+  short-lived dependencies. Direct and mutual recursion through named
+  calls produce a nonfatal warning for `escape/deep`.
+- Full `cargo test` passed (269 passed, one ignored). Both C targets
+  in `make -B CC=clang test test-sanitize` passed. The profiling runtime
+  and the 23 handle integration tests also passed with Clang ASan and
+  UBSan. Sanitizer runs used `free_fill_byte=165:max_free_fill_size=1048576`.
+  `git diff --check` passed.
+
+## Remaining tasks
+
 - Task 5: other move operations (`copy`, `clone`, `transmute`, `transmute/deep`).
 - Task 6: O(1) subregion close / scope tokens.
 - Task 7: whole-language fuzzer (`tests/fuzz_run.rs`, `MONK_POISON=1`) and tests
   for tasks 3-6.
-
-Unrelated pre-existing working-tree edits in `bamm.c`, `proposals.md`, and
-`tests/test_bamm.c` were left untouched.

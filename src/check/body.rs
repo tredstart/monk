@@ -44,6 +44,7 @@ impl<'a> Checker<'a> {
                     stored: Vec::new(),
                     field_places: HashMap::new(),
                     field_sources: HashMap::new(),
+                    children: Vec::new(),
                     elem_places: Vec::new(),
                     sources: Vec::new(),
                     handle_param,
@@ -99,8 +100,12 @@ impl<'a> Checker<'a> {
             let block_ty = self.resolved(&block_ty);
             result_regions = self.last_regions.clone();
             result_return_origins = self.last_return_origins.clone();
+            let boxed = self.boxes_option(&sig.ret, &block_ty);
+            if boxed {
+                result_return_origins.fresh.insert(Origin::Local);
+            }
             let mut next = self.current_summary.clone().unwrap_or_default();
-            if !is_void(&block_ty) && self.has_handle(&block_ty) {
+            if !is_void(&block_ty) && (self.has_handle(&block_ty) || boxed) {
                 next.returns
                     .extend(result_return_origins.region.iter().copied());
                 next.fresh_returns
@@ -186,7 +191,7 @@ impl<'a> Checker<'a> {
         }
         let requirements = std::mem::replace(&mut self.fn_requirements, saved_reqs);
         let mut summary = self.current_summary.take().unwrap_or_default();
-        if !is_void(&ty) && self.has_handle(&ty) {
+        if !is_void(&ty) && (self.has_handle(&ty) || self.boxes_option(&sig.ret, &ty)) {
             summary.returns.extend(result_return_origins.region);
             summary.fresh_returns.extend(result_return_origins.fresh);
         }
@@ -364,9 +369,10 @@ impl<'a> Checker<'a> {
         }
         let regions = self.last_regions.clone();
         self.ensure_store_outlives(value, &ty, home, None, "binding");
-        let creator = creates_value(value);
+        let source = self.escape_alias(value).unwrap_or(value);
+        let creator = creates_value(source);
         let primary_region = regions.first().copied().unwrap_or(home);
-        let (storage, refs) = self.binding_storage(value, &ty, primary_region);
+        let (storage, refs) = self.binding_storage(source, &ty, primary_region);
         let (places, stored, field_places, elem_places, sources) = if self.region_value_ty(&ty) {
             match self.value_regions.get(&value.span).cloned() {
                 Some(info) => (
@@ -422,6 +428,7 @@ impl<'a> Checker<'a> {
             stored,
             field_places,
             field_sources: HashMap::new(),
+            children: self.escape_children(value),
             elem_places,
             sources,
             handle_param: false,
@@ -434,6 +441,11 @@ impl<'a> Checker<'a> {
             invalidated: false,
             self_ref,
         };
+        if !mutable {
+            if let Some(effects) = self.callback_effects(value) {
+                self.callbacks.insert(stmt_span, effects);
+            }
+        }
         self.bind(name, var, stmt_span);
         self.set_last_region(self.current_lifetime());
     }
@@ -562,13 +574,27 @@ impl<'a> Checker<'a> {
                         );
                     }
                 }
+                if let ExprKind::Field { target: base, .. }
+                | ExprKind::Index { target: base, .. } = &target.kind
+                {
+                    // A missing table key grows both backing slices.
+                    if table_target.is_some() {
+                        self.store_allocation(base, "inserting", target.span);
+                    } else if self.boxes_option(&ty, &value_ty)
+                        || (self.has_handle(&value_ty)
+                            && !self.summary_origins_of(value, Some(&value_ty)).fresh.is_empty())
+                    {
+                        self.store_allocation(base, "storing a fresh value", value.span);
+                    }
+                }
                 self.mark_aliased(value, &value_ty);
                 let regions = self.last_regions.clone();
-                let creator = creates_value(value);
+                let source = self.escape_alias(value).unwrap_or(value);
+                let creator = creates_value(source);
                 self.typed_handle_value(value, &ty);
                 self.refine(target, &value_ty);
                 let primary_region = regions.first().copied().unwrap_or_else(|| self.current_region());
-                let (storage, refs) = self.binding_storage(value, &value_ty, primary_region);
+                let (storage, refs) = self.binding_storage(source, &value_ty, primary_region);
                 if !dest_regions.is_empty() {
                     self.ensure_store_outlives_many(
                         value,
@@ -650,6 +676,7 @@ impl<'a> Checker<'a> {
                 };
                 let value_deps = self.value_regions.get(&value.span).cloned();
                 let value_self_ref = self.expr_self_ref(value);
+                let children = self.escape_children(value);
                 if matches!(target.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) {
                     if let Some(root) = lvalue_root(target) {
                         if expr_references_name(value, &root) {
@@ -660,6 +687,7 @@ impl<'a> Checker<'a> {
                 if let ExprKind::Name(name) = &target.kind {
                     if let Some(var) = self.var_mut(name) {
                         var.regions = regions;
+                        var.children = children;
                         var.alive = true;
                         var.dead = false;
                         var.invalidated = false;
@@ -723,6 +751,9 @@ impl<'a> Checker<'a> {
                         }
                     }
                     if let Some(root) = root.as_deref() {
+                        if let Some(var) = self.var_mut(root) {
+                            Self::extend_origins(&mut var.children, &children);
+                        }
                         self.record_store_root(
                             root,
                             field_name.as_deref(),
@@ -912,7 +943,7 @@ impl<'a> Checker<'a> {
                     _ => return false,
                 };
                 match name {
-                    "clone" | "transmute/deep" => args
+                    "clone" | "transmute/deep" | "escape/deep" => args
                         .first()
                         .map_or(false, |arg| self.expr_self_ref(arg)),
                     _ => false,

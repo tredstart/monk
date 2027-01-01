@@ -15,6 +15,12 @@ impl<'a> Checker<'a> {
             return self.array_constructor(&ty, args, span, dest);
         }
         if let ExprKind::Name(name) = &callee.kind {
+            if matches!(
+                name.as_str(),
+                "new" | "map" | "format" | "table-entries" | "cstr" | "ffi-copy"
+            ) {
+                self.arena_allocation(self.current_region(), "allocating", span);
+            }
             if name == "cstr" || name == "ffi-copy" {
                 return self.ffi_intrinsic(name, args, span);
             }
@@ -33,10 +39,15 @@ impl<'a> Checker<'a> {
                     let ty = self.resolved(&ty);
                     self.typed_exprs.insert(callee.span, ty);
                 }
-                return self.call_value(&ty, args, span);
+                return self.call_value(callee, &ty, args, span);
             }
             if let Some(def) = self.values.get(name).cloned() {
                 if let Some(sig) = def.sig {
+                    if self.report {
+                        if let Some(caller) = &self.current_fn {
+                            self.call_graph.entry(caller.clone()).or_default().insert(name.clone());
+                        }
+                    }
                     return self.call_sig(name, &sig, args, span, dest);
                 }
                 let ty = self.instantiate(&def.ty);
@@ -44,7 +55,7 @@ impl<'a> Checker<'a> {
                     let ty = self.resolved(&ty);
                     self.typed_exprs.insert(callee.span, ty.clone());
                 }
-                return self.call_value(&ty, args, span);
+                return self.call_value(callee, &ty, args, span);
             }
             if self.types.contains_key(name) {
                 return self.construct(name, args, span, dest);
@@ -78,7 +89,7 @@ impl<'a> Checker<'a> {
             }
         }
         let callee_ty = self.expr(callee, &Ty::Unknown);
-        self.call_value(&callee_ty, args, span)
+        self.call_value(callee, &callee_ty, args, span)
     }
 
     pub(super) fn array_constructor(
@@ -316,6 +327,7 @@ impl<'a> Checker<'a> {
                 self.consume_arg(arg);
             }
         }
+        self.apply_allocations(&sig.summary, args, span);
         self.apply_summary_call(&sig.summary, args);
         self.apply_summary_stores(name, sig, args, &arg_tys, span);
         let result_regions = self.call_result_regions(sig, args, caller_region, dest);
@@ -414,7 +426,13 @@ impl<'a> Checker<'a> {
         }
     }
 
-    pub(super) fn call_value(&mut self, callee_ty: &Ty, args: &[Expr], span: Span) -> Ty {
+    pub(super) fn call_value(
+        &mut self,
+        callee: &Expr,
+        callee_ty: &Ty,
+        args: &[Expr],
+        span: Span,
+    ) -> Ty {
         let caller_region = self.current_region();
         let callee_ty = self.resolved(callee_ty);
         if let Some((params, ret)) = self.callable(&callee_ty) {
@@ -442,6 +460,7 @@ impl<'a> Checker<'a> {
                     );
                 }
             }
+            self.indirect_allocations(callee, &params, &ret, args, span, false);
             self.set_last_region(caller_region);
             let ret = self.resolved(&ret);
             if self.report {

@@ -186,6 +186,7 @@ impl<'a> Checker<'a> {
                 let mut field_sources: HashMap<String, Vec<String>> = HashMap::new();
                 let mut elem_places = Vec::new();
                 let mut sources = Vec::new();
+                let mut children = Vec::new();
                 let mut origins = Vec::new();
                 let mut origin_exact = true;
                 let mut summary_origins = OriginSplit::default();
@@ -233,6 +234,7 @@ impl<'a> Checker<'a> {
                                     Self::push_origin(entry, source);
                                 }
                             }
+                            Self::extend_origins(&mut children, &var.children);
                             for source in &var.sources {
                                 Self::push_origin(&mut sources, source);
                             }
@@ -285,6 +287,7 @@ impl<'a> Checker<'a> {
                     var.field_sources = field_sources;
                     var.elem_places = elem_places;
                     var.sources = sources;
+                    var.children = children;
                     var.origins = origins;
                     var.origin_exact = origin_exact;
                     var.summary_origins = summary_origins;
@@ -591,6 +594,7 @@ impl<'a> Checker<'a> {
                         stored,
                         field_places,
                         field_sources: HashMap::new(),
+                        children: Vec::new(),
                         elem_places,
                         sources,
                         handle_param: false,

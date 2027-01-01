@@ -2,7 +2,8 @@
 //!
 //! It generates small programs, keeps the ones the checker accepts, and runs
 //! them on a simplified model of the region runtime. An accepted program that
-//! touches a dead object is a counterexample, which is then shrunk.
+//! touches a dead object or allocates into a checkpointed parent is a
+//! counterexample, which is then shrunk.
 //!
 //!   cargo test --release --test fuzz -- --ignored --nocapture
 //!
@@ -33,6 +34,8 @@ enum Stmt {
     Clear(Var, Field),
     NewPoint(Var),
     SetPoint(Var, Var),
+    FreshPoint(Var),
+    Append(Var),
     Rename(Var),
     Load(Var, Field, Var, Vec<Stmt>),
     ListPush(Var, Var),
@@ -240,6 +243,8 @@ impl Gen<'_> {
                 out.push(Stmt::Clone(v, a));
                 nodes.push(v);
             }
+            22 => out.push(Stmt::FreshPoint(a)),
+            23 => out.push(Stmt::Append(a)),
             _ => out.push(Stmt::Show(a)),
         }
     }
@@ -280,6 +285,7 @@ end
 type node =
   name []u8
   pt point
+  xs [..]i32
   next (option node)
   prev (option node)
 end
@@ -366,6 +372,8 @@ fn print_body(out: &mut String, n: usize, body: &[Stmt]) {
             Stmt::Clear(a, f) => line(out, n, &format!("v{a}.{} = .none", field_name(*f))),
             Stmt::NewPoint(v) => line(out, n, &format!("mut v{v} := (new point {v})")),
             Stmt::SetPoint(a, b) => line(out, n, &format!("v{a}.pt = v{b}")),
+            Stmt::FreshPoint(a) => line(out, n, &format!("v{a}.pt = (point 42)")),
+            Stmt::Append(a) => line(out, n, &format!("(append v{a}.xs 1)")),
             Stmt::Rename(a) => line(out, n, &format!("v{a}.name = (new []u8 \"zz\")")),
             Stmt::Load(a, f, m, body) => {
                 matched(out, n, &format!("v{a}.{}", field_name(*f)), *m, body)
@@ -450,6 +458,7 @@ enum Data {
 }
 
 struct Obj {
+    arena: usize,
     alive: bool,
     data: Data,
 }
@@ -459,6 +468,8 @@ struct Model<'a> {
     heap: Vec<Obj>,
     arenas: Vec<Vec<usize>>,
     current: usize,
+    // A subregion has its own logical lifetime but suspends its parent's arena.
+    suspended: HashSet<usize>,
 }
 
 type Env = HashMap<Var, usize>;
@@ -471,10 +482,21 @@ impl Model<'_> {
     }
 
     fn alloc(&mut self, data: Data) -> usize {
-        self.heap.push(Obj { alive: true, data });
+        self.heap.push(Obj {
+            arena: self.current,
+            alive: true,
+            data,
+        });
         let id = self.heap.len() - 1;
         self.arenas[self.current].push(id);
         id
+    }
+
+    fn check_target(&self, arena: usize) -> Run<()> {
+        if self.suspended.contains(&arena) {
+            return Err("allocation into a checkpointed arena");
+        }
+        Ok(())
     }
 
     fn point(&mut self, x: i32) -> usize {
@@ -636,6 +658,22 @@ impl Model<'_> {
                         _ => return Err("model: not a node"),
                     }
                 }
+                Stmt::FreshPoint(a) | Stmt::Append(a) => {
+                    let node = get(env, a)?;
+                    self.live(node)?;
+                    let arena = self.heap[node].arena;
+                    self.check_target(arena)?;
+                    // xs is never replaced, so growth targets the node's arena.
+                    if matches!(stmt, Stmt::FreshPoint(_)) {
+                        let outer = std::mem::replace(&mut self.current, arena);
+                        let value = self.point(42);
+                        self.current = outer;
+                        match self.live(node)? {
+                            Data::Node { pt, .. } => *pt = value,
+                            _ => return Err("model: not a node"),
+                        }
+                    }
+                }
                 Stmt::Rename(a) => {
                     let new = self.alloc(Data::Str);
                     match self.live(get(env, a)?)? {
@@ -672,16 +710,23 @@ impl Model<'_> {
                     self.kill(id);
                 }
                 Stmt::Clone(v, src) => {
+                    self.check_target(0)?;
                     let src = get(env, src)?;
                     let outer = std::mem::replace(&mut self.current, 0);
                     let copy = self.clone_node(src, &mut HashMap::new());
                     self.current = outer;
                     env.insert(*v, copy?);
                 }
-                Stmt::Block(_, _, inner) => {
+                Stmt::Block(sub, _, inner) => {
                     let arena = self.arena();
                     let outer = std::mem::replace(&mut self.current, arena);
+                    if *sub {
+                        self.suspended.insert(outer);
+                    }
                     self.body(inner, env)?;
+                    if *sub {
+                        self.suspended.remove(&outer);
+                    }
                     self.current = outer;
                     self.close(arena);
                 }
@@ -704,6 +749,7 @@ fn simulate(p: &Program) -> Run<()> {
         heap: Vec::new(),
         arenas: vec![Vec::new()],
         current: 0,
+        suspended: HashSet::new(),
     };
     model.body(&p.main, &mut Env::new())
 }
@@ -730,6 +776,30 @@ fn judge(p: &Program) -> Verdict {
             Ok(()) => Verdict::Sound,
             Err(why) => Verdict::Unsound(why),
         },
+    }
+}
+
+#[test]
+fn model_and_checker_agree_on_checkpointed_destinations() {
+    for stmt in [
+        Stmt::Clone(3, 2),
+        Stmt::FreshPoint(2),
+        Stmt::Append(2),
+        Stmt::Call(0, 2, 2),
+    ] {
+        for sub in [true, false] {
+            let program = Program {
+                funcs: vec![vec![Stmt::Append(0)]],
+                main: vec![Stmt::New(2), Stmt::Block(sub, 1, vec![stmt.clone()])],
+            };
+            assert_eq!(simulate(&program).is_err(), sub);
+            let expected = if sub {
+                Verdict::Rejected
+            } else {
+                Verdict::Sound
+            };
+            assert!(judge(&program) == expected, "{}", source(&program));
+        }
     }
 }
 
@@ -809,6 +879,8 @@ fn shape(p: &Program) -> String {
                 Stmt::NewPoint(_) if in_fn => "alloc-in-callee",
                 Stmt::NewPoint(_) => "point",
                 Stmt::SetPoint(..) => "point-store",
+                Stmt::FreshPoint(..) => "fresh-store",
+                Stmt::Append(..) => "append",
                 Stmt::Rename(_) if in_fn => "alloc-in-callee",
                 Stmt::Rename(_) => "rename",
                 Stmt::Load(..) => "load",

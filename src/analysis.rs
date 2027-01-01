@@ -11,6 +11,7 @@ use crate::parser::parse;
 use crate::span::{Error, Span};
 
 pub struct Diagnostic {
+    pub warning: bool,
     pub path: String,
     pub line: usize,
     pub col: usize,
@@ -64,9 +65,13 @@ struct Analysis {
 pub fn check(path: &Path, source: Option<String>) -> Vec<Diagnostic> {
     let analysis = analyze(path, source);
     let mut out = Vec::new();
-    for error in &analysis.errors {
+    let warnings = analysis.checked.iter().flat_map(|info| &info.warnings);
+    for (error, warning) in analysis.errors.iter().map(|e| (e, false))
+        .chain(warnings.map(|w| (w, true)))
+    {
         let Some((file_index, local)) = locate_error(&analysis.loaded.files, error.span) else {
             out.push(Diagnostic {
+                warning,
                 path: analysis.path.display().to_string(),
                 line: 1,
                 col: 1,
@@ -80,6 +85,7 @@ pub fn check(path: &Path, source: Option<String>) -> Vec<Diagnostic> {
         let (line, col) = line_col_from_offset(&file.source, local.start);
         let (end_line, end_col) = line_col_from_offset(&file.source, local.end);
         out.push(Diagnostic {
+            warning,
             path: file.path.to_string_lossy().into_owned(),
             line,
             col,
@@ -2291,6 +2297,7 @@ fn identifier_candidates(repaired: &Repaired, _scan: &CursorScan) -> Vec<Candida
         ("map", "special form"),
         ("invalidate", "special form"),
         ("escape", "special form"),
+        ("escape/deep", "special form"),
         ("as", "special form"),
         ("cstr", "special form"),
         ("ffi-copy", "special form"),

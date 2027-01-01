@@ -99,6 +99,12 @@ impl<'a> Checker<'a> {
         if !self.region_value_ty(ty) {
             return;
         }
+        if let Some(alias) = self.escape_alias(expr) {
+            if let Some(info) = self.value_regions.get(&alias.span).cloned() {
+                self.value_regions.insert(expr.span, info);
+                return;
+            }
+        }
         let mut owns = Vec::new();
         let mut refs = Vec::new();
         let mut places = Vec::new();
@@ -429,14 +435,19 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
-                    "transmute" | "transmute/deep" | "escape" => {
+                    "escape" | "escape/deep" => {
+                        // The result's top-level places have already been mapped to
+                        // the parent. Never copy retired checkpoint ids back in.
+                        Self::push_regions(&mut places, own_regions);
+                    }
+                    "transmute" | "transmute/deep" => {
                         explicit_places = true;
                         if let Some(arg) = args.first() {
                             if let Some(info) = self.value_regions.get(&arg.span).cloned() {
                                 for region in &info.refs {
                                     Self::push_region(&mut refs, *region);
                                 }
-                                if name == "transmute/deep" || name == "escape" {
+                                if name == "transmute/deep" {
                                     Self::push_regions(&mut places, own_regions);
                                     field_places = info.field_places;
                                     elem_places = info.elem_places;
@@ -1014,8 +1025,16 @@ impl<'a> Checker<'a> {
                 .lookup_var(name)
                 .map(|var| var.summary_origins.clone())
                 .unwrap_or_else(|| summary.clone()),
-            ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Using { .. } => {
+            ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Using { .. } | ExprKind::Subregion { .. } => {
                 self.last_return_origins.clone()
+            }
+            ExprKind::Call { callee, args }
+                if matches!(&callee.kind, ExprKind::Name(n) if n == "escape" || n == "escape/deep") =>
+            {
+                args.first()
+                    .and_then(|arg| self.value_regions.get(&arg.span))
+                    .map(|info| info.return_origins.clone())
+                    .unwrap_or_else(|| summary.clone())
             }
             ExprKind::Or { value, fallback } => {
                 let mut out = OriginSplit::default();
@@ -1094,7 +1113,7 @@ impl<'a> Checker<'a> {
                     "new" | "format" => {
                         out.region.insert(self.summary_alloc_origin());
                     }
-                    "copy" | "transmute" | "escape" => {
+                    "copy" | "transmute" | "escape" | "escape/deep" => {
                         if let Some(arg) = args.first() {
                             out.region = self.summary_origins_of(arg, None).all();
                         }
@@ -1140,7 +1159,7 @@ impl<'a> Checker<'a> {
                     out.union(&self.summary_origins_of(fallback, None));
                 }
             }
-            ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Using { .. } => {
+            ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Using { .. } | ExprKind::Subregion { .. } => {
                 out = self.last_summary_origins.clone();
             }
             _ => {}
@@ -1439,6 +1458,7 @@ impl<'a> Checker<'a> {
                 }
             }
             if is_index {
+                Self::extend_origins(&mut var.children, source_names);
                 let places = if table_target {
                     value_places_to_store
                 } else {

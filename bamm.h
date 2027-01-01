@@ -78,18 +78,17 @@ void bamm_arena_close(bamm_arena_id id);
 // No new arena is created; open returns the containing arena id and close
 // rewinds only that arena's bump state and invalidates later handles.
 bamm_arena_id bamm_subarena_open(const char *name);
+// A named using block may select a different target from the context stack.
+bamm_arena_id bamm_subarena_open_in(bamm_arena_id dest, const char *name);
 void bamm_subarena_close(bamm_arena_id id);
 
-// Allocation target for values copied/cloned out of an active subarena.
-// Returns a side arena when `dest` is currently checkpointed by a subarena, so
-// those handles survive the subarena close; otherwise returns `dest`.
-bamm_arena_id bamm_outer_arena(bamm_arena_id dest);
-
-// Pops the innermost subarena, moves the value header to the subarena's
-// checkpoint, retracts the rest, and returns the value in the parent context.
-// Owning storage survives because it belongs to the header, not the subarena.
-// Only one escape per subarena; a second call finds no active subarena.
+// Close the current checkpoint while retaining the same handle. A flat
+// escape preserves one allocation. Deep escape traces its reachable graph.
 bamm_handle bamm_escape(bamm_handle value);
+typedef void (*bamm_trace_fn)(void *ctx, const void *bytes, size_t size);
+bamm_handle bamm_escape_deep(bamm_handle value, bamm_trace_fn trace);
+// Generated trace functions pass the address of a handle or slice descriptor.
+void bamm_trace_child(void *ctx, const void *slot, bamm_trace_fn trace);
 
 // Ensures an owning or stack/static owning header has an attached storage
 // arena.

@@ -158,7 +158,11 @@ fn run_compile(argv: Vec<String>) -> i32 {
         print_errors(&loaded, &loaded.errors, &path);
         return 1;
     }
-    match monk::check_typed(&loaded.program) {
+    let checked = monk::check_typed(&loaded.program);
+    if let Ok(checked) = &checked {
+        print_warnings(&loaded, &checked.warnings, &path);
+    }
+    match checked {
         Ok(checked) => match monk::lower(&loaded.program, &checked) {
             Ok(qbe) if emit_qbe => {
                 print!("{qbe}");
@@ -224,6 +228,7 @@ fn run_test_path(path: &Path) -> i32 {
             return 1;
         }
     };
+    print_warnings(&loaded, &checked.warnings, &fallback);
     let qbe = match monk::lower_entry(&prepared.program, &checked, &prepared.entry) {
         Ok(qbe) => qbe,
         Err(error) => {
@@ -324,6 +329,13 @@ fn error_path(loaded: &monk::Loaded, span: monk::Span, fallback: &str) -> String
         .unwrap_or_else(|| fallback.to_string())
 }
 
+fn print_warnings(loaded: &monk::Loaded, warnings: &[monk::Error], fallback: &str) {
+    for warning in warnings {
+        let path = error_path(loaded, warning.span, fallback);
+        eprintln!("{path}: warning: {warning}");
+    }
+}
+
 fn print_errors(loaded: &monk::Loaded, errors: &[monk::Error], fallback: &str) {
     for error in errors {
         let path = error_path(loaded, error.span, fallback);
@@ -400,6 +412,11 @@ fn run_check(args: &[String]) -> i32 {
     };
     let diagnostics = monk::analysis::check(Path::new(&parsed.path), source);
     for diagnostic in &diagnostics {
+        if diagnostic.warning {
+            eprintln!("{}:{}:{}: warning: {}", diagnostic.path, diagnostic.line,
+                      diagnostic.col, diagnostic.message);
+            continue;
+        }
         println!(
             "{}\t{}\t{}\t{}\t{}\t{}",
             diagnostic.path,
@@ -410,7 +427,7 @@ fn run_check(args: &[String]) -> i32 {
             diagnostic.message
         );
     }
-    if diagnostics.is_empty() { 0 } else { 1 }
+    if diagnostics.iter().any(|d| !d.warning) { 1 } else { 0 }
 }
 
 fn run_hover(args: &[String]) -> i32 {

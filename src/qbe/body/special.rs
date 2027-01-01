@@ -38,7 +38,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 "cstr" => return self.lower_cstr(args),
                 "ffi-copy" => return self.lower_ffi_copy(args),
                 "invalidate" => return self.lower_invalidate(args),
-                "escape" => return self.lower_escape(args),
+                "escape" | "escape/deep" => return self.lower_escape(args, name == "escape/deep"),
                 "append" => return self.lower_append(args),
                 "map" => return self.lower_map(expr, args),
                 "table-entries" => return self.lower_table_entries(args),
@@ -751,30 +751,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
     }
 
-    fn movement_dest(&mut self, dest_expr: &Expr, dest: String) -> Result<String, String> {
-        let ExprKind::Name(name) = &dest_expr.kind else {
-            return Ok(dest);
-        };
-        let innermost = self
-            .subregion_names
-            .last()
-            .and_then(|name| name.as_deref());
-        let crossing = !self.subregion_names.is_empty() && innermost != Some(name.as_str());
-        if crossing {
-            Ok(self.call_l("$bamm_outer_arena", &[format!("l {dest}")]))
-        } else {
-            Ok(dest)
-        }
-    }
-
     fn lower_copy(&mut self, args: &[Expr]) -> Result<Val, String> {
         if args.len() != 2 {
             return Err("`copy` takes a value and a destination region".to_string());
         }
         let src_ty = self.expr_ty(args[0].span)?;
         let src = self.lower_expr(&args[0])?;
-        let raw_dest = self.region_arg(&args[1])?;
-        let dest = self.movement_dest(&args[1], raw_dest)?;
+        let dest = self.region_arg(&args[1])?;
         if is_slice_like(&src_ty) {
             let slot = self.alloc_slot(32);
             match &src {
@@ -805,8 +788,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         let src_ty = self.expr_ty(args[0].span)?;
         let src = self.lower_expr(&args[0])?;
-        let raw_dest = self.region_arg(&args[1])?;
-        let dest = self.movement_dest(&args[1], raw_dest)?;
+        let dest = self.region_arg(&args[1])?;
         if is_slice_like(&src_ty) {
             let symbol = self.md.ensure_clone_slice(&src_ty);
             let src_ptr = match &src {
@@ -848,8 +830,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         let src_ty = self.expr_ty(args[0].span)?;
         let src = self.lower_expr(&args[0])?;
-        let raw_dest = self.region_arg(&args[1])?;
-        let dest = self.movement_dest(&args[1], raw_dest)?;
+        let dest = self.region_arg(&args[1])?;
         if is_slice_like(&src_ty) {
             let src_ptr = match &src {
                 Val::Slice(ptr) => self.ptr_reg(ptr),
@@ -893,8 +874,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         let src_ty = self.expr_ty(args[0].span)?;
         let src = self.lower_expr(&args[0])?;
-        let raw_dest = self.region_arg(&args[1])?;
-        let dest = self.movement_dest(&args[1], raw_dest)?;
+        let dest = self.region_arg(&args[1])?;
         if is_slice_like(&src_ty) {
             let symbol = self.md.ensure_clone_slice(&src_ty);
             let src_ptr = match &src {
@@ -981,34 +961,25 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         Ok(Val::Void)
     }
 
-    fn lower_escape(&mut self, args: &[Expr]) -> Result<Val, String> {
-        if args.len() != 1 {
-            return Err("`escape` takes 1 argument".to_string());
-        }
+    fn lower_escape(&mut self, args: &[Expr], deep: bool) -> Result<Val, String> {
         let src_ty = self.expr_ty(args[0].span)?;
         let src = self.lower_expr(&args[0])?;
+        // A null option still closes the checkpoint. A slice passes just
+        // its leading handle and retains its offset and length.
+        let harg = self.handle_arg(src.str());
+        let moved = if deep {
+            let trace = self.md.ensure_trace(&src_ty);
+            self.call_handle("$bamm_escape_deep", &[harg, format!("l {trace}")])
+        } else {
+            self.call_handle("$bamm_escape", &[harg])
+        };
         let result = if is_slice_like(&src_ty) {
-            let slice_ptr = match &src {
-                Val::Slice(ptr) => self.ptr_reg(ptr),
-                _ => return Err("expected slice value for `escape`".to_string()),
-            };
-            let harg = self.handle_arg(&slice_ptr);
-            let moved = self.call_handle("$bamm_escape", &[harg]);
             let out = self.alloc_slot(32);
-            self.copy_slice_bytes(&out, 0, &slice_ptr, 0);
+            self.copy_slice_bytes(&out, 0, src.str(), 0);
             self.copy_handle_bytes(&out, 0, &moved, 0);
             Val::Slice(out)
-        } else if self.md.is_unboxed_option(&src_ty) {
-            self.option_handle_result(&src_ty, &src, |this, handle| {
-                let harg = this.handle_arg(handle);
-                let out = this.call_handle("$bamm_escape", &[harg]);
-                Ok(Val::Handle(out))
-            })?
         } else {
-            let handle = self.ptr_reg(src.str());
-            let harg = self.handle_arg(&handle);
-            let out = self.call_handle("$bamm_escape", &[harg]);
-            Val::Handle(out)
+            Val::Handle(moved)
         };
         let escaped_slot = self
             .subregion_escapes

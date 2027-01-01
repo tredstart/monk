@@ -16,6 +16,9 @@ pub struct Summary {
     pub region_stores: BTreeSet<(Origin, Origin)>, // region-backed value paths into (destination, value)
     pub returns: BTreeSet<Origin>, // region-backed returns
     pub fresh_returns: BTreeSet<Origin>, // fresh literal returns
+    // Allocation effects include slice growth even when no handles are stored.
+    pub allocates: BTreeSet<Origin>,
+    pub allocates_named: BTreeSet<String>,
     pub invalidates: BTreeSet<usize>,
 }
 
@@ -29,6 +32,9 @@ impl Summary {
         self.returns.extend(other.returns.iter().copied());
         self.fresh_returns
             .extend(other.fresh_returns.iter().copied());
+        self.allocates.extend(other.allocates.iter().copied());
+        self.allocates_named
+            .extend(other.allocates_named.iter().cloned());
         self.invalidates.extend(other.invalidates.iter().copied());
     }
 

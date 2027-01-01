@@ -19,7 +19,6 @@ pub(crate) struct FnBuilder<'m, 'a> {
     pub(crate) ret_ty: Ty,
     pub(crate) slice_out_slot: Option<String>,
     pub(crate) subregion_escapes: Vec<String>,
-    pub(crate) subregion_names: Vec<Option<String>>,
 }
 
 impl<'m, 'a> FnBuilder<'m, 'a> {
@@ -40,7 +39,6 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             ret_ty,
             slice_out_slot: None,
             subregion_escapes: Vec::new(),
-            subregion_names: Vec::new(),
         }
     }
 

@@ -10,7 +10,7 @@ impl<'a> Checker<'a> {
             "append" => Some(self.append_expr(args, span)),
             "map" => Some(self.map_expr(args, span)),
             "invalidate" => Some(self.invalidate_expr(args, span)),
-            "escape" => Some(self.escape_expr(args, span)),
+            "escape" | "escape/deep" => Some(self.escape_expr(name, args, span)),
             "as" => Some(self.cast_expr(args, span)),
             _ => None,
         }
@@ -368,6 +368,14 @@ impl<'a> Checker<'a> {
             return Ty::Unknown;
         }
         let destination = self.check_destination(&args[1]);
+        if let Some(dest) = destination {
+            let action = match name {
+                "clone" => "cloning",
+                "copy" => "copying",
+                _ => "transmuting",
+            };
+            self.arena_allocation(dest, action, span);
+        }
         let fallback_region = self.current_region();
         match name {
             "copy" => {
@@ -586,6 +594,9 @@ impl<'a> Checker<'a> {
             ExprKind::Index { target: base, .. } => (self.possible_places_at(base), None),
             _ => (Vec::new(), None),
         };
+        if elem_ty.is_some() {
+            self.store_allocation(&args[0], "appending", span);
+        }
         let value_expected = elem_ty.clone().unwrap_or(Ty::Unknown);
         let value_dest = if dest_regions.is_empty() {
             None
@@ -620,7 +631,9 @@ impl<'a> Checker<'a> {
                 for region in info.places.iter().chain(info.stored.iter()) {
                     Self::push_region(&mut places, *region);
                 }
+                let children = self.escape_children(&args[1]);
                 if let Some(var) = self.var_mut(&root) {
+                    Self::extend_origins(&mut var.children, &children);
                     for region in refs {
                         Self::push_region(&mut var.refs, region);
                     }
@@ -740,6 +753,7 @@ impl<'a> Checker<'a> {
                     self.unify_types(&params[0], elem_ty);
                 }
             }
+            self.indirect_allocations(&args[0], &params, &ret, &args[1..], span, true);
             let out = self.resolved(&ret);
             if has_ptr(&out) {
                 self.error(span, "`ptr` cannot be stored in a slice element");

@@ -6,11 +6,13 @@ use crate::span::{Error, Span};
 use crate::summary::{Origin, Summary};
 use crate::template::{parse_template, TemplatePart};
 
+mod allocations;
 mod body;
 mod builtins;
 mod calls;
 mod collect;
 mod control;
+mod escape;
 mod mutation;
 mod regions;
 mod storage;
@@ -36,6 +38,7 @@ pub fn check_all(program: &Program) -> (Vec<Error>, Checked) {
 
 #[derive(Clone, Debug, Default)]
 pub struct Checked {
+    pub warnings: Vec<Error>,
     pub types: HashMap<String, TypeDef>,
     pub values: HashMap<String, ValueDef>,
     pub externs: HashMap<String, ExternDef>,
@@ -358,6 +361,7 @@ struct Var {
     stored: Vec<RegionId>,
     field_places: HashMap<String, Vec<RegionId>>,
     field_sources: HashMap<String, Vec<String>>,
+    children: Vec<String>,
     elem_places: Vec<RegionId>,
     sources: Vec<String>,
     handle_param: bool,
@@ -458,10 +462,18 @@ struct RegionNode {
 struct SubregionFrame {
     id: RegionId,
     parent: RegionId,
-    escaped: bool,
+    escape_block: Option<RegionId>,
+}
+
+#[derive(Clone, Default)]
+struct CallbackEffects {
+    captures: BTreeSet<RegionId>,
+    summary: Summary,
 }
 
 struct ClosureFrame {
+    params: Vec<String>,
+    effects: CallbackEffects,
     base: usize,
     captured: bool,
 }
@@ -502,10 +514,13 @@ struct Checker<'a> {
     region_names: Vec<(String, RegionId)>,
     subregions: Vec<SubregionFrame>,
     closure_frames: Vec<ClosureFrame>,
+    callbacks: HashMap<Span, CallbackEffects>,
     early_returns: Vec<Vec<HashMap<String, Var>>>,
     declared_regions: HashSet<String>,
     item_declared: Vec<HashSet<String>>,
     required_nodes: HashMap<String, RegionId>,
+    call_graph: HashMap<String, HashSet<String>>,
+    deep_escapes: Vec<(String, Span)>,
     current_fn: Option<String>,
     current_fn_params: HashSet<String>,
     fn_requirements: BTreeSet<String>,
@@ -597,10 +612,13 @@ impl<'a> Checker<'a> {
             region_names: vec![("main".to_string(), MAIN_REGION)],
             subregions: Vec::new(),
             closure_frames: Vec::new(),
+            callbacks: HashMap::new(),
             early_returns: Vec::new(),
             declared_regions: HashSet::new(),
             item_declared: Vec::new(),
             required_nodes: HashMap::new(),
+            call_graph: HashMap::new(),
+            deep_escapes: Vec::new(),
             current_fn: None,
             current_fn_params: HashSet::new(),
             fn_requirements: BTreeSet::new(),
@@ -804,6 +822,7 @@ impl<'a> Checker<'a> {
         self.check_top_level_lets();
         self.check_bodies();
         self.validate_final_types();
+        self.warn_recursive_escapes();
         let mut errors = self.errors;
         errors.sort_by(|a, b| {
             a.span

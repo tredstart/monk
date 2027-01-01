@@ -121,7 +121,7 @@ impl<'a> Checker<'a> {
             ExprKind::Subregion { name, body } => self.subregion_expr(name, body, expr.span),
             ExprKind::Using { target, body } => self.using_expr(target, body, dest),
             ExprKind::Fn { params, body } => {
-                let ty = self.closure_expr(params, body, expected);
+                let ty = self.closure_expr(params, body, expected, expr.span);
                 if has_ptr(&self.resolved(&ty)) {
                     self.error(
                         expr.span,

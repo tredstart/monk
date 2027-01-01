@@ -21,6 +21,7 @@ impl<'a> Checker<'a> {
         self.region_names = vec![("main".to_string(), MAIN_REGION)];
         self.required_nodes.clear();
         self.subregions.clear();
+        self.callbacks.clear();
         self.dest = None;
         self.set_last_region(baseline);
     }
@@ -423,11 +424,11 @@ impl<'a> Checker<'a> {
         self.subregions.push(SubregionFrame {
             id,
             parent: dynamic_parent,
-            escaped: false,
+            escape_block: None,
         });
         let ty = self.block(body, &Ty::Unknown);
         self.lifetime_stack.pop();
-        let escaped = self.subregions.last().map_or(false, |frame| frame.escaped);
+        let escaped = self.subregions.last().and_then(|frame| frame.escape_block).is_some();
         self.subregions.pop();
         if !escaped {
             if self.region_stack.last() == Some(&id) {
@@ -453,8 +454,6 @@ impl<'a> Checker<'a> {
         }
         self.last_origins.clear();
         self.last_origins_exact = false;
-        self.last_summary_origins = OriginSplit::default();
-        self.last_return_origins = OriginSplit::default();
         ty
     }
 
@@ -543,7 +542,13 @@ impl<'a> Checker<'a> {
         id
     }
 
-    pub(super) fn closure_expr(&mut self, params: &[Param], body: &Block, expected: &Ty) -> Ty {
+    pub(super) fn closure_expr(
+        &mut self,
+        params: &[Param],
+        body: &Block,
+        expected: &Ty,
+        span: Span,
+    ) -> Ty {
         let outer_region = self.current_region();
         let expected_fn = match self.fn_ty(expected) {
             Some(Ty::Fn(fn_params, ret)) if fn_params.len() == params.len() => {
@@ -585,6 +590,7 @@ impl<'a> Checker<'a> {
                     stored: Vec::new(),
                     field_places: HashMap::new(),
                     field_sources: HashMap::new(),
+                    children: Vec::new(),
                     elem_places: Vec::new(),
                     sources: Vec::new(),
                     handle_param: false,
@@ -603,6 +609,8 @@ impl<'a> Checker<'a> {
         let base = self.scopes.len();
         self.scopes.push(scope);
         self.closure_frames.push(ClosureFrame {
+            params: params.iter().map(|p| p.name.clone()).collect(),
+            effects: CallbackEffects::default(),
             base,
             captured: false,
         });
@@ -611,10 +619,9 @@ impl<'a> Checker<'a> {
         let ret = self.block(body, &expected_ret);
         self.allow_fixed_array = saved_fixed;
         let ret = self.resolved(&ret);
-        let captured = self
-            .closure_frames
-            .pop()
-            .map_or(false, |frame| frame.captured);
+        let frame = self.closure_frames.pop().unwrap();
+        let captured = frame.captured;
+        self.callbacks.insert(span, frame.effects);
         self.scopes.pop();
         self.set_last_region(outer_region);
         let tys: Vec<Ty> = tys.iter().map(|ty| self.resolved(ty)).collect();

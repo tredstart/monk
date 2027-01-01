@@ -6,6 +6,7 @@ use crate::span::Span;
 
 mod body;
 mod clone;
+mod trace;
 mod frame;
 
 use frame::{Frames, Size};
@@ -542,6 +543,7 @@ enum Work {
     Closure(ClosureWork),
     CloneHandle { ty: Ty, symbol: String },
     CloneSlice { ty: Ty, symbol: String },
+    Trace { ty: Ty, symbol: String },
 }
 
 // An unused initializer may still call code or trap. Only discard values
@@ -776,6 +778,10 @@ impl<'a> Lowerer<'a> {
                     let out = self.emit_closure(work)?;
                     self.outputs.push(out);
                 }
+                Work::Trace { ty, symbol } => {
+                    let out = self.emit_trace(&ty, &symbol)?;
+                    self.outputs.push(out);
+                }
                 Work::CloneHandle { ty, symbol } => {
                     let out = self.emit_clone_handle(&ty, &symbol)?;
                     self.outputs.push(out);
@@ -848,6 +854,7 @@ impl<'a> Lowerer<'a> {
             Work::InitGlobals => "init".to_string(),
             Work::TopFn(w) => format!("top:{}", w.key),
             Work::Closure(w) => format!("closure:{}", w.symbol),
+            Work::Trace { symbol, .. } => format!("trace:{symbol}"),
             Work::CloneHandle { symbol, .. } => format!("clone_h:{}", symbol),
             Work::CloneSlice { symbol, .. } => format!("clone_s:{}", symbol),
         };

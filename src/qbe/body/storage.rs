@@ -67,8 +67,10 @@ impl Storage {
                 names.insert(n.clone());
             }
             ExprKind::Call { callee, args } => {
+                // Both escapes can forward an older binding unchanged. Mark
+                // its initializer so returned literals get caller backing.
                 if matches!(&callee.kind, ExprKind::Name(n) if matches!(n.as_str(),
-                    "new" | "copy" | "clone" | "transmute" | "transmute/deep" | "format" | "map" | "escape"))
+                    "new" | "copy" | "clone" | "transmute" | "transmute/deep" | "format" | "map"))
                 {
                     return;
                 }
