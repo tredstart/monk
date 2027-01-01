@@ -192,8 +192,28 @@ Unrelated pre-existing working-tree edits in `bamm.c`, `proposals.md`, and
   cyclic graph. The profiling runtime and all 29 handle tests passed
   under Clang ASan and UBSan with 0xA5 free fill. `git diff --check` passed.
 
+## Task 6 (done)
+
+- Committed Task 5 as `300e1e6`. The existing runtime already had chunked
+  entry stacks, destination scopes, storage tied to the owner's birth
+  scope, zeroing at allocation and overlapping escape via `memmove`.
+- Closing a checkpoint now resets its watermarks and invalidates the scope
+  in constant time in both builds. Serials and generations keep increasing
+  across runtime restarts. The profiler groups live counts by scope and
+  allocation site and transfers counts when a survivor escapes.
+- Closed storage becomes inaccessible immediately. While cleanup is pending,
+  storage lookups check ancestor tokens. Normal allocations reclaim retired
+  arenas incrementally. Profiling drains pending work before the next
+  handle allocation to preserve peaks. Statistics, leak checks and shutdown
+  also drain pending work.
+- Checkpoint tests recorded zero entry visits and zero arena destructions
+  during close with over 8,000 entries and 34 owned arenas. Tests also
+  cover nested storage during cleanup, stale arena IDs, slot reuse, zeroing,
+  overlapping escape, profile totals and restart generations.
+- Full `cargo test` passed (290 passed, one ignored). Both runtime builds
+  passed `make -B CC=clang test`. The C suites and all 29 handle integration
+  tests passed under Clang ASan and UBSan with 0xA5 free fill.
+
 ## Remaining tasks
 
-- Task 6: O(1) subregion close / scope tokens.
-- Task 7: whole-language fuzzer (`tests/fuzz_run.rs`, `MONK_POISON=1`) and tests
-  for tasks 3-6.
+- Task 7: whole-language fuzzer (`tests/fuzz_run.rs`, `MONK_POISON=1`).

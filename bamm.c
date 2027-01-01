@@ -71,7 +71,8 @@ struct bamm_handle_entry {
     bamm_arena *region;
     uint8_t alive;
     uint8_t kind;
-    uint8_t pad[6];
+    uint8_t pad[2];
+    uint32_t profile_site; // In the existing padding of the 88-byte entry.
     bamm_scope *scope;
     uint64_t scope_gen;
     bamm_arena *storage;
@@ -99,6 +100,9 @@ struct bamm_scope {
     size_t live_handles;
     size_t live_bytes;
     bamm_arena *child_arenas;
+#ifdef BAMM_PROFILE
+    struct profile_counts *profile;
+#endif
 };
 
 #define BAMM_SCOPE_CHUNK 256
@@ -136,6 +140,7 @@ typedef struct bamm_state {
     bamm_entry_chunk *free_entry_chunks;
     bamm_scope_chunk *scope_chunks;
     bamm_scope *free_scopes;
+    bamm_scope *retired;
     size_t live_handles;
     size_t live_handle_bytes;
 
@@ -152,8 +157,6 @@ typedef struct bamm_state {
 
     bamm_arena *main_arena;
     bamm_arena_id main_id;
-    uint64_t next_serial;
-    uint64_t next_scope_gen;
 
     size_t live_arena_bytes;
     size_t live_committed_bytes;
@@ -161,6 +164,13 @@ typedef struct bamm_state {
 } bamm_state;
 
 static bamm_state g;
+// Runtime restarts must not recycle a generation or a handle serial.
+static uint64_t last_serial, last_scope_gen;
+
+#ifdef BAMM_TEST
+// Count visits instead of using wall-clock thresholds for checkpoint tests.
+size_t bamm_test_entry_visits, bamm_test_arena_destroys;
+#endif
 
 #ifdef BAMM_PROFILE
 typedef struct bamm_profile_site {
@@ -173,19 +183,18 @@ typedef struct bamm_profile_site {
     size_t total_bytes;
 } bamm_profile_site;
 
-typedef struct bamm_profile_entry {
-    bamm_handle_entry *entry;
-    size_t site;
-} bamm_profile_entry;
+// Group live allocations by scope and site. No profile record refers
+// to an entry slot, which can be reused as soon as the scope closes.
+typedef struct profile_counts {
+    struct profile_counts *next;
+    uint32_t site;
+    size_t handles, bytes;
+} profile_counts;
 
 typedef struct bamm_profile {
     bamm_profile_site *sites;
     size_t site_len;
     size_t site_cap;
-    bamm_profile_entry *entries;
-    size_t entry_cap;
-    size_t entry_len;
-    size_t entry_fill;
     size_t live_handles;
     size_t live_bytes;
     size_t peak_handles;
@@ -207,7 +216,6 @@ typedef struct bamm_elf {
 static bamm_profile p;
 static bamm_elf elf_syms;
 
-#define BAMM_PROFILE_TOMBSTONE ((bamm_handle_entry *)(uintptr_t)1)
 #endif
 
 #define BAMM_ASSERT(cond, msg)                                                 \
@@ -303,65 +311,6 @@ static void sys_free(void *p, size_t size) {
 }
 
 #ifdef BAMM_PROFILE
-static size_t profile_hash(const void *ptr) {
-    uint64_t x = (uint64_t)(uintptr_t)ptr;
-    x ^= x >> 33;
-    x *= UINT64_C(0xff51afd7ed558ccd);
-    x ^= x >> 33;
-    return (size_t)x;
-}
-
-static void profile_map_grow(void) {
-    size_t cap = p.entry_cap ? p.entry_cap * 2 : 64;
-    bamm_profile_entry *tab = calloc(cap, sizeof *tab);
-    if (!tab) bamm_panic("out of memory");
-    for (size_t i = 0; i < p.entry_cap; i++) {
-        bamm_handle_entry *e = p.entries[i].entry;
-        if (!e || e == BAMM_PROFILE_TOMBSTONE) continue;
-        size_t slot = profile_hash(e) & (cap - 1);
-        while (tab[slot].entry) slot = (slot + 1) & (cap - 1);
-        tab[slot] = p.entries[i];
-    }
-    free(p.entries);
-    p.entries = tab;
-    p.entry_cap = cap;
-    p.entry_fill = p.entry_len;
-}
-
-static void profile_map_put(bamm_handle_entry *e, size_t site) {
-    if (p.entry_cap == 0 || (p.entry_fill + 1) * 4 > p.entry_cap * 3)
-        profile_map_grow();
-    size_t mask = p.entry_cap - 1;
-    size_t i = profile_hash(e) & mask;
-    size_t tomb = SIZE_MAX;
-    while (p.entries[i].entry != NULL) {
-        if (p.entries[i].entry == BAMM_PROFILE_TOMBSTONE) {
-            if (tomb == SIZE_MAX) tomb = i;
-        } else if (p.entries[i].entry == e) {
-            p.entries[i].site = site;
-            return;
-        }
-        i = (i + 1) & mask;
-    }
-    if (tomb == SIZE_MAX) {
-        p.entry_fill++;
-        tomb = i;
-    }
-    p.entries[tomb].entry = e;
-    p.entries[tomb].site = site;
-    p.entry_len++;
-}
-
-static size_t profile_map_find(bamm_handle_entry *e) {
-    if (p.entry_cap == 0) return SIZE_MAX;
-    size_t mask = p.entry_cap - 1;
-    size_t i = profile_hash(e) & mask;
-    while (p.entries[i].entry != NULL) {
-        if (p.entries[i].entry == e) return i;
-        i = (i + 1) & mask;
-    }
-    return SIZE_MAX;
-}
 static size_t profile_site_index(uintptr_t site) {
     for (size_t i = 0; i < p.site_len; i++)
         if (p.sites[i].site == site) return i;
@@ -379,9 +328,24 @@ static size_t profile_site_index(uintptr_t site) {
     return idx;
 }
 
-static void bamm_profile_alloc(bamm_handle_entry *e, size_t size,
-                               void *site) {
+static profile_counts *profile_bucket(bamm_scope *scope, uint32_t site) {
+    for (profile_counts *c = scope->profile; c; c = c->next)
+        if (c->site == site) return c;
+    profile_counts *c = calloc(1, sizeof *c);
+    if (!c) bamm_panic("out of memory");
+    c->site = site;
+    c->next = scope->profile;
+    scope->profile = c;
+    return c;
+}
+
+static void bamm_profile_alloc(bamm_handle_entry *e, size_t size, void *site) {
     size_t idx = profile_site_index((uintptr_t)site);
+    if (idx > UINT32_MAX) bamm_panic("too many profile sites");
+    e->profile_site = (uint32_t)idx;
+    profile_counts *c = profile_bucket(e->scope, e->profile_site);
+    c->handles++;
+    c->bytes += size;
     bamm_profile_site *s = &p.sites[idx];
     s->allocs++;
     s->total_bytes += size;
@@ -395,24 +359,42 @@ static void bamm_profile_alloc(bamm_handle_entry *e, size_t size,
     p.live_bytes += size;
     if (p.live_handles > p.peak_handles) p.peak_handles = p.live_handles;
     if (p.live_bytes > p.peak_bytes) p.peak_bytes = p.live_bytes;
-    profile_map_put(e, idx);
 }
 
-static void bamm_profile_free(bamm_handle_entry *e) {
-    size_t slot = profile_map_find(e);
-    if (slot == SIZE_MAX) return;
-    bamm_profile_site *s = &p.sites[p.entries[slot].site];
-    size_t size = e->size;
-    BAMM_ASSERT(s->live_handles > 0 && s->live_bytes >= size,
+static void profile_subtract(uint32_t site, size_t handles, size_t bytes) {
+    bamm_profile_site *s = &p.sites[site];
+    BAMM_ASSERT(s->live_handles >= handles && s->live_bytes >= bytes,
                 "profile site accounting underflow");
-    BAMM_ASSERT(p.live_handles > 0 && p.live_bytes >= size,
+    BAMM_ASSERT(p.live_handles >= handles && p.live_bytes >= bytes,
                 "profile total accounting underflow");
-    s->live_handles--;
-    s->live_bytes -= size;
-    p.live_handles--;
-    p.live_bytes -= size;
-    p.entries[slot].entry = BAMM_PROFILE_TOMBSTONE;
-    p.entry_len--;
+    s->live_handles -= handles;
+    s->live_bytes -= bytes;
+    p.live_handles -= handles;
+    p.live_bytes -= bytes;
+}
+
+static void profile_remove(bamm_handle_entry *e, bamm_scope *parent) {
+    profile_counts *c = profile_bucket(e->scope, e->profile_site);
+    BAMM_ASSERT(c->handles && c->bytes >= e->size, "profile scope underflow");
+    c->handles--;
+    c->bytes -= e->size;
+    if (parent) {
+        // Promotion changes ownership without changing live or peak totals.
+        c = profile_bucket(parent, e->profile_site);
+        c->handles++;
+        c->bytes += e->size;
+    } else {
+        profile_subtract(e->profile_site, 1, e->size);
+    }
+}
+
+static void profile_discard(bamm_scope *scope) {
+    while (scope->profile) {
+        profile_counts *c = scope->profile;
+        scope->profile = c->next;
+        profile_subtract(c->site, c->handles, c->bytes);
+        free(c);
+    }
 }
 
 static int profile_find_base(struct dl_phdr_info *info, size_t size,
@@ -550,7 +532,6 @@ static void bamm_profile_start(void) {
 }
 
 static void bamm_profile_release(void) {
-    free(p.entries);
     free(p.sites);
     memset(&p, 0, sizeof p);
 }
@@ -643,7 +624,8 @@ static void bamm_profile_report(void) {
 #define BAMM_SITE_PARAM , void *site
 #define BAMM_SITE_ARG(site) , (site)
 #define BAMM_PROFILE_ALLOC(e, size, site) bamm_profile_alloc((e), (size), (site))
-#define BAMM_PROFILE_FREE(e) bamm_profile_free(e)
+#define BAMM_PROFILE_FREE(e) profile_remove((e), NULL)
+#define BAMM_PROFILE_PROMOTE(e, parent) profile_remove((e), (parent))
 #define BAMM_PROFILE_START() bamm_profile_start()
 #define BAMM_PROFILE_REPORT() bamm_profile_report()
 #define BAMM_PROFILE_RELEASE() bamm_profile_release()
@@ -652,6 +634,7 @@ static void bamm_profile_report(void) {
 #define BAMM_SITE_ARG(site)
 #define BAMM_PROFILE_ALLOC(e, size, site) ((void)0)
 #define BAMM_PROFILE_FREE(e) ((void)0)
+#define BAMM_PROFILE_PROMOTE(e, parent) ((void)0)
 #define BAMM_PROFILE_START() ((void)0)
 #define BAMM_PROFILE_REPORT() ((void)0)
 #define BAMM_PROFILE_RELEASE() ((void)0)
@@ -786,6 +769,9 @@ static bamm_entry_chunk *entry_chunk_acquire(void) {
 }
 
 static bamm_handle_entry *arena_entry_at(bamm_arena *a, size_t index) {
+#ifdef BAMM_TEST
+    bamm_test_entry_visits++;
+#endif
     BAMM_ASSERT(index < a->entry_count, "entry index out of range");
     size_t chunk_index = index / BAMM_ENTRY_CHUNK;
     BAMM_ASSERT(chunk_index < a->entry_chunk_cap && a->entry_chunks[chunk_index],
@@ -794,7 +780,7 @@ static bamm_handle_entry *arena_entry_at(bamm_arena *a, size_t index) {
 }
 
 static uint64_t next_serial(void) {
-    uint64_t serial = ++g.next_serial;
+    uint64_t serial = ++last_serial;
     if (serial == 0) bamm_panic("handle serial overflow");
     return serial;
 }
@@ -873,10 +859,6 @@ static void entry_chunks_free_all(void) {
 
 static void arena_entries_discard(bamm_arena *a, size_t keep) {
     BAMM_ASSERT(keep <= a->entry_count, "discard past entry stack");
-#ifdef BAMM_PROFILE
-    for (size_t i = keep; i < a->entry_count; i++)
-        BAMM_PROFILE_FREE(arena_entry_at(a, i));
-#endif
     a->entry_count = keep;
 }
 
@@ -896,11 +878,21 @@ static void entry_stack_destroy(bamm_arena *a) {
     a->entry_count = 0;
 }
 
+// A closed scope retains its token until all attached storage has been
+// unmapped. While reclamation is pending, check the ownership chain too.
+static int storage_is_live(const bamm_arena *a) {
+    if (!g.retired || a->kind != BAMM_ARENA_STORAGE) return 1;
+    for (const bamm_scope *s = a->parent_scope; s; s = s->parent)
+        if (!s->active_gen) return 0;
+    return 1;
+}
+
 static bamm_handle_entry *entry_of(bamm_handle h) {
     bamm_handle_entry *e = h.entry;
     if (!e || !e->alive || e->serial != h.serial) return NULL;
     if (!entry_is_local(e)) {
         if (!e->scope || e->scope->active_gen != e->scope_gen) return NULL;
+        if (!storage_is_live(e->region)) return NULL;
     }
     return e;
 }
@@ -933,7 +925,7 @@ static bamm_scope *scope_acquire(void) {
 }
 
 static uint64_t next_scope_gen(void) {
-    uint64_t gen = ++g.next_scope_gen;
+    uint64_t gen = ++last_scope_gen;
     if (gen == 0) bamm_panic("scope generation overflow");
     return gen;
 }
@@ -970,9 +962,18 @@ static void scope_detach_arena(bamm_arena *a) {
 }
 
 static void scope_release(bamm_scope *s) {
-    memset(s, 0, sizeof *s);
-    s->free_next = g.free_scopes;
-    g.free_scopes = s;
+    BAMM_ASSERT(!s->active_gen, "releasing live scope");
+    int pending = s->child_arenas != NULL;
+#ifdef BAMM_PROFILE
+    pending |= s->profile != NULL;
+#endif
+    // Detach the token from ancestors that can now be reused. Descendants
+    // still see this token's zero generation until they are reclaimed.
+    s->parent = NULL;
+    s->arena = NULL;
+    bamm_scope **list = pending ? &g.retired : &g.free_scopes;
+    s->free_next = *list;
+    *list = s;
 }
 
 static void scope_close_token(bamm_scope *s) {
@@ -985,7 +986,23 @@ static void scope_close_token(bamm_scope *s) {
     g.live_handle_bytes -= s->live_bytes;
     s->live_handles = 0;
     s->live_bytes = 0;
-    while (s->child_arenas) arena_destroy(s->child_arenas);
+}
+
+// Pay for reclamation as new allocations are made. Destroying a child
+// retires its own scope, so a deep storage tree never recurses on the C stack.
+static void reclaim_one(void) {
+    bamm_scope *s = g.retired;
+    if (!s) return;
+    g.retired = s->free_next;
+#ifdef BAMM_PROFILE
+    profile_discard(s);
+#endif
+    if (s->child_arenas) arena_destroy(s->child_arenas);
+    scope_release(s);
+}
+
+static void reclaim_all(void) {
+    while (g.retired) reclaim_one();
 }
 
 static void scope_chunks_free_all(void) {
@@ -1065,6 +1082,7 @@ static void copy_name(char *dst, size_t cap, const char *name) {
 
 static bamm_arena *arena_new(int kind, const char *name,
                              bamm_scope *parent_scope) {
+    reclaim_one();
     bamm_arena *a = sys_alloc(sizeof *a);
     memset(a, 0, sizeof *a);
     size_t reserve = kind == BAMM_ARENA_STORAGE
@@ -1094,7 +1112,7 @@ static bamm_arena *arena_by_id(bamm_arena_id id) {
     if (idx == 0 || idx >= g.arena_high || gen == 0) return NULL;
     bamm_arena_slot *slot = &g.arena_slots[idx];
     if (!slot->alive || slot->generation != gen || !slot->arena) return NULL;
-    return slot->arena;
+    return storage_is_live(slot->arena) ? slot->arena : NULL;
 }
 
 static bamm_arena *arena_required(bamm_arena_id id, const char *what) {
@@ -1180,6 +1198,9 @@ static void rehome_storage(bamm_arena *storage, bamm_scope *scope) {
 static void arena_destroy(bamm_arena *a) {
     if (!a) return;
     if (a->destroying) return;
+#ifdef BAMM_TEST
+    bamm_test_arena_destroys++;
+#endif
     a->destroying = 1;
     unlink_storage(a);
     scope_detach_arena(a);
@@ -1220,10 +1241,17 @@ static void arena_destroy(bamm_arena *a) {
     sys_free(a, sizeof *a);
 }
 
-static bamm_handle alloc_entry_in_scope(bamm_arena *a, bamm_scope *scope,
-                                        size_t size, size_t align, int kind,
-                                        int zero_payload BAMM_SITE_PARAM) {
-    if (!a || a->destroying) bamm_panic("allocation in dead arena");
+static bamm_handle alloc_entry_in(bamm_arena *a, size_t size, size_t align,
+                                  int kind BAMM_SITE_PARAM) {
+    if (!a || a->destroying || !storage_is_live(a))
+        bamm_panic("allocation in dead arena");
+#ifdef BAMM_PROFILE
+    // All retired site counts must be settled before measuring the next peak.
+    reclaim_all();
+#else
+    reclaim_one();
+#endif
+    bamm_scope *scope = a->scope;
     if (!scope || scope->active_gen == 0)
         bamm_panic("allocation in closed scope");
     align = check_align(align);
@@ -1239,16 +1267,9 @@ static bamm_handle alloc_entry_in_scope(bamm_arena *a, bamm_scope *scope,
     scope->live_bytes += size;
     g.live_handles++;
     g.live_handle_bytes += size;
-    if (zero_payload && size != 0) memset(base, 0, size);
+    if (size != 0) memset(base, 0, size);
     BAMM_PROFILE_ALLOC(e, size, site);
     return handle_make(e);
-}
-
-static bamm_handle alloc_entry_in(bamm_arena *a, size_t size, size_t align,
-                                  int kind BAMM_SITE_PARAM) {
-    if (!a) bamm_panic("allocation in dead arena");
-    return alloc_entry_in_scope(a, a->scope, size, align, kind, 1
-                                BAMM_SITE_ARG(site));
 }
 
 static void attach_storage(bamm_handle h, bamm_arena *storage) {
@@ -1318,6 +1339,11 @@ static size_t count_orphan_storages(void) {
 void bamm_stats_get(bamm_stats *out) {
     require_init();
     if (!out) return;
+    reclaim_all();
+#ifdef BAMM_PROFILE
+    BAMM_ASSERT(p.live_handles == g.live_handles && p.live_bytes == g.live_handle_bytes,
+                "profile totals disagree with runtime accounting");
+#endif
     memset(out, 0, sizeof *out);
     out->live_arenas = g.live_arenas;
     out->live_handles = g.live_handles;
@@ -1333,6 +1359,7 @@ void bamm_stats_get(bamm_stats *out) {
 int bamm_leak_check(bamm_stats *out) {
     require_init();
     if (out) bamm_stats_get(out);
+    else reclaim_all();
     int leak = 0;
     if (g.context_len != 0) leak = 1;
     for (uint32_t i = 1; i < g.arena_high; i++) {
@@ -1364,6 +1391,7 @@ int bamm_shutdown(void) {
         bamm_arena *a = g.arena_slots[i].arena;
         if (a) arena_destroy(a);
     }
+    reclaim_all();
     if (g.contexts)
         sys_free(g.contexts, checked_mul(g.context_cap, sizeof(bamm_context)));
     BAMM_ASSERT(g.live_handles == 0, "handles left after shutdown");
@@ -1429,7 +1457,7 @@ bamm_arena_id bamm_subarena_open_in(bamm_arena_id dest, const char *name) {
     bamm_context *c = &g.contexts[g.context_len - 1];
     c->ckpt_used = a->used;
     c->ckpt_entries = a->entry_count;
-    c->ckpt_serial = g.next_serial;
+    c->ckpt_serial = last_serial;
     bamm_scope *scope = scope_create(a, a->scope);
     c->scope = scope;
     a->scope = scope;
@@ -1996,6 +2024,7 @@ static void promote_entry(bamm_handle_entry *e, bamm_scope *scope) {
     BAMM_ASSERT(dest <= e->base, "escape moved an entry forward");
     if (e->size) memmove(dest, e->base, e->size);
     e->base = dest;
+    BAMM_PROFILE_PROMOTE(e, parent);
     e->scope = parent;
     e->scope_gen = parent->active_gen;
     scope->live_handles--;
@@ -2029,10 +2058,6 @@ static bamm_handle escape_value(bamm_handle value, bamm_trace_fn trace) {
     size_t keep = root->index + 1;
     if (!trace) {
         promote_entry(root, scope);
-#ifdef BAMM_PROFILE
-        for (size_t i = top->ckpt_entries; i < root->index; ++i)
-            BAMM_PROFILE_FREE(arena_entry_at(a, i));
-#endif
     } else {
         // Allocation order matters: a later move could overwrite an earlier
         // object's source. Holes below a survivor must never be reused.
@@ -2042,15 +2067,12 @@ static bamm_handle escape_value(bamm_handle value, bamm_trace_fn trace) {
                 if (e->storage) sweep_storage(e->storage, top);
                 promote_entry(e, scope);
                 keep = i + 1;
-            } else {
-                BAMM_PROFILE_FREE(e);
             }
         }
     }
     // Closing the token invalidates all unmarked entries, including holes.
     scope_close_token(scope);
-    if (trace) a->entry_count = keep;
-    else arena_entries_discard(a, keep);
+    arena_entries_discard(a, keep);
     a->scope = scope->parent;
     context_pop();
     scope_release(scope);

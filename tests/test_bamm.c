@@ -754,6 +754,95 @@ static void test_storage_birth_scope(void) {
     check_clean("storage_birth_scope_arena");
 }
 
+#ifdef BAMM_TEST
+extern size_t bamm_test_entry_visits, bamm_test_arena_destroys;
+#endif
+
+static void test_checkpoint_close(void) {
+    bamm_arena_id a = bamm_arena_open("checkpoint");
+    bamm_handle anchor = bamm_alloc(8, 8);
+    bamm_subarena_open("many entries");
+    bamm_handle first = bamm_alloc(8192, 64);
+    uint8_t *old = bamm_handle_at(first, 0, 8192);
+    memset(old, 0xa5, 8192);
+    for (size_t i = 0; i < 8192; ++i) (void)bamm_alloc(1, 1);
+    bamm_handle owner = bamm_alloc_owner(8, 8);
+    bamm_handle nested = bamm_alloc_owner_in(bamm_owner_storage(owner), 8, 8);
+    bamm_handle leaf = bamm_alloc_in(bamm_owner_storage(nested), 8, 8);
+    for (size_t i = 0; i < 32; ++i) (void)bamm_alloc_owner(8, 8);
+#ifdef BAMM_TEST
+    bamm_test_entry_visits = bamm_test_arena_destroys = 0;
+#endif
+    bamm_subarena_close(a);
+#ifdef BAMM_TEST
+    CHECK(bamm_test_entry_visits == 0);
+    CHECK(bamm_test_arena_destroys == 0);
+#endif
+    CHECK(!bamm_handle_is_alive(first) && !bamm_handle_is_alive(owner));
+    CHECK(!bamm_handle_is_alive(nested) && !bamm_handle_is_alive(leaf));
+    CHECK(bamm_handle_is_alive(anchor));
+
+    // Rewind leaves the pages untouched. Only allocation zeros the payload.
+    CHECK(old[0] == 0xa5 && old[8191] == 0xa5);
+    bamm_handle fresh = bamm_alloc(8192, 64);
+    CHECK(first.entry == fresh.entry && first.serial != fresh.serial);
+    CHECK(bamm_handle_at(fresh, 0, 8192) == old);
+    uint8_t zeros[8192] = {0};
+    CHECK(memcmp(old, zeros, sizeof zeros) == 0);
+    CHECK(!bamm_handle_is_alive(leaf));
+#if defined(BAMM_TEST) && !defined(BAMM_PROFILE)
+    CHECK(bamm_test_arena_destroys == 1);
+#endif
+    bamm_stats st;
+    bamm_stats_get(&st);
+#ifdef BAMM_TEST
+    CHECK(bamm_test_arena_destroys == 34);
+#endif
+    CHECK(st.live_handles == 2 && st.live_bytes == 8200);
+    CHECK(st.storage_arenas == 0 && st.live_arenas == 2);
+
+    // As each parent is reclaimed, its descendants must stay invalid.
+    bamm_subarena_open("storage chain");
+    owner = bamm_alloc_owner(8, 8);
+    for (size_t i = 1; i < 32; ++i)
+        owner = bamm_alloc_owner_in(bamm_owner_storage(owner), 8, 8);
+    leaf = bamm_alloc_in(bamm_owner_storage(owner), 8, 8);
+    bamm_subarena_close(a);
+    for (size_t i = 0; i < 32; ++i) {
+        CHECK(!bamm_handle_is_alive(leaf));
+        (void)bamm_alloc(1, 1);
+    }
+    CHECK(!bamm_handle_is_alive(leaf));
+    bamm_arena_close(a);
+    check_clean("checkpoint_close");
+}
+
+static void trap_closed_storage_id(void) {
+    bamm_arena_id a = bamm_subarena_open("closed-storage");
+    bamm_handle owner = bamm_alloc_owner(8, 8);
+    bamm_handle nested = bamm_alloc_owner_in(bamm_owner_storage(owner), 8, 8);
+    bamm_arena_id id = bamm_owner_storage(nested);
+    bamm_subarena_close(a);
+    (void)bamm_alloc_in(id, 8, 8);
+}
+
+static void test_flat_escape_overlap(void) {
+    bamm_arena_id a = bamm_arena_open("flat-overlap");
+    bamm_subarena_open("overlap");
+    bamm_handle garbage = bamm_alloc(1, 1);
+    uint8_t *dest = bamm_handle_at(garbage, 0, 1);
+    uint8_t bytes[257];
+    for (size_t i = 0; i < sizeof bytes; ++i) bytes[i] = (uint8_t)i;
+    bamm_handle h = bamm_alloc(sizeof bytes, 1);
+    bamm_handle_write(h, 0, bytes, sizeof bytes);
+    CHECK(same_handle(h, bamm_escape(h)));
+    CHECK(!bamm_handle_is_alive(garbage));
+    CHECK(bamm_handle_at(h, 0, sizeof bytes) == dest);
+    CHECK(memcmp(dest, bytes, sizeof bytes) == 0);
+    bamm_arena_close(a);
+    check_clean("flat_escape_overlap");
+}
+
 static void test_scope_generations(void) {
     enum { CYCLES = 5 };
     bamm_handle old[CYCLES * 2];
@@ -1467,6 +1556,19 @@ static void test_builtin_write_stdout(void) {
 
 int main(int argc, char **argv) {
     bamm_init(argc, argv);
+    bamm_arena_id probe = bamm_arena_open("before-restart");
+    bamm_handle first = bamm_alloc(1, 1);
+    test_entry before, after;
+    memcpy(&before, first.entry, sizeof before);
+    bamm_arena_close(probe);
+    CHECK(bamm_shutdown() == 1);
+    bamm_init(argc, argv);
+    probe = bamm_arena_open("after-restart");
+    bamm_handle second = bamm_alloc(1, 1);
+    memcpy(&after, second.entry, sizeof after);
+    CHECK(after.scope_gen > before.scope_gen);
+    CHECK(second.serial > first.serial);
+    bamm_arena_close(probe);
     CHECK(bamm_argc == argc);
     CHECK(bamm_argv == argv);
     CHECK(bamm_get_argc() == argc);
@@ -1493,6 +1595,8 @@ int main(int argc, char **argv) {
     test_destination_scope();
     test_storage_birth_scope();
     test_scope_generations();
+    test_checkpoint_close();
+    test_flat_escape_overlap();
     test_owning_storage();
     test_movement();
     test_transmute_graph();
@@ -1507,6 +1611,7 @@ int main(int argc, char **argv) {
     test_builtin_format();
     test_builtin_write_stdout();
 
+    expect_trap(trap_closed_storage_id, "closed storage id");
     expect_trap(trap_dead_handle, "dead handle");
     expect_trap(trap_stale_serial, "stale serial");
     expect_trap(trap_bounds, "bounds");

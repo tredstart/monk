@@ -75,8 +75,9 @@ bamm_arena_id bamm_arena_open(const char *name);
 void bamm_arena_close(bamm_arena_id id);
 
 // Named subarena: retractable checkpoint in the current target arena.
-// No new arena is created; open returns the containing arena id and close
-// rewinds only that arena's bump state and invalidates later handles.
+// Open returns the containing arena id. Close resets the entry and bump
+// watermarks in constant time. Handles in discarded storage become invalid
+// immediately. Allocation, statistics and shutdown reclaim that storage.
 bamm_arena_id bamm_subarena_open(const char *name);
 // A named using block may select a different target from the context stack.
 bamm_arena_id bamm_subarena_open_in(bamm_arena_id dest, const char *name);

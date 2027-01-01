@@ -34,29 +34,23 @@ Future behavior: accept this. Record `scratch` as a required named lifetime on
 the top-level value's signature instead of rejecting unknown regions outside
 functions. If no consumer provides `scratch`, reject at the program root.
 
-## Scope tokens and per-arena entry stacks (implementing)
+## Scope tokens and per-arena entry stacks (implemented)
 
-Replace the per-arena linked entry list and per-entry free list with:
-
-- A per-arena stack of handle entries (`entry_count` checkpoint), stored in
-  pooled chunks that stay mapped for the process lifetime.
-- A pooled `bamm_scope` token per arena root and per subarena. Scope tokens
-  carry a unique, never-repeating generation from a separate counter
-  (`active_gen`; close sets it to 0, reopening takes the next generation).
-- Entry liveness is `alive && serial match && scope->active_gen == scope_gen`
-  for arena entries. The serial is globally monotonic. Subarena close resets
-  the arena's entry stack and bump watermarks, deactivates the scope token,
-  subtracts per-scope accounting, and destroys child arenas attached to the
-  scope. It does not walk entries.
-- `e->scope` is the scope of the destination arena (`a->scope`), never the
-  caller's current scope. Allocating into an outer arena from an inner block
-  uses the outer arena's scope and survives the inner close.
-- Storage arenas belong to the owner's birth scope (`e->scope`), even when
-  created later by `owner_ensure_storage` inside an inner scope. Transmute
-  and escape re-home storage to the owner's new scope.
-- Payload zeroing moves from `arena_rewind` to allocation. Escape's moved
-  allocation skips zeroing and copies with `memmove` because source and
-  destination ranges may overlap.
-- `escape` closes the subarena scope token, resets the arena to the
-  checkpoint, allocates one parent-scope entry, and copies the escaped
-  payload once.
+- Each arena keeps a chunked stack of handle entries. Chunks stay mapped
+  until runtime shutdown. Each arena root and subregion has a scope token.
+  Serials and scope generations increase across runtime restarts.
+- An arena handle needs a live entry, matching serial and matching active
+  scope generation. Closing a subregion clears the token's generation,
+  subtracts its direct counts and resets both watermarks in constant time.
+- Owned storage belongs to the owner's birth scope, even if opened later.
+  Closing that scope also invalidates all descendant storage immediately.
+  While reclamation is pending, storage lookups check the ancestor tokens.
+  Normal allocations reclaim one retired arena at a time. Profiling settles
+  retired per-site totals before the next handle allocation. Statistics,
+  leak checks and shutdown drain pending work.
+- The destination arena supplies the scope for a new entry. Data allocated
+  in an outer arena from inside a full region survives the inner close.
+  Allocation zeros the payload. Rewinding leaves its bytes untouched.
+- Escape compacts survivors with `memmove` in allocation order and keeps
+  their entries and serials. It transfers their accounting and owned
+  storage to the parent. Slots through the last survivor stay reserved.

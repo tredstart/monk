@@ -161,3 +161,63 @@ fn profile_script_renders_memory_report() {
     assert!(html.contains("Churn"), "{html}");
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn checkpoint_profiles_count_promotions_and_reused_slots_once() {
+    let dir = temp_dir("checkpoint");
+    write(
+        &dir,
+        "main.mk",
+        r#"
+main =
+  subregion scratch
+    garbage := (new []u8 31)
+    kept := (new []u8 17)
+    promoted := (escape kept)
+  end
+  mut i := 0
+  while (< i 100)
+    subregion scratch
+      temp := (new []u8 64)
+    end
+    i = (+ i 1)
+  end
+end
+"#,
+    );
+    compile(&dir, true);
+    let path = dir.join("profile.tsv");
+    let output = Command::new(dir.join("build/main"))
+        .current_dir(&dir)
+        .env("BAMM_PROFILE_OUT", &path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let report = fs::read_to_string(path).unwrap();
+    let totals = report
+        .lines()
+        .find(|line| line.starts_with("totals\t"))
+        .unwrap();
+    let fields = totals.split('\t').collect::<Vec<_>>();
+    assert_eq!(
+        &fields[1..7],
+        &["1", "17", "2", "81", "102", "6448"],
+        "{report}"
+    );
+    let sites: Vec<_> = report
+        .lines()
+        .filter(|line| line.starts_with("site\t"))
+        .map(|line| line.split('\t').collect::<Vec<_>>())
+        .collect();
+    assert!(
+        sites.iter().any(|s| s[2] == "1" && s[3] == "17"),
+        "{report}"
+    );
+    assert!(
+        sites
+            .iter()
+            .any(|s| s[3] == "0" && s[5] == "64" && s[6] == "100"),
+        "{report}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
