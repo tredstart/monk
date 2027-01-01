@@ -1,0 +1,230 @@
+use super::*;
+
+impl<'a> Checker<'a> {
+    pub(super) fn check_destination(&mut self, dest: &Expr) -> Option<RegionId> {
+        let ExprKind::Name(region) = &dest.kind else {
+            self.error(dest.span, "destination must be a region name");
+            return None;
+        };
+        if let Some(id) = self.active_region_id(region) {
+            return Some(id);
+        }
+        if self.declared_regions.contains(region) {
+            self.error(dest.span, format!("region `{region}` is not in scope here"));
+        } else {
+            self.error(dest.span, format!("unknown region `{region}`"));
+        }
+        None
+    }
+
+    pub(super) fn take_source(&mut self, expr: &Expr, form: &str) -> Ty {
+        let ExprKind::Name(name) = &expr.kind else {
+            self.error(expr.span, format!("`{form}` needs a local binding"));
+            return self.expr(expr, &Ty::Unknown);
+        };
+        let Some((scope_index, var)) = self
+            .lookup_var_at(name)
+            .map(|(index, var)| (index, var.clone()))
+        else {
+            if self.values.contains_key(name) {
+                self.error(
+                    expr.span,
+                    format!("`{form}` needs a local binding; `{name}` is not one"),
+                );
+            } else {
+                self.error(expr.span, format!("unknown binding `{name}`"));
+            }
+            self.set_last_region(self.current_region());
+            return Ty::Unknown;
+        };
+        if self.report {
+            let ty = self.resolved(&var.ty);
+            self.typed_exprs.insert(expr.span, ty);
+        }
+        self.note_capture(scope_index, name);
+        if !var.alive {
+            self.error(expr.span, Self::moved_message(name, &var));
+            self.set_last_regions(&var.regions);
+            return var.ty;
+        }
+        if self.outside_loop(scope_index) {
+            self.error(
+                expr.span,
+                format!("`{form}` cannot move `{name}` inside a loop; it is declared outside the loop"),
+            );
+        }
+        if !var.consume && !var.creator {
+            self.error(
+                expr.span,
+                format!("`{form}` needs creator rights; `{name}` is not uniquely owned"),
+            );
+        } else if !var.unique && !(form == "transmute/deep" && var.self_ref) {
+            if var.self_ref {
+                self.error(
+                    expr.span,
+                    format!(
+                        "`{form}` needs a unique handle; `{name}` is aliased by a self-referential cycle"
+                    ),
+                );
+            } else {
+                self.error(
+                    expr.span,
+                    format!("`{form}` needs a unique handle; `{name}` is aliased"),
+                );
+            }
+        }
+        if let Some(var) = self.var_mut(name) {
+            var.alive = false;
+            var.dead = true;
+        }
+        self.set_last_regions(&var.regions);
+        var.ty
+    }
+
+    pub(super) fn var_points_into_storage(&self, var: &Var, storage: RegionId) -> bool {
+        var.regions
+            .iter()
+            .any(|region| self.is_ancestor(storage, *region))
+            || var
+                .places
+                .iter()
+                .chain(var.elem_places.iter())
+                .any(|region| self.is_ancestor(storage, *region))
+    }
+
+    pub(super) fn var_stores_into_storage(&self, var: &Var, storage: RegionId) -> bool {
+        var.refs
+            .iter()
+            .chain(var.stored.iter())
+            .any(|region| self.is_ancestor(storage, *region))
+            || var
+                .field_places
+                .values()
+                .flatten()
+                .any(|region| self.is_ancestor(storage, *region))
+            || var
+                .storage
+                .map_or(false, |nested| nested != storage && self.is_ancestor(storage, nested))
+    }
+
+    pub(super) fn invalidate_storage(
+        &mut self,
+        storage: RegionId,
+        owner: Option<&str>,
+        span: Span,
+        reject_escaped: bool,
+    ) {
+        let mut direct = Vec::new();
+        let mut escaped = Vec::new();
+        for (scope_index, scope) in self.scopes.iter().enumerate() {
+            for (name, var) in scope {
+                if owner == Some(name.as_str()) {
+                    continue;
+                }
+                if self.var_points_into_storage(var, storage) {
+                    direct.push((scope_index, name.clone()));
+                } else if self.var_stores_into_storage(var, storage) {
+                    if reject_escaped {
+                        escaped.push(name.clone());
+                    } else {
+                        direct.push((scope_index, name.clone()));
+                    }
+                }
+            }
+        }
+        if let Some(owner) = owner {
+            if let Some(escaped) = escaped.first() {
+                self.error(
+                    span,
+                    format!(
+                        "cannot invalidate `{owner}` while a handle into its storage is stored in `{escaped}`"
+                    ),
+                );
+                return;
+            }
+        }
+        for (scope_index, name) in direct {
+            if let Some(var) = self
+                .scopes
+                .get_mut(scope_index)
+                .and_then(|scope| scope.get_mut(&name))
+            {
+                var.alive = false;
+                var.dead = true;
+                var.invalidated = true;
+            }
+        }
+    }
+
+    pub(super) fn invalidate_source(&mut self, expr: &Expr) -> Ty {
+        if matches!(expr.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) {
+            if let Some(root) = lvalue_root(expr) {
+                if let Some(var) = self.lookup_var(&root).cloned() {
+                    if !var.alive {
+                        self.error(expr.span, Self::moved_message(&root, &var));
+                        self.set_last_regions(&var.regions);
+                        return Ty::Unknown;
+                    }
+                    if !var.consume && !var.creator {
+                        self.error(
+                            expr.span,
+                            format!(
+                                "`invalidate` needs creator rights; `{root}` is not uniquely owned"
+                            ),
+                        );
+                    }
+                    let (ty, _) = self.lvalue(expr);
+                    self.set_last_regions(&var.regions);
+                    return self.resolved(&ty);
+                } else if self.values.contains_key(&root) {
+                    self.error(
+                        expr.span,
+                        format!("`invalidate` needs a local binding; `{root}` is not one"),
+                    );
+                    self.set_last_region(self.current_region());
+                    return Ty::Unknown;
+                }
+            }
+            return self.expr(expr, &Ty::Unknown);
+        }
+        self.take_source(expr, "invalidate")
+    }
+
+    pub(super) fn invalidate_expr(&mut self, args: &[Expr], span: Span) -> Ty {
+        if !self.check_arity("invalidate", args, 1, span) {
+            self.set_last_region(self.current_region());
+            return Ty::Void;
+        }
+        if let Some(ty) = self.top_level_array_ty(&args[0]) {
+            self.error(
+                span,
+                format!("`invalidate` is not supported for fixed array type {ty}"),
+            );
+            self.set_last_region(self.current_region());
+            return Ty::Void;
+        }
+        let before = self.errors.len();
+        let owner = match &args[0].kind {
+            ExprKind::Name(name) => self
+                .lookup_var(name)
+                .and_then(|var| var.storage.map(|storage| (name.clone(), storage))),
+            _ => None,
+        };
+        let ty = self.invalidate_source(&args[0]);
+        let origins = self.summary_origins_of(&args[0], None).all();
+        self.record_summary_invalidate(&origins);
+        if self.errors.len() == before {
+            if let Some((name, storage)) = owner {
+                self.invalidate_storage(storage, Some(&name), span, true);
+            }
+        }
+        if !matches!(ty, Ty::Unknown | Ty::Void) && !self.owns(&ty) && !self.has_handle(&ty) {
+            self.error(
+                span,
+                format!("`invalidate` needs a handle-bearing value, found {ty}"),
+            );
+        }
+        self.set_last_region(self.current_region());
+        Ty::Void
+    }
+}

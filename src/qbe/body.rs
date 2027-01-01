@@ -19,7 +19,6 @@ pub(crate) struct FnBuilder<'m, 'a> {
     pub(crate) ret_ty: Ty,
     pub(crate) slice_out_slot: Option<String>,
     pub(crate) subregion_escapes: Vec<String>,
-    pub(crate) subregion_names: Vec<Option<String>>,
 }
 
 impl<'m, 'a> FnBuilder<'m, 'a> {
@@ -40,7 +39,6 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             ret_ty,
             slice_out_slot: None,
             subregion_escapes: Vec::new(),
-            subregion_names: Vec::new(),
         }
     }
 
@@ -590,7 +588,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
 
     pub(crate) fn lower_block(&mut self, block: &Block, result_ty: &Ty) -> Result<Val, String> {
         self.push_scope();
-        let result = self.lower_block_contents(block, result_ty);
+        let result = self.lower_block_in_place(block, result_ty);
         self.pop_scope();
         result
     }
@@ -600,7 +598,22 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         block: &Block,
         result_ty: &Ty,
     ) -> Result<Val, String> {
-        self.lower_block_contents(block, result_ty)
+        // A stack entry's cleanup slot also identifies its birth block.
+        // Deep moves must leave handles from enclosing blocks untouched.
+        let nested = self.storage.scope.is_some();
+        if let Some(outer) = self.storage.scope.take() {
+            self.storage.outer_scopes.push(outer);
+        }
+        let result = self.lower_block_contents(block, result_ty);
+        if nested {
+            if let Some(slot) = self.storage.scope.take() {
+                if self.b.open {
+                    self.call_void("$bamm_scope_end", &[format!("l {slot}")]);
+                }
+            }
+            self.storage.scope = self.storage.outer_scopes.pop();
+        }
+        result
     }
 
     fn lower_block_contents(&mut self, block: &Block, result_ty: &Ty) -> Result<Val, String> {

@@ -438,7 +438,7 @@ end
 escape-box n =
   subregion scratch
     temp := (make-box n)
-    (escape temp)
+    (escape/deep temp)
   end
 end
 
@@ -707,4 +707,510 @@ main =
 end
 "#;
     assert_eq!(build_and_run("implicit-option", source), "10 99\n");
+}
+
+#[test]
+fn checkpoint_uses_the_selected_arena_and_preserves_other_regions() {
+    let src = r#"
+type point =
+  x i32
+end
+type holder =
+  p point
+  xs [..]i32
+end
+--@ i32 point
+mk n =
+  (point n)
+end
+main =
+  mut a := (new holder)
+  region other
+    a.p = (mk 11)
+    mut b := (new holder)
+    using main
+      subregion scratch
+        b.p = (mk 22)
+        (append b.xs 33)
+        c := (clone b.p other)
+      end
+    end
+    (println "{} {}" b.p.x b.xs[0])
+  end
+  (println "{}" a.p.x)
+end
+"#;
+    assert_eq!(build_and_run("selected-checkpoint", src), "22 33\n11\n");
+}
+
+#[test]
+fn deep_escape_preserves_graph_identity_and_shared_backings() {
+    let source = r#"
+type node =
+  value i32
+  next (option node)
+end
+type graph =
+  root node
+  again node
+  short []node
+  tail []node
+  full []node
+  outer node
+end
+--@ node graph
+make outside =
+  subregion s
+    trash := (new []u8 3)
+    mut a := (new node (.value 10))
+    mut b := (new node (.value 20))
+    a.next = (.some b)
+    b.next = (.some a)
+    mut values := (new [..]node 0)
+    mut i := 0
+    while (< i 8)
+      (append values (new node (.value i)))
+      i = (+ i 1)
+    end
+    g := (new graph a a values[0:1] values[6:8] values[0:8] outside)
+    (escape/deep g)
+  end
+end
+main =
+  old := (new node (.value 7))
+  mut g := (make old)
+  overwrite := (new []u8 4096)
+  g.again.value = 42
+  g.tail[0].value = 66
+  (println "{} {} {} {} {}" g.root.value g.short[0].value g.full[6].value g.full[7].value g.outer.value)
+  match g.root.next
+  .some b
+    match b.next
+    .some a
+      a.value = 77
+      (println "{} {}" b.value g.again.value)
+    .none
+      (println "missing root")
+    end
+  .none
+    (println "missing child")
+  end
+end
+"#;
+    assert_eq!(build_and_run("escape-graph", source), "42 0 66 7 7\n20 77\n");
+    assert!(qbe(source).contains("$monk_trace_"));
+}
+
+#[test]
+fn deep_escape_traces_only_the_active_variant_and_visits_owned_storage() {
+    let source = r#"
+type point =
+  x i32
+end
+union choice =
+  number i64
+  item point
+end
+type (owning packet) =
+  values []choice
+  answer (result point i32)
+  opt (option []point)
+  fixed [2]point
+end
+--@ packet
+make =
+  subregion s
+    tmp := (new []u8 9)
+    child := (new point 81)
+    mut p := (new packet)
+    using p
+      p.values = (new []choice [(.number 1234) (.item child)])
+    end
+    p.answer = (.ok (new point 82))
+    p.opt = (.some (new []point [(new point 83)]))
+    p.fixed[1] = (new point 84)
+    (escape/deep p)
+  end
+end
+main =
+  p := (make)
+  match p.values[0]
+  .number n
+    (println "{}" n)
+  .item x
+    (println "wrong")
+  end
+  match p.values[1]
+  .number n
+    (println "wrong")
+  .item x
+    (println "{}" x.x)
+  end
+  match p.answer
+  .ok x
+    (println "{}" x.x)
+  .err code
+    (println "wrong")
+  end
+  match p.opt
+  .some ps
+    (println "{} {}" ps[0].x p.fixed[1].x)
+  .none
+    (println "wrong")
+  end
+end
+"#;
+    assert_eq!(build_and_run("escape-variants", source), "1234\n81\n82\n83 84\n");
+}
+
+#[test]
+fn recursive_deep_escape_warns_and_runs() {
+    let source = r#"
+type point =
+  x i32
+end
+--@ i32 point
+build n =
+  if (> n 0)
+    subregion s
+      item := (build (- n 1))
+      (escape/deep item)
+    end
+  else
+    (new point 5)
+  end
+end
+main =
+  p := (build 4)
+  (println "{}" p.x)
+end
+"#;
+    let dir = temp_dir("recursive-warning");
+    fs::write(dir.join("main.mk"), source).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_monk"))
+        .current_dir(&dir)
+        .args(["check", "main.mk"])
+        .output()
+        .unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("escape/deep in recursion"), "{stderr}");
+    assert_eq!(build_and_run("recursive-escape", source), "5\n");
+}
+
+#[test]
+fn escape_preserves_precheckpoint_handles_and_empty_options() {
+    let source = r#"
+type point =
+  x i32
+end
+--@ point point
+keep p =
+  subregion s
+    tmp := (new point 0)
+    (escape p)
+  end
+end
+--@ (option point)
+empty =
+  subregion s
+    tmp := (new point 0)
+    missing := (new (option point))
+    (escape/deep missing)
+  end
+end
+main =
+  old := (new point 9)
+  mut alias := (keep old)
+  alias.x = 47
+  subregion s
+    same := (escape/deep old)
+  end
+  p := (empty) or old
+  (println "{}" p.x)
+end
+"#;
+    assert_eq!(build_and_run("escape-older", source), "47\n");
+}
+
+#[test]
+fn older_stack_results_keep_caller_backing_through_escape() {
+    let source = r#"
+type point =
+  x i32
+end
+--@ i32 point
+build n =
+  older := (point n)
+  subregion s
+    scratch := (new point 0)
+    (escape older)
+  end
+end
+main =
+  first := (build 11)
+  second := (build 22)
+  (println "{} {}" first.x second.x)
+end
+"#;
+    assert_eq!(build_and_run("escape-stack", source), "11 22\n");
+    assert_eq!(build_and_run("deep-escape-stack", &source.replace("(escape older)", "(escape/deep older)")), "11 22\n");
+}
+
+#[test]
+fn deep_escape_follows_a_nested_owners_storage() {
+    let source = r#"
+type point =
+  x i32
+end
+type (owning packet) =
+  values []point
+end
+type box =
+  inner packet
+end
+main =
+  subregion s
+    child := (new point 81)
+    mut p := (new packet)
+    using p
+      p.values = (new []point [child])
+    end
+    b := (new box p)
+    out := (escape/deep b)
+    overwrite := (new []u8 4096)
+    (println "{}" out.inner.values[0].x)
+  end
+end
+"#;
+    assert_eq!(build_and_run("escape-nested-owner", source), "81\n");
+}
+
+#[test]
+fn specialized_deep_escape_cannot_hide_a_function_handle() {
+    let source = r#"
+type callback =
+  fn i32 i32
+end
+type (box t) =
+  value t
+end
+--@ i32 i32
+inc n =
+  (+ n 1)
+end
+--@ (t type) (v t)
+wrap t v =
+  subregion s
+    b := (new (box t) v)
+    (escape/deep b)
+  end
+end
+main =
+  b := (wrap callback inc)
+end
+"#;
+    let program = monk::parse(source).unwrap();
+    let checked = monk::check_typed(&program).unwrap();
+    let message = monk::lower(&program, &checked).unwrap_err();
+    assert!(message.contains("function handles"), "{message}");
+}
+
+#[test]
+fn deep_transmute_preserves_external_children_and_shared_views() {
+    let source = r#"
+type point =
+  x i32
+end
+type graph =
+  outside point
+  full [..]point
+  first []point
+  tail []point
+end
+type holder =
+  saved graph
+end
+main =
+  region long
+    mut outside := (new point 15)
+    mut h := (new holder)
+    region scratch
+      mut root := (new graph (.outside outside))
+      (append root.full (new point 40))
+      (append root.full (new point 41))
+      (append root.full (new point 42))
+      root.first = root.full[0:1]
+      root.tail = root.full[1:3]
+      h.saved = (transmute/deep root long)
+    end
+    outside.x = 16
+    h.saved.tail[0] = (new point 99)
+    h.saved.first[0].x = 20
+    (println "{} {} {} {}" h.saved.outside.x h.saved.full[0].x h.saved.full[1].x h.saved.tail[1].x)
+  end
+end
+"#;
+    assert_eq!(build_and_run("move-views", source), "16 20 99 42\n");
+}
+
+#[test]
+fn deep_transmute_rewrites_a_cycle_through_owned_storage() {
+    let source = r#"
+type (owning node) =
+  x i32
+  next (option node)
+  children []node
+end
+type holder =
+  saved node
+end
+main =
+  region long
+    mut h := (new holder)
+    region scratch
+      mut n := (new node (.x 1))
+      n.next = (.some n)
+      using n
+        n.children = (new []node [n])
+      end
+      h.saved = (transmute/deep n long)
+    end
+    h.saved.children[0].x = 72
+    match h.saved.next
+    .some again
+      (println "{} {}" h.saved.x again.x)
+    .none
+      (println "missing")
+    end
+  end
+end
+"#;
+    assert_eq!(build_and_run("move-cycle", source), "72 72\n");
+}
+
+#[test]
+fn moves_trace_table_values_and_active_union_payloads() {
+    let source = r#"
+type point =
+  x i32
+end
+union item =
+  number i64
+  value point
+end
+type graph =
+  rows (table i32 item)
+  choice item
+end
+type holder =
+  saved graph
+end
+main =
+  region long
+    mut h := (new holder)
+    region short
+      mut g := (new graph (.choice (.value (new point 22))))
+      g.rows[1] = (.value (new point 31))
+      g.rows[2] = (.number 100)
+      h.saved = (transmute/deep g long)
+    end
+    match h.saved.choice
+    .number n
+      (println "wrong")
+    .value p
+      (println "{}" p.x)
+    end
+    match h.saved.rows[1]
+    .some row
+      match row
+      .number n
+        (println "wrong")
+      .value p
+        (println "{}" p.x)
+      end
+    .none
+      (println "missing")
+    end
+  end
+end
+"#;
+    assert_eq!(build_and_run("move-table", source), "22\n31\n");
+    assert_eq!(build_and_run("clone-table", &source.replace("transmute/deep", "clone")), "22\n31\n");
+}
+
+#[test]
+fn clone_reconnects_a_cycle_back_to_its_root_slice() {
+    let source = r#"
+type node =
+  x i32
+  next []node
+end
+main =
+  mut values := (new []node 1)
+  values[0].x = 10
+  values[0].next = values
+  region target
+    mut cloned := (clone values target)
+    cloned[0].next[0] = (new node (.x 20))
+    (println "{} {}" cloned[0].x values[0].x)
+  end
+end
+"#;
+    assert_eq!(build_and_run("clone-cycle-slice", source), "20 10\n");
+}
+
+#[test]
+fn deep_transmute_preserves_an_enclosing_stack_child() {
+    let source = r#"
+type point =
+  x i32
+end
+type pair =
+  left point
+  right point
+end
+main =
+  mut outer := (point 7)
+  region destination
+    p := (pair outer (point 2))
+    moved := (transmute/deep p destination)
+    outer.x = 8
+    (println "{} {}" moved.left.x moved.right.x)
+  end
+end
+"#;
+    assert_eq!(build_and_run("move-stack", source), "8 2\n");
+}
+
+#[test]
+fn shallow_movement_retains_an_older_child_after_the_source_closes() {
+    let source = r#"
+type point =
+  x i32
+end
+type pair =
+  left point
+  right point
+end
+type holder =
+  saved pair
+end
+main =
+  region long
+    mut h := (new holder)
+    mut old := (new point 15)
+    region short
+      p := (new pair old old)
+      h.saved = (OP p long)
+    end
+    old.x = 16
+    (println "{} {}" h.saved.left.x h.saved.right.x)
+  end
+end
+"#;
+    for form in ["copy", "transmute"] {
+        assert_eq!(build_and_run(form, &source.replace("OP", form)), "16 16\n");
+    }
 }

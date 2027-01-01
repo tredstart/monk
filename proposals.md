@@ -33,3 +33,24 @@ end
 Future behavior: accept this. Record `scratch` as a required named lifetime on
 the top-level value's signature instead of rejecting unknown regions outside
 functions. If no consumer provides `scratch`, reject at the program root.
+
+## Scope tokens and per-arena entry stacks (implemented)
+
+- Each arena keeps a chunked stack of handle entries. Chunks stay mapped
+  until runtime shutdown. Each arena root and subregion has a scope token.
+  Serials and scope generations increase across runtime restarts.
+- An arena handle needs a live entry, matching serial and matching active
+  scope generation. Closing a subregion clears the token's generation,
+  subtracts its direct counts and resets both watermarks in constant time.
+- Owned storage belongs to the owner's birth scope, even if opened later.
+  Closing that scope also invalidates all descendant storage immediately.
+  While reclamation is pending, storage lookups check the ancestor tokens.
+  Normal allocations reclaim one retired arena at a time. Profiling settles
+  retired per-site totals before the next handle allocation. Statistics,
+  leak checks and shutdown drain pending work.
+- The destination arena supplies the scope for a new entry. Data allocated
+  in an outer arena from inside a full region survives the inner close.
+  Allocation zeros the payload. Rewinding leaves its bytes untouched.
+- Escape compacts survivors with `memmove` in allocation order and keeps
+  their entries and serials. It transfers their accounting and owned
+  storage to the parent. Slots through the last survivor stay reserved.

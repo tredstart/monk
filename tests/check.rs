@@ -330,7 +330,7 @@ end
 escape-box count =
     subregion scratch
         b := (make-box count)
-        (escape b)
+        (escape/deep b)
     end
 end
 "#,
@@ -1143,12 +1143,12 @@ escape-box count =
         using b
             b.items = (new []i32 count)
         end
-        (escape b)
+        (escape/deep b)
     end
 end
 "#,
     );
-    assert_err(
+    assert_ok(
         r#"
 type (owning box) =
     items []i32
@@ -1157,11 +1157,10 @@ end
 --@ box box
 escape-outer (consume b) =
     subregion scratch
-        (escape b)
+        (escape/deep b)
     end
 end
 "#,
-        "not created in this subregion",
     );
 }
 
@@ -1718,7 +1717,7 @@ reset count =
         using b
             b.items = (new []i32 count)
         end
-        (escape b)
+        (escape/deep b)
     end
 end
 "#,
@@ -1738,7 +1737,7 @@ borrow count items =
     subregion scratch
         mut b := (new box)
         b.items = items
-        (escape b)
+        (escape/deep b)
     end
 end
 
@@ -1749,7 +1748,7 @@ own-storage count =
         using b
             b.items = (new []i32 count)
         end
-        (escape b)
+        (escape/deep b)
     end
 end
 "#,
@@ -1769,7 +1768,7 @@ bad count =
     end
 end
 "#,
-        "handles into subregion",
+        "value is not flat. use escape/deep",
     );
 }
 
@@ -2542,7 +2541,7 @@ leak-holder =
     end
 end
 "#,
-        "handles into subregion",
+        "value is not flat. use escape/deep",
     );
 }
 
@@ -2562,26 +2561,36 @@ end
 }
 
 #[test]
-fn allows_cloning_and_transmuting_out_of_subregion() {
-    assert_ok(
-        r#"
---@ []u8 [][]u8
-clone-out bytes =
+fn rejects_movement_into_checkpointed_regions() {
+    for (op, action) in [
+        ("clone", "cloning"),
+        ("copy", "copying"),
+        ("transmute", "transmuting"),
+        ("transmute/deep", "transmuting"),
+    ] {
+        for dest in ["main", "outer"] {
+            let region = if dest == "outer" {
+                "region outer"
+            } else {
+                "using main"
+            };
+            assert_err(
+                &format!(
+                    r#"
+main =
+  {region}
     subregion scratch
-        parts := (new [][]u8 [bytes])
-        (clone parts main)
+      bytes := (new []u8 1)
+      out := ({op} bytes {dest})
     end
+  end
 end
-
---@ []u8
-transmute-out =
-    subregion scratch
-        bytes := (new []u8 "hi")
-        (transmute bytes main)
-    end
-end
-"#,
-    );
+"#
+                ),
+                &format!("{action} into parent region is unsound. use escape"),
+            );
+        }
+    }
     assert_err(
         r#"
 type node =
@@ -2591,7 +2600,7 @@ end
 --@ node
 bad =
     subregion scratch
-        n := (new node .none)
+        n := (new node (.some (new node .none)))
         (transmute n main)
     end
 end
@@ -2694,7 +2703,7 @@ bad =
     end
 end
 "#,
-        "handles into subregion",
+        "value is not flat. use escape/deep",
     );
     assert_err(
         r#"
@@ -3068,7 +3077,7 @@ bad =
 end
 "#
         ),
-        "handles into subregion",
+        "value is not flat. use escape/deep",
     );
 }
 
@@ -3468,7 +3477,7 @@ main =
     end
 end
 "#,
-        "handles into subregion",
+        "value is not flat. use escape/deep",
     );
     assert_err(
         r#"
@@ -4009,13 +4018,10 @@ fn rejects_fixed_array_moves_and_growth() {
         &base.replace("%s", "    (invalidate nums)"),
         "`invalidate` is not supported for fixed array type",
     );
-    assert_err(
-        &base.replace(
-            "%s",
-            "    subregion scratch\n        (escape nums)\n    end",
-        ),
-        "`escape` is not supported for fixed array type",
-    );
+    assert_ok(&base.replace(
+        "%s",
+        "    subregion scratch\n        (escape nums)\n    end",
+    ));
 }
 
 #[test]
@@ -4271,4 +4277,889 @@ end
 "#;
     assert_ok(src);
     assert_err(&src.replace("\"abc\"", "(new []u8 3)"), "invalidated");
+}
+
+const CHECKPOINT_TYPES: &str = r#"
+type point =
+  x i32
+end
+type bag =
+  p point
+  xs [..]i32
+  label []u8
+end
+--@ i32 point
+mk n =
+  (point n)
+end
+"#;
+
+#[test]
+fn rejects_parent_fresh_stores_and_growth() {
+    for stmt in [
+        "b.p = (point 2)",
+        "b.p = (mk 2)",
+        "b.label = \"abc\"",
+        "ps[0] = (mk 2)",
+        "(append b.xs 1)",
+        "(append xs 1)",
+        "using outer\n      x := (new point 0)\n    end",
+    ] {
+        assert_err(
+            &format!(
+                r#"{CHECKPOINT_TYPES}
+main =
+  region outer
+    mut b := (new bag)
+    mut ps := (new []point 1)
+    mut xs := (new [..]i32 0)
+    subregion scratch
+      {stmt}
+    end
+  end
+end
+"#
+            ),
+            "into parent region is unsound. use escape",
+        );
+    }
+}
+
+#[test]
+fn rejects_allocating_calls_through_wrappers() {
+    for stmt in ["b.p = (mk 2)", "b.p = (point 3)", "(append b.xs 1)"] {
+        let src = format!(
+            r#"{CHECKPOINT_TYPES}
+--@ bag void
+fill b =
+  {stmt}
+end
+--@ bag bag void
+wrap a b =
+  (fill b)
+end
+main =
+  mut outer := (new bag)
+  subregion scratch
+    inner := (new bag)
+    (wrap inner outer)
+  end
+end
+"#
+        );
+        assert_err(&src, "into parent region is unsound. use escape");
+        assert_ok(&src.replace("(wrap inner outer)", "(wrap outer inner)"));
+    }
+}
+
+#[test]
+fn rejects_explicit_parent_allocation_in_called_functions() {
+    for stmt in [
+        "x := (clone p main)",
+        "using main\n    x := (new point 2)\n  end",
+    ] {
+        assert_err(
+            &format!(
+                r#"{CHECKPOINT_TYPES}
+--@ point void
+allocate p =
+  {stmt}
+end
+main =
+  subregion scratch
+    (allocate (point 1))
+  end
+end
+"#
+            ),
+            "into parent region is unsound. use escape",
+        );
+    }
+}
+
+#[test]
+fn checkpoint_allows_other_arenas_owned_storage_and_existing_values() {
+    assert_ok(&format!(
+        r#"{CHECKPOINT_TYPES}
+type (owning owner) =
+  p point
+  xs [..]i32
+end
+--@ bag point void
+put b p =
+  b.p = p
+end
+main =
+  mut b := (new bag)
+  mut o := (new owner)
+  p := (new point 1)
+  region other
+    b.p = (mk 2)
+    subregion s
+      b.p = (point 3)
+      q := (clone p main)
+    end
+  end
+  subregion scratch
+    b.p = p
+    (put b p)
+    b.p.x = 4
+    o.p = (mk 5)
+    (append o.xs 1)
+    using o
+      o.p = (new point 6)
+    end
+    tmp := (clone p scratch)
+    kept := (escape tmp)
+    b.p = (mk 7)
+  end
+end
+"#
+    ));
+}
+
+#[test]
+fn checkpoint_checks_all_possible_backing_regions() {
+    for stmt in ["(grow b)", "(fill h.b)", "(append b.xs 1)"] {
+        let src = format!(
+            r#"{CHECKPOINT_TYPES}
+type holder =
+  b bag
+end
+--@ bag void
+grow b =
+  (append b.xs 1)
+end
+--@ bag void
+fill b =
+  b.p = (point 7)
+end
+main =
+  p := (new point 0)
+  region outer
+    mut b := (new bag (.p p))
+    subregion scratch
+      h := (new holder b)
+      {stmt}
+    end
+  end
+end
+"#
+        );
+        assert_err(&src, "into parent region is unsound. use escape");
+    }
+}
+
+#[test]
+fn checkpoint_tracks_named_and_owned_arenas_through_calls() {
+    let src = format!(
+        r#"{CHECKPOINT_TYPES}
+type (owning owner) =
+  p point
+end
+--@ owner void
+fill o =
+  o.p = (point 8)
+end
+--@ void
+make-temp =
+  using pool
+    p := (new point 2)
+  end
+end
+main =
+  mut o := (new owner)
+  region pool
+    subregion scratch
+      (fill o)
+      (make-temp)
+    end
+  end
+end
+"#
+    );
+    assert_err(&src, "into parent region is unsound. use escape");
+    assert_ok(&src.replace("(make-temp)", "(fill o)"));
+    assert_err(
+        &src.replace("region pool", "using o")
+            .replace("(make-temp)", "(fill o)"),
+        "into parent region is unsound. use escape",
+    );
+}
+
+#[test]
+fn a_nested_full_region_does_not_unlock_an_open_checkpoint() {
+    let src = format!(
+        r#"{CHECKPOINT_TYPES}
+main =
+  region outer
+    mut b := (new bag)
+    subregion first
+      mut c := (new bag)
+      subregion second
+        region independent
+          b.p = (mk 2)
+          c.p = (mk 3)
+        end
+      end
+    end
+  end
+end
+"#
+    );
+    for other in ["b.p = (mk 2)", "c.p = (mk 3)"] {
+        assert_err(
+            &src.replace(other, ""),
+            "into parent region is unsound. use escape",
+        );
+    }
+}
+
+#[test]
+fn rejects_implicit_option_allocation_into_parent() {
+    for value in ["42", "(wrap 42)", "(.some 42)"] {
+        assert_err(
+            &format!(
+                r#"
+type holder =
+  number (option i32)
+end
+--@ i32 (option i32)
+wrap i =
+  i
+end
+main =
+  mut h := (new holder)
+  subregion s
+    h.number = {value}
+  end
+end
+"#
+            ),
+            "into parent region is unsound. use escape",
+        );
+    }
+}
+
+#[test]
+fn indirect_calls_preserve_allocation_effects() {
+    for call in ["(f b)", "(apply grow b)", "(push 1)"] {
+        assert_err(
+            &format!(
+                r#"{CHECKPOINT_TYPES}
+type handler =
+  fn bag void
+end
+--@ bag void
+grow b =
+  (append b.xs 1)
+end
+--@ handler bag void
+apply f b =
+  (f b)
+end
+main =
+  mut b := (new bag)
+  f := grow
+  push := (fn n = (append b.xs n) end)
+  subregion s
+    {call}
+  end
+end
+"#
+            ),
+            "into parent region is unsound. use escape",
+        );
+    }
+}
+
+#[test]
+fn rejects_growth_via_map_and_table_insert() {
+    assert_err(
+        &format!(
+            r#"{CHECKPOINT_TYPES}
+--@ bag i32
+push b =
+  (append b.xs 1)
+  1
+end
+main =
+  b := (new bag)
+  subregion s
+    bs := (new []bag [b])
+    results := (map push bs)
+  end
+end
+"#
+        ),
+        "into parent region is unsound. use escape",
+    );
+    let src = r#"
+main =
+  mut t := (new (table i32 i32))
+  using t
+    subregion scratch
+      t[1] = 2
+    end
+  end
+end
+"#;
+    assert_err(src, "into parent region is unsound. use escape");
+    assert_ok(&src.replace("using t", "using main"));
+}
+
+#[test]
+fn conditional_escape_does_not_unlock_other_paths() {
+    assert_err(
+        &format!(
+            r#"{CHECKPOINT_TYPES}
+--@ bool void
+run flag =
+  mut b := (new bag)
+  subregion s
+    if flag
+      temp := (new point 0)
+      kept := (escape temp)
+    end
+    b.p = (mk 2)
+  end
+end
+"#
+        ),
+        "into parent region is unsound. use escape",
+    );
+}
+
+#[test]
+fn required_region_can_be_the_callers_checkpointed_arena() {
+    assert_err(
+        r#"
+--@ void
+work =
+  subregion s
+    using pool
+      tmp := (new []i32 2)
+    end
+  end
+end
+main =
+  region pool
+    (work)
+  end
+end
+"#,
+        "into parent region is unsound. use escape",
+    );
+}
+
+#[test]
+fn growth_uses_the_slices_actual_backing() {
+    let src = r#"
+type (owning owner) =
+  xs [..]i32
+end
+--@ owner void
+grow o =
+  (append o.xs 1)
+end
+main =
+  xs := (new [..]i32 0)
+  mut o := (new owner xs)
+  subregion s
+    (grow o)
+  end
+end
+"#;
+    assert_err(src, "into parent region is unsound. use escape");
+    assert_ok(&src.replace("(new owner xs)", "(new owner)"));
+}
+
+#[test]
+fn flat_escape_checks_the_allocations_bytes() {
+    let src = r#"
+enum color =
+  red
+  blue
+end
+type point =
+  x i32
+end
+type box =
+  inner point
+end
+type paint =
+  tint color
+end
+main =
+  subregion s
+    v := (new TARGET)
+    result := (escape v)
+  end
+end
+"#;
+    for target in ["box", "paint", "[]point 1", "(option []u8)", "(result i32 point)"] {
+        let program = src.replace("TARGET", target);
+        assert_err(&program, "value is not flat. use escape/deep");
+        assert_ok(&program.replace("(escape v)", "(escape/deep v)"));
+    }
+    for target in ["point", "[]i32 2", "color", "(option i32)"] {
+        assert_ok(&src.replace("TARGET", target));
+    }
+}
+
+#[test]
+fn deep_escape_rejects_untraceable_types_and_short_lived_children() {
+    assert_err(
+        r#"
+type holder =
+  items (table i32 i32)
+end
+main =
+  subregion scratch
+    v := (new holder)
+    (escape/deep v)
+  end
+end
+"#,
+        "table",
+    );
+    assert_err(
+        r#"
+type point =
+  x i32
+end
+type box =
+  child point
+end
+main =
+  short := (point 7)
+  subregion s
+    b := (new box short)
+    (escape/deep b)
+  end
+end
+"#,
+        "does not outlive",
+    );
+}
+
+#[test]
+fn deep_escape_accepts_self_cycles_and_preserves_older_regions() {
+    assert_ok(
+        r#"
+type node =
+  next (option node)
+end
+--@ node node
+keep old =
+  subregion s
+    (escape/deep old)
+  end
+end
+main =
+  subregion s
+    mut child := (new node)
+    child.next = (.some child)
+    (escape/deep child)
+  end
+end
+"#,
+    );
+}
+
+#[test]
+fn escape_deep_warns_only_for_recursion() {
+    let src = r#"
+type point =
+  x i32
+end
+--@ i32 point
+build n =
+  if (> n 0)
+    subregion s
+      item := (step (- n 1))
+      (escape/deep item)
+    end
+  else
+    (new point 0)
+  end
+end
+--@ i32 point
+step n =
+  (build n)
+end
+main =
+  p := (build 2)
+end
+"#;
+    let warnings = |source: &str| monk::check_typed(&parse(source).unwrap()).unwrap().warnings;
+    let found = warnings(src);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].message, "escape/deep in recursion revisits values at every level. Consider a wrapper region and one clone at the end.");
+    assert_eq!(warnings(&src.replace("(step (- n 1))", "(build (- n 1))")).len(), 1);
+    assert!(warnings(&src.replace("(build n)", "(new point n)")).is_empty());
+    assert!(warnings(&src.replace("escape/deep", "escape")).is_empty());
+}
+
+#[test]
+fn older_stack_escape_keeps_its_fresh_return_summary() {
+    let source = format!(r#"{CHECKPOINT_TYPES}
+--@ i32 point
+build n =
+  older := (point n)
+  subregion s
+    (escape older)
+  end
+end
+main =
+  mut b := (new bag)
+  subregion s
+    b.p = (build 9)
+  end
+end
+"#);
+    assert_err(&source, "into parent region is unsound");
+}
+
+#[test]
+fn escaping_an_older_handle_does_not_grant_creator_rights() {
+    for form in ["escape", "escape/deep"] {
+        let program = format!(r#"
+main =
+  old := (new []i32 4)
+  subregion s
+    alias := ({form} old)
+    (invalidate alias)
+  end
+  (println "{{}}" old[0])
+end
+"#);
+        assert_err(&program, "creator rights");
+    }
+}
+
+#[test]
+fn deep_escape_checks_children_updated_after_construction() {
+    let source = r#"
+type point =
+  x i32
+end
+type inner =
+  p point
+end
+type box =
+  ref inner
+end
+main =
+  short := (point 7)
+  subregion s
+    mut p := (new inner)
+    b := (new box p)
+    p.p = short
+    out := (escape/deep b)
+    (println "{}" out.ref.p.x)
+  end
+end
+"#;
+    assert_err(source, "does not outlive");
+    assert_ok(&source.replace("(point 7)", "(new point 7)"));
+}
+
+const MOVE_TYPES: &str = r#"
+type point =
+  x i32
+end
+type pair =
+  a point
+  b point
+end
+type (owning packet) =
+  p point
+end
+"#;
+
+#[test]
+fn shallow_movement_checks_the_children_instead_of_the_header() {
+    for form in ["copy", "transmute"] {
+        let source = format!(r#"{MOVE_TYPES}
+main =
+  region long
+    older := (new point 1)
+    region short
+      p := (new pair older older)
+      result := ({form} p long)
+    end
+  end
+end
+"#);
+        assert_ok(&source);
+        for fields in ["older (new point 2)", "older", ""] {
+            assert_err(&source.replace("older older", fields), "outlives destination");
+        }
+    }
+}
+
+#[test]
+fn shallow_transmute_distinguishes_owned_storage_and_unrelated_children() {
+    let source = format!(r#"{MOVE_TYPES}
+main =
+  region long
+    region short
+      p := (new packet)
+      result := (transmute p long)
+    end
+  end
+end
+"#);
+    assert_ok(&source);
+    assert_err(&source.replace("(new packet)", "(new packet (new point 5))"), "outlives destination");
+}
+
+#[test]
+fn deep_transmute_requires_exclusive_access_to_moved_children() {
+    for (setup, alias) in [
+        ("p := (new pair)", "q := p.a"),
+        ("child := (new point 1)\n      p := (new pair child child)", ""),
+        ("p := (new pair)", "q := (new pair p.a p.b)"),
+        ("p := (new pair)", "q := (copy p short)"),
+    ] {
+        let source = format!(r#"{MOVE_TYPES}
+main =
+  region long
+    region short
+      {setup}
+      {alias}
+      result := (transmute/deep p long)
+    end
+  end
+end
+"#);
+        assert_err(&source, "aliased");
+    }
+}
+
+#[test]
+fn deep_transmute_checks_unmoved_children_and_accepts_internal_cycles() {
+    let source = format!(r#"{MOVE_TYPES}
+main =
+  region long
+    region middle
+      outer := (new point 1)
+      region short
+        p := (new pair outer outer)
+        result := (transmute/deep p long)
+      end
+    end
+  end
+end
+"#);
+    assert_err(&source, "outlives destination");
+    assert_ok(&source.replace("p long", "p middle"));
+    let cycle = r#"
+type node =
+  next (option node)
+end
+main =
+  region short
+    mut p := (new node)
+    p.next = (.some p)
+    moved := (transmute/deep p main)
+  end
+end
+"#;
+    assert_ok(cycle);
+    assert_err(&cycle.replace("moved :=", "alias := p\n    moved :="), "aliased");
+}
+
+#[test]
+fn move_checks_follow_consumed_arguments_through_calls() {
+    let source = format!(r#"{MOVE_TYPES}
+--@ pair pair
+move-pair (consume p) =
+  (transmute/deep p main)
+end
+--@ pair pair
+forward (consume x) =
+  (move-pair x)
+end
+main =
+  region short
+    p := (new pair)
+    saved := (forward p)
+  end
+end
+"#);
+    assert_ok(&source);
+    assert_err(&source.replace("saved :=", "alias := p.a\n    saved :="), "aliased");
+    assert_err(&source.replace("transmute/deep", "transmute"), "outlives destination");
+}
+
+#[test]
+fn shallow_and_deep_results_record_the_destination_region() {
+    let source = format!(r#"{MOVE_TYPES}
+--@ point
+make =
+  p := (new point 0)
+  (OP p main)
+end
+main =
+  p := (make)
+end
+"#);
+    for form in ["copy", "clone", "transmute", "transmute/deep"] {
+        let program = parse(&source.replace("OP", form)).unwrap();
+        let checked = monk::check_typed(&program).unwrap();
+        let summary = &checked.values["make"].sig.as_ref().unwrap().summary;
+        assert!(summary.returns.contains(&monk::summary::Origin::Main));
+    }
+}
+
+#[test]
+fn deep_transmute_rejects_borrowed_children_hidden_by_calls_and_views() {
+    let source = format!(r#"{MOVE_TYPES}
+--@ point pair
+wrap p =
+  (new pair p p)
+end
+main =
+  region scratch
+    child := (new point 0)
+    root := (wrap child)
+    moved := (transmute/deep root main)
+    (println "{{}}" child.x)
+  end
+end
+"#);
+    assert_err(&source, "aliased");
+    assert_err(r#"
+main =
+  region scratch
+    bytes := (new []u8 "hello")
+    view := (copy bytes scratch)
+    moved := (transmute/deep bytes main)
+    (println view)
+  end
+end
+"#, "aliased");
+}
+
+#[test]
+fn shallow_movement_rejects_a_short_lived_child_inside_an_owner() {
+    let source = format!(r#"{MOVE_TYPES}
+--@ packet packet
+forward (consume x) =
+  (transmute x main)
+end
+main =
+  region scratch
+    child := (new point 5)
+    p := (new packet child)
+    moved := (forward p)
+  end
+end
+"#);
+    assert_err(&source, "outlives destination");
+}
+
+#[test]
+fn deep_move_cannot_break_an_alias_left_by_a_shallow_move() {
+    let source = format!(r#"{MOVE_TYPES}
+main =
+  region scratch
+    root := (new pair)
+    saved := root.a
+    other := (transmute root scratch)
+    moved := (transmute/deep other main)
+    (println "{{}}" saved.x)
+  end
+end
+"#);
+    assert_err(&source, "aliased");
+}
+
+#[test]
+fn deep_move_cannot_break_a_closures_reference_to_a_cycle() {
+    assert_err(r#"
+type node =
+  x i32
+  next (option node)
+end
+main =
+  region scratch
+    mut p := (new node)
+    p.next = (.some p)
+    read := (fn = p.x end)
+    moved := (transmute/deep p main)
+    (println "{}" (read))
+  end
+end
+"#, "aliased");
+}
+
+#[test]
+fn deep_move_checks_external_references_when_the_caller_arena_may_be_main() {
+    let source = format!(r#"{MOVE_TYPES}
+main =
+  child := (clone (point 7) main)
+  p := (new pair child child)
+  region destination
+    result := (transmute/deep p destination)
+    (println "{{}}" child.x)
+  end
+end
+"#);
+    assert_err(&source, "aliased");
+}
+
+#[test]
+fn deep_move_into_a_callees_private_region_checks_caller_aliases() {
+    let source = format!(r#"{MOVE_TYPES}
+--@ pair void
+discard (consume p) =
+  region temp
+    moved := (transmute/deep p temp)
+  end
+end
+main =
+  p := (new pair)
+  alias := p.a
+  (discard p)
+  (println "{{}}" alias.x)
+end
+"#);
+    assert_err(&source, "aliased");
+}
+
+#[test]
+fn deep_move_allows_a_live_alias_to_a_retained_outer_child() {
+    let source = format!(r#"{MOVE_TYPES}
+main =
+  region long
+    older := (new point 7)
+    region short
+      p := (new pair older (new point 5))
+      alias := p.a
+      saved := (transmute/deep p long)
+      (println "{{}} {{}}" alias.x saved.b.x)
+    end
+  end
+end
+"#);
+    assert_ok(&source);
+}
+
+#[test]
+fn a_shallow_slice_copy_keeps_the_backing_aliased() {
+    for name in ["bytes", "view"] {
+        let source = format!(r#"
+main =
+  region scratch
+    bytes := (new []u8 "hello")
+    view := (copy bytes scratch)
+    moved := (transmute {name} main)
+  end
+end
+"#);
+        assert_err(&source, "aliased");
+    }
 }

@@ -441,6 +441,23 @@ impl<'a> Lowerer<'a> {
             ),
         };
         let mut b = Builder::new();
+        if helper.is_some() {
+            // Track exact views only on the current recursion path. Sibling
+            // views, including identical ones, each get independent backing.
+            let slot = b.alloc_slot(24);
+            let fresh = emit_call(
+                &mut b,
+                "$bamm_clone_view_enter",
+                &["l %map".into(), format!("l {slot}"), "l %src".into(), "l %out".into()],
+                Some(QTy::W),
+            ).unwrap();
+            let cycle = b.label("clone_cycle");
+            let allocate = b.label("clone_alloc");
+            b.branch(&fresh, &allocate, &cycle);
+            b.start_label(&cycle);
+            b.ret(None);
+            b.start_label(&allocate);
+        }
         let len = load_l(&mut b, "%src", 24);
         let storage = call_handle(
             &mut b,
@@ -450,15 +467,6 @@ impl<'a> Lowerer<'a> {
                 format!("l {len}"),
                 format!("l {elem_size}"),
                 format!("l {elem_align}"),
-            ],
-        );
-        call_void(
-            &mut b,
-            "$bamm_clone_map_put",
-            &[
-                "l %map".to_string(),
-                handle_arg("%src"),
-                handle_arg(&storage),
             ],
         );
         call_void(
@@ -554,6 +562,7 @@ impl<'a> Lowerer<'a> {
             store_l(&mut b, &i_slot, 0, &next);
             b.jump(&loop_lbl);
             b.start_label(&done_lbl);
+            call_void(&mut b, "$bamm_clone_view_leave", &["l %map".into()]);
         } else {
             call_void(
                 &mut b,

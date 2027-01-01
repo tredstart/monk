@@ -1337,3 +1337,449 @@ main =
   end
 end"#);
 }
+
+#[test]
+fn fresh_call_result_bound_in_loop_append_is_rejected() {
+    rejects(r#"
+type point =
+  x i32
+  y i32
+end
+
+type box2 =
+  xs [..]point
+end
+
+--@ i32 point
+mk i =
+  (point i i)
+end
+
+main =
+  mut b := (new box2)
+  mut i := 0
+  while (< i 3)
+    x := (mk i)
+    (append b.xs x)
+    i = (+ i 1)
+  end
+end"#);
+}
+
+#[test]
+fn fresh_call_result_bound_and_stored_into_param_is_rejected() {
+    rejects(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+--@ i32 point
+mk i =
+  (point i)
+end
+
+--@ box void
+stash b =
+  x := (mk 1)
+  b.p = x
+end"#);
+}
+
+#[test]
+fn fresh_call_result_store_into_stack_param_is_rejected() {
+    rejects(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+--@ i32 point
+mk i =
+  (point i)
+end
+
+--@ box void
+stash b =
+  b.p = (mk 1)
+end
+
+main =
+  b := (box (point 0))
+  (stash b)
+end"#);
+}
+
+#[test]
+fn fresh_call_result_store_into_dynamic_param_is_accepted() {
+    accepts(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+--@ i32 point
+mk i =
+  (point i)
+end
+
+--@ box void
+stash b =
+  b.p = (mk 1)
+end
+
+main =
+  mut b := (new box)
+  (stash b)
+end"#);
+}
+
+#[test]
+fn fresh_call_result_store_builds_in_region_destination() {
+    accepts(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+--@ i32 point
+mk i =
+  (point i)
+end
+
+main =
+  region long
+    mut b := (new box)
+    region short
+      b.p = (mk 1)
+    end
+  end
+end"#);
+    rejects(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+--@ i32 point
+mk i =
+  (point i)
+end
+
+main =
+  region long
+    mut b := (new box)
+    region short
+      x := (mk 1)
+      b.p = x
+    end
+  end
+end"#);
+}
+
+#[test]
+fn nested_wrapper_preserves_fresh_call_result() {
+    accepts(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+--@ i32 point
+mk i =
+  (point i)
+end
+
+--@ i32 point
+wrap i =
+  (mk i)
+end
+
+main =
+  region long
+    mut b := (new box)
+    region short
+      b.p = (wrap 1)
+    end
+  end
+end"#);
+    rejects(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+--@ i32 point
+mk i =
+  (point i)
+end
+
+--@ i32 point
+wrap i =
+  (mk i)
+end
+
+main =
+  region long
+    mut b := (new box)
+    region short
+      x := (wrap 1)
+      b.p = x
+    end
+  end
+end"#);
+}
+
+#[test]
+fn new_call_result_stays_region_value() {
+    rejects(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+--@ point
+mk-new =
+  (new point 1)
+end
+
+main =
+  region long
+    mut b := (new box)
+    region short
+      b.p = (mk-new)
+    end
+  end
+end"#);
+    accepts(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+--@ point
+mk-new =
+  (new point 1)
+end
+
+main =
+  region same
+    mut b := (new box)
+    b.p = (mk-new)
+  end
+end"#);
+}
+
+#[test]
+fn mixed_fresh_and_region_return_applies_both_rules() {
+    rejects(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+--@ i32 point
+mk-mixed i =
+  if true
+    (point i)
+  else
+    mut p := (new point i)
+    p
+  end
+end
+
+main =
+  region long
+    mut b := (new box)
+    region short
+      b.p = (mk-mixed 1)
+    end
+  end
+end"#);
+    rejects(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+--@ i32 point
+mk-mixed i =
+  if true
+    (point i)
+  else
+    mut p := (new point i)
+    p
+  end
+end
+
+--@ box void
+stash b =
+  b.p = (mk-mixed 1)
+end
+
+main =
+  b := (box (point 0))
+  (stash b)
+end"#);
+    accepts(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+--@ i32 point
+mk-mixed i =
+  if true
+    (point i)
+  else
+    mut p := (new point i)
+    p
+  end
+end
+
+main =
+  region same
+    mut b := (new box)
+    b.p = (mk-mixed 1)
+  end
+end"#);
+    accepts(r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+
+--@ i32 point
+mk-mixed i =
+  if true
+    (point i)
+  else
+    mut p := (new point i)
+    p
+  end
+end
+
+--@ box void
+stash b =
+  b.p = (mk-mixed 1)
+end
+
+main =
+  mut b := (new box)
+  (stash b)
+end"#);
+}
+
+#[test]
+fn fresh_call_result_propagated_with_or_fail_is_accepted() {
+    accepts(r#"
+union app-error =
+  missing i32
+  invalid i32
+end
+
+--@ []u8 (result i32 app-error)
+read-length bytes =
+  if (= (len bytes) 0)
+    (.err (.invalid 0))
+  else
+    (.ok (as i32 (len bytes)))
+  end
+end
+
+--@ []u8 (result i32 app-error)
+length-plus-one bytes =
+  n := (read-length bytes) or fail
+  (.ok (+ n 1))
+end"#);
+}
+
+#[test]
+fn matched_fresh_call_result_returned_from_callee() {
+    accepts(r#"
+enum fs-error =
+  read-failed
+  write-failed
+end
+
+--@ i32 (result []u8 fs-error)
+read-all-fd fd =
+  mut out := (new [..]u8 0)
+  if (= fd 0)
+    .err .read-failed
+  else
+    .ok out
+  end
+end
+
+--@ i32 (result []u8 fs-error)
+read-file fd =
+  result := (read-all-fd fd)
+  match result
+  .ok bytes
+    (.ok bytes)
+  .err e
+    (.err e)
+  end
+end
+
+--@ i32 (result u64 fs-error)
+write-all-fd fd =
+  mut offset := 0
+  if (= fd 0)
+    .err .write-failed
+  else
+    .ok offset
+  end
+end
+
+--@ i32 (result u64 fs-error)
+write-file fd =
+  result := (write-all-fd fd)
+  match result
+  .ok written
+    (.ok written)
+  .err e
+    (.err e)
+  end
+end"#);
+}

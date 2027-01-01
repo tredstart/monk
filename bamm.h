@@ -75,21 +75,21 @@ bamm_arena_id bamm_arena_open(const char *name);
 void bamm_arena_close(bamm_arena_id id);
 
 // Named subarena: retractable checkpoint in the current target arena.
-// No new arena is created; open returns the containing arena id and close
-// rewinds only that arena's bump state and invalidates later handles.
+// Open returns the containing arena id. Close resets the entry and bump
+// watermarks in constant time. Handles in discarded storage become invalid
+// immediately. Allocation, statistics and shutdown reclaim that storage.
 bamm_arena_id bamm_subarena_open(const char *name);
+// A named using block may select a different target from the context stack.
+bamm_arena_id bamm_subarena_open_in(bamm_arena_id dest, const char *name);
 void bamm_subarena_close(bamm_arena_id id);
 
-// Allocation target for values copied/cloned out of an active subarena.
-// Returns a side arena when `dest` is currently checkpointed by a subarena, so
-// those handles survive the subarena close; otherwise returns `dest`.
-bamm_arena_id bamm_outer_arena(bamm_arena_id dest);
-
-// Pops the innermost subarena, moves the value header to the subarena's
-// checkpoint, retracts the rest, and returns the value in the parent context.
-// Owning storage survives because it belongs to the header, not the subarena.
-// Only one escape per subarena; a second call finds no active subarena.
+// Close the current checkpoint while retaining the same handle. A flat
+// escape preserves one allocation. Deep escape traces its reachable graph.
 bamm_handle bamm_escape(bamm_handle value);
+typedef void (*bamm_trace_fn)(void *ctx, const void *bytes, size_t size);
+bamm_handle bamm_escape_deep(bamm_handle value, bamm_trace_fn trace);
+// Generated trace functions pass the address of a handle or slice descriptor.
+void bamm_trace_child(void *ctx, const void *slot, bamm_trace_fn trace);
 
 // Ensures an owning or stack/static owning header has an attached storage
 // arena.
@@ -152,16 +152,19 @@ bamm_handle bamm_clone(bamm_handle src, bamm_arena_id dest);
 // pointing at their original storage.
 bamm_handle bamm_transmute(bamm_handle src, bamm_arena_id dest);
 
-// transmute/deep: move the full owning graph into dest; source dies.
-// Runtime handles plain values; user owning types are lowered.
+// Deep moves use the compiler's type trace. The two-argument entry point
+// is for plain allocations without embedded handles.
+bamm_handle bamm_transmute_graph(bamm_handle root, bamm_arena_id dest, bamm_trace_fn trace);
 bamm_handle bamm_transmute_deep(bamm_handle src, bamm_arena_id dest);
 
 // Clone traversal map: old handle -> new handle. Generated clone helpers use
-// it to break cycles and preserve sharing; handles old_handle=0 are ignored.
-// The free form releases only metadata. The invalidate_sources form first
-// invalidates every still-live old handle, then releases metadata, for
-// transmute/deep.
+// it to break cycles and preserve sharing. Deep moves also use it to
+// rewrite references after allocating new entries. The invalidate_sources
+// form invalidates all old entries and is only safe on exclusively held maps.
 void *bamm_clone_map_new(void);
+// Return zero for a cycle, with out set to the view already being cloned.
+int bamm_clone_view_enter(void *map, void *slot, const bamm_slice *src, bamm_slice *out);
+void bamm_clone_view_leave(void *map);
 bamm_handle bamm_clone_map_get(const void *map, bamm_handle old_handle);
 void bamm_clone_map_put(void *map, bamm_handle old_handle, bamm_handle new_handle);
 void bamm_clone_map_free(void *map);

@@ -595,7 +595,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
             None => "l 0".to_string(),
         };
-        let id = self.call_l("$bamm_subarena_open", &[name_arg]);
+        let id = self.call_l("$bamm_subarena_open_in", &[format!("l {target}"), name_arg]);
         let id_slot = self.alloc_slot(8);
         self.b.emit(format!("storel {id}, {id_slot}"));
         let target_slot = self.ensure_target_slot();
@@ -611,9 +611,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             prev_target_slot: prev_target_slot.clone(),
         });
         self.subregion_escapes.push(escaped_slot.clone());
-        self.subregion_names.push(name.map(|s| s.to_string()));
         let result = self.lower_block(body, ty)?;
-        self.subregion_names.pop();
         self.subregion_escapes.pop();
         if self.b.open {
             let escaped = self.load_raw_l(&escaped_slot, 0);

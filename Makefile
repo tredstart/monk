@@ -8,8 +8,9 @@ PREFIX ?= /usr/local
 DESTDIR ?=
 CARGO_TARGET_DIR ?= target
 
-test: build/test_bamm
+test: build/test_bamm build/test_bamm_profile
 	./build/test_bamm
+	BAMM_PROFILE_OUT=build/test_bamm_profile.tsv ./build/test_bamm_profile
 
 test-compiler:
 	cargo test
@@ -18,14 +19,18 @@ test-all: test test-sanitize test-compiler
 
 build/test_bamm: bamm.c bamm.h tests/test_bamm.c
 	mkdir -p build
-	$(CC) $(CFLAGS) -I. bamm.c tests/test_bamm.c -o $@
+	$(CC) $(CFLAGS) -DBAMM_TEST -I. bamm.c tests/test_bamm.c -o $@
+
+build/test_bamm_profile: bamm.c bamm.h tests/test_bamm.c
+	mkdir -p build
+	$(CC) $(CFLAGS) -DBAMM_TEST -DBAMM_PROFILE -I. bamm.c tests/test_bamm.c -o $@
 
 test-sanitize: build/test_bamm_san
 	./build/test_bamm_san
 
 build/test_bamm_san: bamm.c bamm.h tests/test_bamm.c
 	mkdir -p build
-	$(CC) $(SAN_FLAGS) -I. bamm.c tests/test_bamm.c -o $@
+	$(CC) $(SAN_FLAGS) -DBAMM_TEST -I. bamm.c tests/test_bamm.c -o $@
 
 build/bamm.o: bamm.c bamm.h
 	mkdir -p build
