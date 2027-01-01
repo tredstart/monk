@@ -1,0 +1,112 @@
+# Notes
+
+## Task 1: split `src/check.rs` (done)
+
+`src/check.rs` now keeps the public API, type model, `Checker` state and
+inference driver, and shared free helpers. The checker methods were moved,
+one module per commit, into `src/check/` using line-range cuts.
+
+### Modules
+
+- `src/check.rs` — public API, core types, `Checker`/`Infer` driver, free helpers:
+  `check`, `check_typed`, `check_all`, `Int`/`Ty` helpers, `Infer::{fresh,
+  checkpoint, whnf, occurs, bind, rollback, resolve}`, `Checker::{new, resolved,
+  whnf, fresh, unify_types, instantiate_generic, instantiate,
+  generalize_with_vars, env_free_infer, generalize_except, run, clear_typed,
+  normalize_ty, normalize_call, finish_typed}`, `expr_path`,
+  `positional_field_indexes`, `expr_references_name`, `lvalue_root`, `has_ptr`,
+  `expr_fresh_ptr`, `int_literal_type`, `float_literal_type`, `is_void`,
+  `is_cast_scalar`, `creates_value`, `has_generic`, `has_unknown`,
+  `has_unresolved`, `collect_free_infer`, `replace_infer`, `subst_for`,
+  `substitute`, `format_variants`, `is_reserved_name`, `builtin_type_name`,
+  `primitive_type`, `sig_value_ty`.
+- `src/check/collect.rs` — declarations, type resolution, signatures, top-level
+  orchestration: `signature_snapshot`, `collect_types`, `add_module`, `error`,
+  `reject_reserved`, `declare_type`, `resolve_types`, `zero_value_cycles`,
+  `resolve_type`, `resolve_named_type`, `resolve_apply`, `collect_externs`,
+  `extern_abi_type`, `collect_values`, `check_top_level_lets`, `parse_sig`,
+  `instantiate_sig_for_body`, `generalize_sig_with_vars`, `check_bodies`,
+  `report_unresolved_type`, `validate_local_types`, `validate_final_types`.
+- `src/check/body.rs` — function bodies, blocks, statements, bindings, variables,
+  lvalues, expression dispatch: `check_fn`, `block`, `block_with_dest`,
+  `block_in_place_with_dest`, `block_contents`, `new_storage`,
+  `binding_storage`, `binding_annotation`, `check_binding`, `stmt`, `bind`,
+  `refine`, `lookup_var`, `lookup_var_at`, `outside_loop`, `note_capture`,
+  `expr_handle_origin_info`, `expr_handle_origin`, `mark_aliased`, `var_mut`,
+  `expr_self_ref`, `moved_message`, `lvalue`, `lvalue_info`, `lvalue_inner`,
+  `expr_with_dest`, `expr`.
+- `src/check/storage.rs` — value region tracking, summary origins, store
+  outlives: `region_value_ty`, `is_inline_scalar_ty`, `is_unboxed_option`,
+  `push_region`, `push_regions`, `set_last_region`, `set_last_regions`,
+  `push_origin`, `extend_origins`, `value_origins`, `append_expr_full`,
+  `block_result_expr`, `inline_fresh_expr`, `record_value_regions`,
+  `finish_value_regions`, `closure_param_handle_name`,
+  `check_closure_handle_store`, `callee_alloc_expr`, `load_origins`,
+  `storage_origin`, `summary_param_index`, `summary_alloc_origin`,
+  `rewrite_origin`, `summary_origins_of`, `record_summary_store`,
+  `record_summary_store_pair`, `record_summary_value_store`,
+  `record_alloc_summary_store`, `record_summary_invalidate`,
+  `apply_summary_call`, `possible_places_at`, `store_source_parts`,
+  `ensure_store_regions_outlive`, `ensure_store_outlives_many`,
+  `ensure_store_outlives`, `mark_store_self_ref`, `record_store_root`,
+  `arg_storage_region`, `loaded_out_metadata`, `summary_origin_regions`,
+  `map_summary_dest`, `map_summary_value`, `apply_summary_stores`.
+- `src/check/typing.rs` — expression typing, lists/names, fields/elements, type
+  expectations: `size_expr`, `expr_inner`, `list_expr`, `merge_list_elem`,
+  `name_expr`, `expect`, `compatible_directional`, `typed_handle_value`,
+  `check_typed_handle_arg`, `table_types`, `valid_table_key`, `field_type`,
+  `element_type`.
+- `src/check/control.rs` — slices, `or`/`if`/`while`/`match`, patterns, state
+  merge: `slice_expr`, `or_expr`, `capture_state`, `restore_state`,
+  `merge_states`, `if_expr`, `join`, `while_expr`, `match_expr`, `bind_pattern`,
+  `matching_variant_owners`, `instantiate_variant_owner`, `variants_of`,
+  `check_exhaustive`, `patterns_exhaust`.
+- `src/check/regions.rs` — region graph/stack, region forms, closures, error
+  regions, ownership/handle traits: `reset_regions`, `recompute_depths`,
+  `ensure_required_region`, `required_region_name`, `active_region_id`,
+  `current_region`, `current_lifetime`, `push_block_lifetime`,
+  `pop_block_lifetime`, `fresh_regions`, `is_dynamic_region`,
+  `is_copyable_value_ty`, `region_parent`, `region_label`,
+  `push_region_node`, `is_ancestor`, `scan_regions`, `scan_block_regions`,
+  `scan_expr_regions`, `region_expr`, `subregion_expr`, `using_expr`,
+  `require_region`, `closure_expr`, `check_error_propagation`,
+  `check_error_region`, `region_outlives_fn`, `owns`, `has_owning`,
+  `has_owning_seen`, `has_handle`, `has_nested_handle`.
+- `src/check/values.rs` — special forms, casts, constructors, `new`, movement,
+  append/map: `special_form`, `cast_expr`, `product_fields`,
+  `check_initializer_value`, `new_expr`, `check_initializer_arg_unknown`,
+  `movement`, `top_level_array_ty`, `append_expr`, `map_expr`.
+- `src/check/mutation.rs` — destinations, moves, invalidation, escape:
+  `check_destination`, `handle_storage_ty`, `needs_deep_move`, `take_source`,
+  `var_points_into_storage`, `var_stores_into_storage`, `invalidate_storage`,
+  `invalidate_source`, `invalidate_expr`, `escape_expr`.
+- `src/check/builtins.rs` — builtins, formatting, numeric/compare/equality, FFI/
+  extern calls: `builtin_call`, `print_call`, `assert_call`, `format_call`,
+  `check_format_call`, `check_format_arg`, `format_value_ok`,
+  `numeric_builtin_call`, `check_arity`, `len_call`, `table_entries_call`,
+  `arith_call`, `numeric_unify`, `numeric_result`, `widen_int`,
+  `comparison_numeric`, `comparable_types`, `compare_call`, `equality_call`,
+  `bool_call`, `not_call`, `expr_as_type`, `ffi_intrinsic`, `extern_call`.
+- `src/check/calls.rs` — call resolution/signatures/results, consume, function
+  values, variants/constructors: `call`, `array_constructor`,
+  `satisfy_requirements`, `argument_own_regions`, `call_result_regions`,
+  `return_region_id`, `call_sig`, `consume_arg`, `callable`, `call_value`,
+  `fn_ty`, `compatible`, `variant_expr`, `construct`.
+
+### Verification
+
+`cargo test` passed with the same results after every module move
+(7 + 4 + 94 + 1 + 13 + 15 + 5 + 6 + 21 + 2 + 5 + 46 + 4 passing, 1 ignored).
+
+## Tasks 2-7 (not started; task 1 only was requested)
+
+- Task 2: call results built on the wrong side.
+- Task 3: nothing allocates under an open subregion; remove side arenas.
+- Task 4: `escape` and `escape/deep`.
+- Task 5: other move operations (`copy`, `clone`, `transmute`, `transmute/deep`).
+- Task 6: O(1) subregion close / scope tokens.
+- Task 7: whole-language fuzzer (`tests/fuzz_run.rs`, `MONK_POISON=1`) and tests
+  for tasks 3-6.
+
+Unrelated pre-existing working-tree edits in `bamm.c`, `proposals.md`, and
+`tests/test_bamm.c` were left untouched.
