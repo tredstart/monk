@@ -39,6 +39,9 @@ enum {
 #define BAMM_ARENA_RESERVE (UINT64_C(16) << 20)
 #define BAMM_COMMIT_BATCH (UINT64_C(64) << 10)
 
+typedef struct bamm_scope bamm_scope;
+typedef struct bamm_entry_chunk bamm_entry_chunk;
+
 typedef struct bamm_arena {
     bamm_arena_id id;
     int kind;
@@ -51,9 +54,14 @@ typedef struct bamm_arena {
     size_t max_align;
     bamm_handle owner;
     struct bamm_arena **scope_link, *scope_next;
-    bamm_handle_entry *entries;
-    struct bamm_arena *parent;
-    struct bamm_arena *side;
+    bamm_entry_chunk **entry_chunks;
+    size_t entry_chunk_cap;
+    size_t entry_count;
+    bamm_scope *root_scope;
+    bamm_scope *scope;
+    bamm_scope *parent_scope;
+    struct bamm_arena *child_prev;
+    struct bamm_arena *child_next;
 } bamm_arena;
 
 // Layout is shared with QBE-generated stack/static entries (88 bytes, align 8).
@@ -65,24 +73,42 @@ struct bamm_handle_entry {
     uint8_t alive;
     uint8_t kind;
     uint8_t pad[6];
-    uint64_t order;
+    bamm_scope *scope;
+    uint64_t scope_gen;
     bamm_arena *storage;
     size_t align;
-    bamm_handle_entry *prev;
-    bamm_handle_entry *next;
     union {
-        bamm_handle_entry *free_next;
-        bamm_arena **scope; // For local entries only.
+        bamm_arena **cleanup; // For local entries only.
+        uint64_t reserved;
     };
+    uint64_t pad2;
 };
 
 #define BAMM_ENTRY_CHUNK 1024
 
-typedef struct bamm_entry_chunk {
-    struct bamm_entry_chunk *next;
-    size_t used;
+struct bamm_entry_chunk {
+    bamm_entry_chunk *all_next;
+    bamm_entry_chunk *free_next;
     bamm_handle_entry entries[BAMM_ENTRY_CHUNK];
-} bamm_entry_chunk;
+};
+
+struct bamm_scope {
+    bamm_scope *free_next;
+    bamm_scope *parent;
+    bamm_arena *arena;
+    uint64_t active_gen;
+    size_t live_handles;
+    size_t live_bytes;
+    bamm_arena *child_arenas;
+    bamm_arena *side;
+};
+
+#define BAMM_SCOPE_CHUNK 256
+
+typedef struct bamm_scope_chunk {
+    struct bamm_scope_chunk *all_next;
+    bamm_scope scopes[BAMM_SCOPE_CHUNK];
+} bamm_scope_chunk;
 
 typedef struct bamm_arena_slot {
     bamm_arena *arena;
@@ -99,7 +125,8 @@ typedef struct bamm_context {
     bamm_arena_id id;
     bamm_handle owner;
     size_t ckpt_used;
-    uint64_t ckpt_order;
+    size_t ckpt_entries;
+    bamm_scope *scope;
 } bamm_context;
 
 typedef struct bamm_state {
@@ -107,7 +134,9 @@ typedef struct bamm_state {
     size_t page_size;
 
     bamm_entry_chunk *entry_chunks;
-    bamm_handle_entry *free_entries;
+    bamm_entry_chunk *free_entry_chunks;
+    bamm_scope_chunk *scope_chunks;
+    bamm_scope *free_scopes;
     size_t live_handles;
     size_t live_handle_bytes;
 
@@ -124,7 +153,8 @@ typedef struct bamm_state {
 
     bamm_arena *main_arena;
     bamm_arena_id main_id;
-    uint64_t next_order;
+    uint64_t next_serial;
+    uint64_t next_scope_gen;
 
     size_t live_arena_bytes;
     size_t live_committed_bytes;
@@ -672,6 +702,8 @@ static void arena_commit(bamm_arena *a, size_t need) {
     g.live_committed_bytes += delta;
 }
 
+static bamm_handle_entry *arena_entry_at(bamm_arena *a, size_t index);
+
 static void arena_grow(bamm_arena *a, size_t needed) {
     size_t new_reserve = a->reserve;
     while (new_reserve < needed) {
@@ -697,7 +729,8 @@ static void arena_grow(bamm_arena *a, size_t needed) {
     uint8_t *old_base = a->base;
     size_t old_reserve = a->reserve;
     size_t old_committed = a->committed;
-    for (bamm_handle_entry *e = a->entries; e; e = e->next) {
+    for (size_t i = 0; i < a->entry_count; i++) {
+        bamm_handle_entry *e = arena_entry_at(a, i);
         size_t off = (size_t)((uintptr_t)e->base - (uintptr_t)old_base);
         e->base = new_base + off;
     }
@@ -735,28 +768,71 @@ static uint8_t *arena_bump(bamm_arena *a, size_t size, size_t align) {
     }
 }
 
-// --- handle entries ---------------------------------------------------------
+// --- handle entries and scope tokens ---------------------------------------
 
-static bamm_handle_entry *entry_new(void) {
-    bamm_handle_entry *e;
-    uint64_t serial = 1;
-    if (g.free_entries) {
-        e = g.free_entries;
-        g.free_entries = e->free_next;
-        serial = e->serial ? e->serial : 1;
-    } else {
-        bamm_entry_chunk *chunk = g.entry_chunks;
-        if (!chunk || chunk->used == BAMM_ENTRY_CHUNK) {
-            chunk = sys_alloc(sizeof *chunk);
-            memset(chunk, 0, sizeof *chunk);
-            chunk->next = g.entry_chunks;
-            g.entry_chunks = chunk;
-        }
-        e = &chunk->entries[chunk->used++];
+static void arena_destroy(bamm_arena *a);
+
+static bamm_entry_chunk *entry_chunk_acquire(void) {
+    bamm_entry_chunk *chunk = g.free_entry_chunks;
+    if (chunk) {
+        g.free_entry_chunks = chunk->free_next;
+        chunk->free_next = NULL;
+        return chunk;
     }
+    chunk = sys_alloc(sizeof *chunk);
+    memset(chunk, 0, sizeof *chunk);
+    chunk->all_next = g.entry_chunks;
+    g.entry_chunks = chunk;
+    return chunk;
+}
+
+static bamm_handle_entry *arena_entry_at(bamm_arena *a, size_t index) {
+    BAMM_ASSERT(index < a->entry_count, "entry index out of range");
+    size_t chunk_index = index / BAMM_ENTRY_CHUNK;
+    BAMM_ASSERT(chunk_index < a->entry_chunk_cap && a->entry_chunks[chunk_index],
+                "entry chunk missing");
+    return &a->entry_chunks[chunk_index]->entries[index % BAMM_ENTRY_CHUNK];
+}
+
+static uint64_t next_serial(void) {
+    uint64_t serial = ++g.next_serial;
+    if (serial == 0) bamm_panic("handle serial overflow");
+    return serial;
+}
+
+static void arena_entries_reserve(bamm_arena *a, size_t chunks) {
+    if (chunks <= a->entry_chunk_cap) return;
+    size_t new_cap = a->entry_chunk_cap ? a->entry_chunk_cap : 4;
+    while (new_cap < chunks) new_cap = checked_mul(new_cap, 2);
+    size_t new_bytes = checked_mul(new_cap, sizeof(bamm_entry_chunk *));
+    bamm_entry_chunk **arr = sys_alloc(new_bytes);
+    memset(arr, 0, new_bytes);
+    if (a->entry_chunks) {
+        memcpy(arr, a->entry_chunks,
+               checked_mul(a->entry_chunk_cap, sizeof(bamm_entry_chunk *)));
+        sys_free(a->entry_chunks,
+                 checked_mul(a->entry_chunk_cap, sizeof(bamm_entry_chunk *)));
+    }
+    a->entry_chunks = arr;
+    a->entry_chunk_cap = new_cap;
+}
+
+static bamm_handle_entry *entry_new_in(bamm_arena *a, bamm_scope *scope) {
+    BAMM_ASSERT(scope && scope->active_gen != 0, "allocation in closed scope");
+    size_t index = a->entry_count;
+    size_t chunk_index = index / BAMM_ENTRY_CHUNK;
+    if (chunk_index >= a->entry_chunk_cap)
+        arena_entries_reserve(a, chunk_index + 1);
+    if (!a->entry_chunks[chunk_index])
+        a->entry_chunks[chunk_index] = entry_chunk_acquire();
+    bamm_handle_entry *e =
+        &a->entry_chunks[chunk_index]->entries[index % BAMM_ENTRY_CHUNK];
+    a->entry_count++;
     memset(e, 0, sizeof *e);
-    e->serial = serial;
+    e->serial = next_serial();
     e->alive = 1;
+    e->scope = scope;
+    e->scope_gen = scope->active_gen;
     return e;
 }
 
@@ -764,57 +840,68 @@ static int entry_is_local(const bamm_handle_entry *e) {
     return e->kind == BAMM_KIND_STACK || e->kind == BAMM_KIND_STATIC;
 }
 
-static void entry_link_arena(bamm_handle_entry *e, bamm_arena *a) {
-    e->region = a;
-    e->prev = NULL;
-    e->next = a->entries;
-    if (a->entries) a->entries->prev = e;
-    a->entries = e;
-}
-
-static void entry_unlink(bamm_handle_entry *e) {
-    BAMM_ASSERT(e->region != NULL, "unlinking an entry without a region");
-    if (e->prev) {
-        e->prev->next = e->next;
-    } else {
-        e->region->entries = e->next;
-    }
-    if (e->next) e->next->prev = e->prev;
-}
-
 static void entry_free(bamm_handle_entry *e) {
     BAMM_ASSERT(e->alive, "releasing non-live handle entry");
     if (entry_is_local(e))
         bamm_panic("entry_free: stack/static handle entry is not runtime-owned");
     BAMM_PROFILE_FREE(e);
-    entry_unlink(e);
     size_t size = e->size;
-    uint64_t serial = e->serial + 1;
-    if (serial == 0) serial = 1;
-    memset(e, 0, sizeof *e);
-    e->serial = serial;
-    e->free_next = g.free_entries;
-    g.free_entries = e;
+    bamm_scope *scope = e->scope;
+    BAMM_ASSERT(scope && scope->active_gen == e->scope_gen,
+                "releasing entry with dead scope");
+    BAMM_ASSERT(scope->live_handles > 0 && scope->live_bytes >= size,
+                "scope handle accounting underflow");
     BAMM_ASSERT(g.live_handles > 0 && g.live_handle_bytes >= size,
                 "handle accounting underflow");
+    scope->live_handles--;
+    scope->live_bytes -= size;
     g.live_handles--;
     g.live_handle_bytes -= size;
+    e->alive = 0;
 }
 
-static void entry_chunks_free(void) {
+static void entry_chunks_free_all(void) {
     bamm_entry_chunk *chunk = g.entry_chunks;
     while (chunk) {
-        bamm_entry_chunk *next = chunk->next;
+        bamm_entry_chunk *next = chunk->all_next;
         sys_free(chunk, sizeof *chunk);
         chunk = next;
     }
     g.entry_chunks = NULL;
-    g.free_entries = NULL;
+    g.free_entry_chunks = NULL;
+}
+
+static void arena_entries_discard(bamm_arena *a, size_t keep) {
+    BAMM_ASSERT(keep <= a->entry_count, "discard past entry stack");
+#ifdef BAMM_PROFILE
+    for (size_t i = keep; i < a->entry_count; i++)
+        BAMM_PROFILE_FREE(arena_entry_at(a, i));
+#endif
+    a->entry_count = keep;
+}
+
+static void entry_stack_destroy(bamm_arena *a) {
+    for (size_t i = 0; i < a->entry_chunk_cap; i++) {
+        bamm_entry_chunk *chunk = a->entry_chunks ? a->entry_chunks[i] : NULL;
+        if (!chunk) continue;
+        chunk->free_next = g.free_entry_chunks;
+        g.free_entry_chunks = chunk;
+    }
+    if (a->entry_chunks) {
+        sys_free(a->entry_chunks,
+                 checked_mul(a->entry_chunk_cap, sizeof(bamm_entry_chunk *)));
+    }
+    a->entry_chunks = NULL;
+    a->entry_chunk_cap = 0;
+    a->entry_count = 0;
 }
 
 static bamm_handle_entry *entry_of(bamm_handle h) {
     bamm_handle_entry *e = h.entry;
     if (!e || !e->alive || e->serial != h.serial) return NULL;
+    if (!entry_is_local(e)) {
+        if (!e->scope || e->scope->active_gen != e->scope_gen) return NULL;
+    }
     return e;
 }
 
@@ -822,6 +909,95 @@ static bamm_handle_entry *entry_required(bamm_handle h, const char *what) {
     bamm_handle_entry *e = entry_of(h);
     if (!e) bamm_panic("%s: dead or invalid handle", what);
     return e;
+}
+
+static bamm_scope *scope_acquire(void) {
+    bamm_scope *s = g.free_scopes;
+    if (s) {
+        g.free_scopes = s->free_next;
+        memset(s, 0, sizeof *s);
+        return s;
+    }
+    bamm_scope_chunk *chunk = sys_alloc(sizeof *chunk);
+    memset(chunk, 0, sizeof *chunk);
+    chunk->all_next = g.scope_chunks;
+    g.scope_chunks = chunk;
+    for (size_t i = 0; i < BAMM_SCOPE_CHUNK; i++) {
+        chunk->scopes[i].free_next = g.free_scopes;
+        g.free_scopes = &chunk->scopes[i];
+    }
+    s = g.free_scopes;
+    g.free_scopes = s->free_next;
+    memset(s, 0, sizeof *s);
+    return s;
+}
+
+static uint64_t next_scope_gen(void) {
+    uint64_t gen = ++g.next_scope_gen;
+    if (gen == 0) bamm_panic("scope generation overflow");
+    return gen;
+}
+
+static bamm_scope *scope_create(bamm_arena *a, bamm_scope *parent) {
+    bamm_scope *s = scope_acquire();
+    s->parent = parent;
+    s->arena = a;
+    s->active_gen = next_scope_gen();
+    return s;
+}
+
+static void scope_attach_arena(bamm_scope *scope, bamm_arena *a) {
+    BAMM_ASSERT(!a->parent_scope, "arena already has a parent scope");
+    a->parent_scope = scope;
+    a->child_prev = NULL;
+    a->child_next = scope->child_arenas;
+    if (scope->child_arenas) scope->child_arenas->child_prev = a;
+    scope->child_arenas = a;
+}
+
+static void scope_detach_arena(bamm_arena *a) {
+    bamm_scope *scope = a->parent_scope;
+    if (!scope) return;
+    if (a->child_prev) {
+        a->child_prev->child_next = a->child_next;
+    } else {
+        scope->child_arenas = a->child_next;
+    }
+    if (a->child_next) a->child_next->child_prev = a->child_prev;
+    if (scope->side == a) scope->side = NULL;
+    a->parent_scope = NULL;
+    a->child_prev = NULL;
+    a->child_next = NULL;
+}
+
+static void scope_release(bamm_scope *s) {
+    memset(s, 0, sizeof *s);
+    s->free_next = g.free_scopes;
+    g.free_scopes = s;
+}
+
+static void scope_close_token(bamm_scope *s) {
+    BAMM_ASSERT(s && s->active_gen != 0, "closing inactive scope");
+    s->active_gen = 0;
+    BAMM_ASSERT(g.live_handles >= s->live_handles &&
+                    g.live_handle_bytes >= s->live_bytes,
+                "scope accounting underflow");
+    g.live_handles -= s->live_handles;
+    g.live_handle_bytes -= s->live_bytes;
+    s->live_handles = 0;
+    s->live_bytes = 0;
+    while (s->child_arenas) arena_destroy(s->child_arenas);
+}
+
+static void scope_chunks_free_all(void) {
+    bamm_scope_chunk *chunk = g.scope_chunks;
+    while (chunk) {
+        bamm_scope_chunk *next = chunk->all_next;
+        sys_free(chunk, sizeof *chunk);
+        chunk = next;
+    }
+    g.scope_chunks = NULL;
+    g.free_scopes = NULL;
 }
 
 // --- arena table and arena objects -----------------------------------------
@@ -888,7 +1064,8 @@ static void copy_name(char *dst, size_t cap, const char *name) {
     dst[i] = '\0';
 }
 
-static bamm_arena *arena_new(int kind, const char *name) {
+static bamm_arena *arena_new(int kind, const char *name,
+                             bamm_scope *parent_scope) {
     bamm_arena *a = sys_alloc(sizeof *a);
     memset(a, 0, sizeof *a);
     size_t reserve = kind == BAMM_ARENA_STORAGE
@@ -896,14 +1073,15 @@ static bamm_arena *arena_new(int kind, const char *name) {
                          : align_up_size(BAMM_ARENA_RESERVE, g.page_size);
     a->kind = kind;
     a->owner = BAMM_HANDLE_NONE;
-    a->parent = NULL;
-    a->side = NULL;
     copy_name(a->name, sizeof a->name, name);
     a->base = arena_map(reserve, g.page_size, 0);
     a->reserve = reserve;
     a->committed = 0;
     a->used = 0;
     a->max_align = 1;
+    a->root_scope = scope_create(a, parent_scope);
+    a->scope = a->root_scope;
+    if (parent_scope) scope_attach_arena(parent_scope, a);
     a->id = arena_register(a);
     g.live_arenas++;
     g.live_arena_bytes += reserve;
@@ -968,8 +1146,6 @@ static bamm_arena *current_target(void) {
 
 // --- handle allocation and invalidation ------------------------------------
 
-static void arena_destroy(bamm_arena *a);
-
 static void invalidate_entry(bamm_handle_entry *e) {
     if (!e || !e->alive) return;
     bamm_arena *storage = e->storage;
@@ -995,18 +1171,34 @@ static void unlink_storage(bamm_arena *a) {
     a->scope_next = NULL;
 }
 
+static void rehome_storage(bamm_arena *storage, bamm_scope *scope) {
+    if (!storage || storage->parent_scope == scope) return;
+    scope_detach_arena(storage);
+    if (scope) scope_attach_arena(scope, storage);
+    if (storage->root_scope) storage->root_scope->parent = scope;
+}
+
 static void arena_destroy(bamm_arena *a) {
     if (!a) return;
     if (a->destroying) return;
     a->destroying = 1;
     unlink_storage(a);
-    if (a->side) {
-        bamm_arena *side = a->side;
-        a->side = NULL;
-        side->parent = NULL;
-        arena_destroy(side);
+    scope_detach_arena(a);
+    while (a->scope != a->root_scope) {
+        bamm_scope *scope = a->scope;
+        bamm_scope *parent = scope->parent;
+        scope_close_token(scope);
+        a->scope = parent;
+        scope_release(scope);
     }
-    while (a->entries) invalidate_entry(a->entries);
+    if (a->root_scope) scope_close_token(a->root_scope);
+    arena_entries_discard(a, 0);
+    entry_stack_destroy(a);
+    if (a->root_scope) {
+        scope_release(a->root_scope);
+        a->root_scope = NULL;
+        a->scope = NULL;
+    }
     BAMM_ASSERT(g.live_arena_bytes >= a->reserve,
                 "arena reservation accounting underflow");
     BAMM_ASSERT(g.live_committed_bytes >= a->committed,
@@ -1029,34 +1221,48 @@ static void arena_destroy(bamm_arena *a) {
     sys_free(a, sizeof *a);
 }
 
-static bamm_handle alloc_entry_in(bamm_arena *a, size_t size, size_t align,
-                                  int kind BAMM_SITE_PARAM) {
+static bamm_handle alloc_entry_in_scope(bamm_arena *a, bamm_scope *scope,
+                                        size_t size, size_t align, int kind,
+                                        int zero_payload BAMM_SITE_PARAM) {
     if (!a || a->destroying) bamm_panic("allocation in dead arena");
+    if (!scope || scope->active_gen == 0)
+        bamm_panic("allocation in closed scope");
     align = check_align(align);
     uint8_t *base = arena_bump(a, size, align);
-    bamm_handle_entry *e = entry_new();
+    bamm_handle_entry *e = entry_new_in(a, scope);
     e->kind = (uint8_t)kind;
-    e->order = ++g.next_order;
     e->storage = NULL;
     e->base = base;
     e->size = size;
     e->align = align;
-    entry_link_arena(e, a);
+    e->region = a;
+    scope->live_handles++;
+    scope->live_bytes += size;
     g.live_handles++;
     g.live_handle_bytes += size;
+    if (zero_payload && size != 0) memset(base, 0, size);
     BAMM_PROFILE_ALLOC(e, size, site);
     return handle_make(e);
 }
 
+static bamm_handle alloc_entry_in(bamm_arena *a, size_t size, size_t align,
+                                  int kind BAMM_SITE_PARAM) {
+    if (!a) bamm_panic("allocation in dead arena");
+    return alloc_entry_in_scope(a, a->scope, size, align, kind, 1
+                                BAMM_SITE_ARG(site));
+}
+
 static void attach_storage(bamm_handle h, bamm_arena *storage) {
     bamm_handle_entry *e = entry_required(h, "attach storage");
+    if (storage && !entry_is_local(e))
+        rehome_storage(storage, e->scope);
     e->storage = storage;
     if (storage) storage->owner = h;
-    if (storage && entry_is_local(e) && e->scope) {
-        storage->scope_link = e->scope;
-        storage->scope_next = *e->scope;
-        if (*e->scope) (*e->scope)->scope_link = &storage->scope_next;
-        *e->scope = storage;
+    if (storage && entry_is_local(e) && e->cleanup) {
+        storage->scope_link = e->cleanup;
+        storage->scope_next = *e->cleanup;
+        if (*e->cleanup) (*e->cleanup)->scope_link = &storage->scope_next;
+        *e->cleanup = storage;
     }
 }
 
@@ -1064,26 +1270,14 @@ static bamm_handle alloc_owner_in(bamm_arena *dest, size_t size, size_t align,
                                   int kind BAMM_SITE_PARAM) {
     bamm_handle h =
         alloc_entry_in(dest, size, align, kind BAMM_SITE_ARG(site));
-    bamm_arena *st = arena_new(BAMM_ARENA_STORAGE, "storage");
+    bamm_handle_entry *e = h.entry;
+    bamm_arena *st = arena_new(BAMM_ARENA_STORAGE, "storage", e->scope);
     attach_storage(h, st);
     return h;
 }
 
-static void invalidate_handles_after(bamm_arena *a, uint64_t order,
-                                     bamm_handle_entry *skip) {
-    bamm_handle_entry *e = a->entries;
-    while (e) {
-        bamm_handle_entry *next = e->next;
-        if (e->order <= order) break;
-        if (e != skip) invalidate_entry(e);
-        e = next;
-    }
-}
-
 static void arena_rewind(bamm_arena *a, size_t ckpt_used) {
     BAMM_ASSERT(a->used >= ckpt_used, "arena rewind past checkpoint");
-    if (a->used > ckpt_used)
-        memset(a->base + ckpt_used, 0, a->used - ckpt_used);
     a->used = ckpt_used;
 }
 
@@ -1106,7 +1300,7 @@ void bamm_init(int argc, char **argv) {
     g.arena_high = 1;
     g.arena_free_head = 0;
 
-    g.main_arena = arena_new(BAMM_ARENA_MAIN, "main");
+    g.main_arena = arena_new(BAMM_ARENA_MAIN, "main", NULL);
     g.main_id = g.main_arena->id;
     g.initialized = 1;
 }
@@ -1183,7 +1377,8 @@ int bamm_shutdown(void) {
     BAMM_ASSERT(g.live_committed_bytes == 0,
                 "committed pages left after shutdown");
     BAMM_PROFILE_RELEASE();
-    entry_chunks_free();
+    entry_chunks_free_all();
+    scope_chunks_free_all();
     if (g.arena_slots)
         sys_free(g.arena_slots,
                  checked_mul(g.arena_cap, sizeof(bamm_arena_slot)));
@@ -1208,7 +1403,7 @@ bamm_arena_id bamm_current_arena(void) {
 
 bamm_arena_id bamm_arena_open(const char *name) {
     require_init();
-    bamm_arena *a = arena_new(BAMM_ARENA_NAMED, name);
+    bamm_arena *a = arena_new(BAMM_ARENA_NAMED, name, NULL);
     context_push(BAMM_CTX_ARENA, a, a->id, BAMM_HANDLE_NONE);
     return a->id;
 }
@@ -1227,11 +1422,13 @@ bamm_arena_id bamm_subarena_open(const char *name) {
     require_init();
     (void)name;
     bamm_arena *a = current_target();
-    size_t ckpt_used = a->used;
     context_push(BAMM_CTX_SUBARENA, a, a->id, BAMM_HANDLE_NONE);
     bamm_context *c = &g.contexts[g.context_len - 1];
-    c->ckpt_used = ckpt_used;
-    c->ckpt_order = g.next_order;
+    c->ckpt_used = a->used;
+    c->ckpt_entries = a->entry_count;
+    bamm_scope *scope = scope_create(a, a->scope);
+    c->scope = scope;
+    a->scope = scope;
     return a->id;
 }
 
@@ -1239,20 +1436,11 @@ bamm_arena_id bamm_subarena_open(const char *name) {
 bamm_arena_id bamm_outer_arena(bamm_arena_id dest) {
     require_init();
     bamm_arena *a = arena_required(dest, "outer_arena");
-    int checkpointed = 0;
-    for (size_t i = 0; i < g.context_len; i++) {
-        if (g.contexts[i].kind == BAMM_CTX_SUBARENA &&
-            g.contexts[i].arena == a) {
-            checkpointed = 1;
-            break;
-        }
-    }
-    if (!checkpointed) return dest;
-    if (!a->side) {
-        a->side = arena_new(BAMM_ARENA_SIDE, "outer");
-        a->side->parent = a;
-    }
-    return a->side->id;
+    if (a->scope == a->root_scope) return dest;
+    bamm_scope *outer = a->scope->parent;
+    if (!outer->side)
+        outer->side = arena_new(BAMM_ARENA_SIDE, "outer", outer);
+    return outer->side->id;
 }
 
 void bamm_subarena_close(bamm_arena_id id) {
@@ -1261,9 +1449,14 @@ void bamm_subarena_close(bamm_arena_id id) {
     if (!top || top->kind != BAMM_CTX_SUBARENA || top->arena->id != id)
         bamm_panic("subarena_close: not the active subarena");
     bamm_arena *a = top->arena;
-    invalidate_handles_after(a, top->ckpt_order, NULL);
+    bamm_scope *scope = top->scope;
+    bamm_scope *parent = scope->parent;
+    scope_close_token(scope);
+    arena_entries_discard(a, top->ckpt_entries);
     arena_rewind(a, top->ckpt_used);
+    a->scope = parent;
     context_pop();
+    scope_release(scope);
 }
 
 void bamm_owner_ensure_storage(bamm_handle owner) {
@@ -1272,7 +1465,9 @@ void bamm_owner_ensure_storage(bamm_handle owner) {
     if (e->storage) return;
     if (e->kind != BAMM_KIND_OWNER && !entry_is_local(e))
         bamm_panic("owner_ensure_storage: value is not owning");
-    bamm_arena *storage = arena_new(BAMM_ARENA_STORAGE, "storage");
+    bamm_scope *owner_scope = entry_is_local(e) ? NULL : e->scope;
+    bamm_arena *storage =
+        arena_new(BAMM_ARENA_STORAGE, "storage", owner_scope);
     attach_storage(owner, storage);
 }
 
@@ -1319,7 +1514,7 @@ bamm_handle bamm_local_init(void *slot, size_t size, size_t align,
     bamm_handle_entry *e = slot;
     *e = (bamm_handle_entry){
         .base = (uint8_t *)(e + 1), .size = size, .align = align,
-        .serial = ++g.next_order, .alive = 1, .scope = scope,
+        .serial = next_serial(), .alive = 1, .cleanup = scope,
         .kind = scope ? BAMM_KIND_STACK : BAMM_KIND_STATIC,
     };
     return handle_make(e);
@@ -1462,6 +1657,7 @@ bamm_handle bamm_transmute(bamm_handle src, bamm_arena_id dest) {
     oe->storage = storage;
     if (storage) {
         unlink_storage(storage);
+        rehome_storage(storage, oe->scope);
         storage->owner = out;
     }
     se = entry_required(src, "transmute");
@@ -1620,7 +1816,7 @@ bamm_handle bamm_escape(bamm_handle value) {
     if (!top || top->kind != BAMM_CTX_SUBARENA)
         bamm_panic("escape: not inside a subarena");
     bamm_arena *sub = top->arena;
-    if (se->region != sub || se->order <= top->ckpt_order)
+    if (se->region != sub || se->scope != sub->scope)
         bamm_panic("escape: value is not allocated in the active subarena");
     if (se->storage && se->storage == sub)
         bamm_panic("escape: parent target is the value's own storage");
@@ -1629,33 +1825,36 @@ bamm_handle bamm_escape(bamm_handle value) {
     int kind = se->kind;
     size_t old_off = (size_t)((uintptr_t)se->base - (uintptr_t)sub->base);
     bamm_arena *storage = se->storage;
+    bamm_scope *scope = top->scope;
+    bamm_scope *parent_scope = scope->parent;
     size_t ckpt_used = top->ckpt_used;
     size_t old_used = sub->used;
     BAMM_ASSERT(old_off <= old_used && size <= old_used - old_off,
                 "escaped value outside subarena range");
-    invalidate_handles_after(sub, top->ckpt_order, se);
 
-    // Rewind to the checkpoint before placing the escaped header. The
-    // destination fits inside the old used range, so no growth/syscall.
-    sub->used = ckpt_used;
-    bamm_handle out = alloc_entry_in(sub, size, align, kind
-                                     BAMM_SITE_ARG(BAMM_SITE()));
+    // Storage belongs to the escaped owner's new scope, not the closing one.
+    if (storage) {
+        rehome_storage(storage, parent_scope);
+        storage->owner = BAMM_HANDLE_NONE;
+        se->storage = NULL;
+    }
+    scope_close_token(scope);
+    arena_entries_discard(sub, top->ckpt_entries);
+    arena_rewind(sub, ckpt_used);
+    sub->scope = parent_scope;
+
+    bamm_handle out = alloc_entry_in_scope(sub, parent_scope, size, align,
+                                           kind, 0 BAMM_SITE_ARG(BAMM_SITE()));
     bamm_handle_entry *oe = entry_required(out, "escape");
     size_t dest_off = (size_t)((uintptr_t)oe->base - (uintptr_t)sub->base);
-    if (dest_off > ckpt_used)
-        memset(sub->base + ckpt_used, 0, dest_off - ckpt_used);
-    move_bytes(sub->base + dest_off, sub->base + old_off, size);
-    if (sub->used < old_used)
-        memset(sub->base + sub->used, 0, old_used - sub->used);
-    oe->storage = storage;
+    if (size != 0)
+        memmove(sub->base + dest_off, sub->base + old_off, size);
     if (storage) {
-        unlink_storage(storage);
+        oe->storage = storage;
         storage->owner = out;
     }
-    se = entry_required(value, "escape");
-    se->storage = NULL;
-    entry_free(se);
     context_pop();
+    scope_release(scope);
     return out;
 }
 

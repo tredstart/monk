@@ -107,12 +107,12 @@ typedef struct test_entry {
     uint8_t alive;
     uint8_t kind;
     uint8_t pad[6];
-    uint64_t order;
+    void *scope;
+    uint64_t scope_gen;
     void *storage;
     size_t align;
-    void *prev;
-    void *next;
-    void *free_next;
+    void *cleanup;
+    uint64_t pad2;
 } test_entry;
 
 static bamm_handle test_local_handle(test_entry_buf *buf, void *base,
@@ -561,6 +561,119 @@ static void test_subarena_and_escape(void) {
     bamm_invalidate(raw_outer);
     bamm_invalidate(moved);
     check_clean("subarena_and_escape");
+}
+
+static void test_destination_scope(void) {
+    bamm_arena_id named = bamm_arena_open("dest-outer");
+    CHECK(bamm_current_arena() == named);
+    bamm_handle kept = bamm_alloc(8, 8);
+    uint64_t kv = 111;
+    bamm_handle_write(kept, 0, &kv, sizeof kv);
+
+    bamm_arena_id sub = bamm_subarena_open("dest-inner");
+    CHECK(sub == named);
+    bamm_arena_id outer = bamm_outer_arena(named);
+    CHECK(outer != named);
+    bamm_handle escaped = bamm_alloc_in(outer, 8, 8);
+    uint64_t ev = 222;
+    bamm_handle_write(escaped, 0, &ev, sizeof ev);
+    bamm_handle inner = bamm_alloc(8, 8);
+    bamm_subarena_close(sub);
+
+    CHECK(bamm_current_arena() == named);
+    CHECK(!bamm_handle_is_alive(inner));
+    CHECK(bamm_handle_is_alive(kept));
+    CHECK(bamm_handle_is_alive(escaped));
+    uint64_t got = 0;
+    bamm_handle_read(escaped, 0, &got, sizeof got);
+    CHECK(got == ev);
+    CHECK(bamm_handle_region(escaped) == outer);
+
+    bamm_arena_close(named);
+    CHECK(!bamm_handle_is_alive(escaped));
+    CHECK(!bamm_handle_is_alive(kept));
+    check_clean("destination_scope");
+}
+
+static void test_storage_birth_scope(void) {
+    _Alignas(8) uint8_t slot[96];
+    void *scope = NULL;
+    bamm_handle local_owner = bamm_local_init(slot, 8, 8, 0, &scope, 1);
+    CHECK(bamm_owner_storage(local_owner) == BAMM_ARENA_NONE);
+
+    bamm_arena_id sub = bamm_subarena_open("storage-inner");
+    bamm_owner_ensure_storage(local_owner);
+    bamm_arena_id storage = bamm_owner_storage(local_owner);
+    CHECK(storage != BAMM_ARENA_NONE);
+    bamm_using_open(local_owner);
+    bamm_handle payload = bamm_alloc(4, 1);
+    bamm_handle_write(payload, 0, "keep", 4);
+    bamm_using_close();
+    bamm_subarena_close(sub);
+
+    CHECK(bamm_handle_is_alive(local_owner));
+    CHECK(bamm_owner_storage(local_owner) == storage);
+    CHECK(bamm_handle_is_alive(payload));
+    char got[4];
+    bamm_handle_read(payload, 0, got, sizeof got);
+    CHECK(memcmp(got, "keep", 4) == 0);
+    bamm_scope_end(&scope);
+    CHECK(scope == NULL);
+    CHECK(!bamm_handle_is_alive(local_owner));
+    CHECK(!bamm_handle_is_alive(payload));
+    check_clean("storage_birth_scope_local");
+
+    bamm_handle owner = bamm_alloc_owner(8, 8);
+    bamm_arena_id tied = bamm_owner_storage(owner);
+    bamm_handle outer_val = bamm_alloc(8, 8);
+    sub = bamm_subarena_open("storage-inner-2");
+    bamm_using_open(owner);
+    bamm_handle inner_val = bamm_alloc(8, 8);
+    uint64_t v = 333;
+    bamm_handle_write(inner_val, 0, &v, sizeof v);
+    bamm_using_close();
+    bamm_subarena_close(sub);
+
+    CHECK(bamm_handle_is_alive(owner));
+    CHECK(bamm_handle_is_alive(outer_val));
+    CHECK(bamm_handle_is_alive(inner_val));
+    CHECK(bamm_owner_storage(owner) == tied);
+    uint64_t gotv = 0;
+    bamm_handle_read(inner_val, 0, &gotv, sizeof gotv);
+    CHECK(gotv == v);
+    bamm_invalidate(owner);
+    CHECK(!bamm_handle_is_alive(inner_val));
+    bamm_invalidate(outer_val);
+    check_clean("storage_birth_scope_arena");
+}
+
+static void test_scope_generations(void) {
+    enum { CYCLES = 5 };
+    bamm_handle old[CYCLES * 2];
+    for (int c = 0; c < CYCLES; c++) {
+        bamm_arena_id sub = bamm_subarena_open("gen");
+        bamm_handle a = bamm_alloc(8, 8);
+        bamm_handle b = bamm_alloc(8, 8);
+        CHECK(!same_handle(a, b));
+        for (int i = 0; i < c * 2; i++)
+            CHECK(!bamm_handle_is_alive(old[i]));
+        old[c * 2] = a;
+        old[c * 2 + 1] = b;
+        bamm_subarena_close(sub);
+        CHECK(!bamm_handle_is_alive(a));
+        CHECK(!bamm_handle_is_alive(b));
+
+        sub = bamm_subarena_open("gen-reuse");
+        bamm_handle fresh = bamm_alloc(8, 8);
+        CHECK(bamm_handle_is_alive(fresh));
+        CHECK(!bamm_handle_is_alive(a));
+        CHECK(!bamm_handle_is_alive(b));
+        bamm_subarena_close(sub);
+        CHECK(!bamm_handle_is_alive(fresh));
+    }
+    for (int i = 0; i < CYCLES * 2; i++)
+        CHECK(!bamm_handle_is_alive(old[i]));
+    check_clean("scope_generations");
 }
 
 static void test_owning_storage(void) {
@@ -1217,6 +1330,9 @@ int main(int argc, char **argv) {
     test_subarena_inline();
     test_arena_scopes();
     test_subarena_and_escape();
+    test_destination_scope();
+    test_storage_birth_scope();
+    test_scope_generations();
     test_owning_storage();
     test_movement();
     test_clone_map();
