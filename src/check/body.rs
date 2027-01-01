@@ -53,9 +53,12 @@ impl<'a> Checker<'a> {
                     origins: vec![param.name.clone()],
                     origin_exact: true,
                     summary_origins: if handle_param {
-                        BTreeSet::from([Origin::Param(index)])
+                        OriginSplit {
+                            fresh: BTreeSet::new(),
+                            region: BTreeSet::from([Origin::Param(index)]),
+                        }
                     } else {
-                        BTreeSet::new()
+                        OriginSplit::default()
                     },
                     invalidated: false,
                     self_ref: false,
@@ -74,7 +77,7 @@ impl<'a> Checker<'a> {
         let saved_scope_len = self.scopes.len();
         let infer_base = self.infer.clone();
         let mut seed = sig.summary.clone();
-        let (mut ty, mut result_regions, mut result_summary_origins);
+        let (mut ty, mut result_regions, mut result_return_origins);
         loop {
             self.infer = infer_base.clone();
             self.reset_regions(CALL_REGION);
@@ -88,14 +91,20 @@ impl<'a> Checker<'a> {
             self.early_returns.clear();
             self.fn_requirements = sig.required_regions.clone();
             self.value_regions.clear();
+            let saved_returning = self.returning_expr;
+            self.returning_expr = true;
             let block_ty =
                 self.block_with_dest(body, &sig.ret, Some(vec![CALL_REGION]));
+            self.returning_expr = saved_returning;
             let block_ty = self.resolved(&block_ty);
             result_regions = self.last_regions.clone();
-            result_summary_origins = self.last_summary_origins.clone();
+            result_return_origins = self.last_return_origins.clone();
             let mut next = self.current_summary.clone().unwrap_or_default();
             if !is_void(&block_ty) && self.has_handle(&block_ty) {
-                next.returns.extend(result_summary_origins.iter().copied());
+                next.returns
+                    .extend(result_return_origins.region.iter().copied());
+                next.fresh_returns
+                    .extend(result_return_origins.fresh.iter().copied());
             }
             ty = block_ty;
             if self.report || next == seed {
@@ -178,7 +187,8 @@ impl<'a> Checker<'a> {
         let requirements = std::mem::replace(&mut self.fn_requirements, saved_reqs);
         let mut summary = self.current_summary.take().unwrap_or_default();
         if !is_void(&ty) && self.has_handle(&ty) {
-            summary.returns.extend(result_summary_origins);
+            summary.returns.extend(result_return_origins.region);
+            summary.fresh_returns.extend(result_return_origins.fresh);
         }
         self.current_summary = saved_summary;
         self.summary_using = saved_using;
@@ -230,14 +240,26 @@ impl<'a> Checker<'a> {
         self.set_last_region(self.current_lifetime());
         self.last_origins.clear();
         self.last_origins_exact = false;
-        self.last_summary_origins.clear();
+        self.last_summary_origins = OriginSplit::default();
+        self.last_return_origins = OriginSplit::default();
         let expected = self.resolved(expected);
+        let saved_returning = self.returning_expr;
+        let block_returning = saved_returning
+            && dest
+                .as_ref()
+                .map_or(false, |d| d.len() == 1 && d[0] == CALL_REGION);
         let mut ty = Ty::Void;
         for (index, stmt) in block.stmts.iter().enumerate() {
             let last = index + 1 == block.stmts.len();
             let dest = if last { dest.clone() } else { None };
+            let prev_returning = self.returning_expr;
+            self.returning_expr = block_returning
+                && last
+                && matches!(stmt.kind, StmtKind::Expr(_));
             ty = self.stmt(stmt, if last { &expected } else { &Ty::Unknown }, dest);
+            self.returning_expr = prev_returning;
         }
+        self.returning_expr = saved_returning;
         ty = self.resolved(&ty);
         let expected_now = self.resolved(&expected);
         let produces_value = block
@@ -447,7 +469,8 @@ impl<'a> Checker<'a> {
                 self.check_binding(stmt.span, name, *mutable, value, expected_ty);
                 self.last_origins.clear();
                 self.last_origins_exact = false;
-                self.last_summary_origins.clear();
+                self.last_summary_origins = OriginSplit::default();
+                self.last_return_origins = OriginSplit::default();
                 Ty::Void
             }
             StmtKind::Assign { target, value } => {
@@ -461,7 +484,8 @@ impl<'a> Checker<'a> {
                         self.check_binding(stmt.span, name, false, value, expected_ty);
                         self.last_origins.clear();
                         self.last_origins_exact = false;
-                        self.last_summary_origins.clear();
+                        self.last_summary_origins = OriginSplit::default();
+                        self.last_return_origins = OriginSplit::default();
                         return Ty::Void;
                     }
                 }
@@ -659,7 +683,7 @@ impl<'a> Checker<'a> {
                             var.sources.clear();
                             var.origins.clear();
                             var.origin_exact = false;
-                            var.summary_origins.clear();
+                            var.summary_origins = OriginSplit::default();
                         }
                         var.self_ref = value_self_ref;
                         if !var.handle_param {
@@ -719,26 +743,19 @@ impl<'a> Checker<'a> {
                 let summary_dest = match &target.kind {
                     ExprKind::Field { target: base, .. }
                     | ExprKind::Index { target: base, .. } => {
-                        Some(self.summary_origins_of(base, None))
+                        Some(self.summary_origins_of(base, None).all())
                     }
                     _ => None,
                 };
                 if let Some(dest_origins) = summary_dest {
                     if self.has_handle(&value_ty) {
                         let value_origins = self.summary_origins_of(value, Some(&value_ty));
-                        let fresh = self
-                            .value_regions
-                            .get(&value.span)
-                            .map_or(false, |info| info.inline_fresh);
-                        self.record_summary_store_pair(
-                            &dest_origins,
-                            &value_origins,
-                            fresh,
-                        );
+                        self.record_summary_store_split(&dest_origins, &value_origins);
                     }
                     if let (Some(key_expr), Some(key_ty)) = (key_expr, table_key_ty.as_ref()) {
                         if self.has_handle(key_ty) {
-                            let key_origins = self.summary_origins_of(key_expr, Some(key_ty));
+                            let key_origins =
+                                self.summary_origins_of(key_expr, Some(key_ty)).all();
                             self.record_summary_store(&dest_origins, &key_origins);
                         }
                     }
@@ -746,7 +763,8 @@ impl<'a> Checker<'a> {
                 self.set_last_region(self.current_region());
                 self.last_origins.clear();
                 self.last_origins_exact = false;
-                self.last_summary_origins.clear();
+                self.last_summary_origins = OriginSplit::default();
+                self.last_return_origins = OriginSplit::default();
                 Ty::Void
             }
             StmtKind::Expr(expr) => {
@@ -1048,10 +1066,12 @@ impl<'a> Checker<'a> {
             self.last_origins = info.origins.clone();
             self.last_origins_exact = info.origin_exact;
             self.last_summary_origins = info.summary_origins.clone();
+            self.last_return_origins = info.return_origins.clone();
         } else {
             self.last_origins.clear();
             self.last_origins_exact = false;
-            self.last_summary_origins.clear();
+            self.last_summary_origins = OriginSplit::default();
+            self.last_return_origins = OriginSplit::default();
         }
         ty
     }

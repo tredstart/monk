@@ -98,9 +98,26 @@ one module per commit, into `src/check/` using line-range cuts.
 `cargo test` passed with the same results after every module move
 (7 + 4 + 94 + 1 + 13 + 15 + 5 + 6 + 21 + 2 + 5 + 46 + 4 passing, 1 ignored).
 
-## Tasks 2-7 (not started; task 1 only was requested)
+## Task 2: call results built on the wrong side (done)
 
-- Task 2: call results built on the wrong side.
+- `Summary` records fresh vs region returns (`fresh_returns`, `returns`),
+  and fresh vs region stores (`fresh_stores`, `region_stores`). Branch
+  summaries union both kinds; callers apply both rules when branches mix.
+- Fresh call results follow literal rules: bound to a name they live to the
+  end of the block; stored straight into a region value they build in that
+  region; stored straight into a parameter they require a dynamic argument.
+  Results allocated with `new` remain region values.
+- Variant summaries keep both the fresh wrapper and region-backed payload
+  origins; match payload extraction uses stored payload regions. Returning a
+  fresh literal with copyable payload from the return tail is allowed.
+- Added soundness tests covering the three rejections, dynamic-parameter
+  acceptance, region-destination building, nested wrappers, `new` results,
+  mixed returns, `or fail`, and matched fresh result payload returns.
+- Verified: full `cargo test` passes (14/0/4/94/1/13/0+1 ignored/15/5/6/21/2/
+  5/56/4), `make test` and `make test-sanitize` pass.
+
+## Tasks 3-7 (not started)
+
 - Task 3: nothing allocates under an open subregion; remove side arenas.
 - Task 4: `escape` and `escape/deep`.
 - Task 5: other move operations (`copy`, `clone`, `transmute`, `transmute/deep`).

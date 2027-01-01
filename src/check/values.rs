@@ -657,7 +657,7 @@ impl<'a> Checker<'a> {
                 );
             }
             if self.has_handle(&value_ty) {
-                let dest_origins = self.summary_origins_of(&args[0], None);
+                let dest_origins = self.summary_origins_of(&args[0], None).all();
                 self.record_summary_value_store(&dest_origins, &args[1], &value_ty);
             }
         }

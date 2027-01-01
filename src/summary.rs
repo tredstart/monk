@@ -12,8 +12,10 @@ pub enum Origin {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
     pub stores: BTreeSet<(Origin, Origin)>, // (destination, value)
-    pub fresh_stores: BTreeSet<(Origin, Origin)>, // inline fresh stores into (destination, value)
-    pub returns: BTreeSet<Origin>,
+    pub fresh_stores: BTreeSet<(Origin, Origin)>, // fresh value paths into (destination, value)
+    pub region_stores: BTreeSet<(Origin, Origin)>, // region-backed value paths into (destination, value)
+    pub returns: BTreeSet<Origin>, // region-backed returns
+    pub fresh_returns: BTreeSet<Origin>, // fresh literal returns
     pub invalidates: BTreeSet<usize>,
 }
 
@@ -22,18 +24,24 @@ impl Summary {
         self.stores.extend(other.stores.iter().copied());
         self.fresh_stores
             .extend(other.fresh_stores.iter().copied());
+        self.region_stores
+            .extend(other.region_stores.iter().copied());
         self.returns.extend(other.returns.iter().copied());
+        self.fresh_returns
+            .extend(other.fresh_returns.iter().copied());
         self.invalidates.extend(other.invalidates.iter().copied());
     }
 
     pub fn add_store(&mut self, dest: Origin, value: Origin) {
         if dest != Origin::Local || value != Origin::Local {
             self.stores.insert((dest, value));
+            self.region_stores.insert((dest, value));
         }
     }
 
     pub fn add_fresh_store(&mut self, dest: Origin, value: Origin) {
         if dest != Origin::Local || value != Origin::Local {
+            self.stores.insert((dest, value));
             self.fresh_stores.insert((dest, value));
         }
     }
@@ -181,5 +189,161 @@ end
             summary.stores,
             BTreeSet::from([(Origin::Param(0), Origin::Param(1))])
         );
+    }
+
+    const POINT_BOX: &str = r#"
+type point =
+  x i32
+end
+
+type box =
+  p point
+end
+"#;
+
+    #[test]
+    fn fresh_constructor_return() {
+        let summary = summary(
+            &format!(
+                r#"{POINT_BOX}
+--@ i32 point
+mk i =
+  (point i)
+end
+"#
+            ),
+            "mk",
+        );
+        assert_eq!(summary.fresh_returns, BTreeSet::from([Origin::Local]));
+        assert!(summary.returns.is_empty());
+    }
+
+    #[test]
+    fn new_return_stays_region_backed() {
+        let summary = summary(
+            &format!(
+                r#"{POINT_BOX}
+--@ point
+mk-new =
+  (new point 1)
+end
+"#
+            ),
+            "mk-new",
+        );
+        assert_eq!(summary.returns, BTreeSet::from([Origin::Local]));
+        assert!(summary.fresh_returns.is_empty());
+    }
+
+    #[test]
+    fn wrapper_preserves_fresh_return() {
+        let summary = summary(
+            &format!(
+                r#"{POINT_BOX}
+--@ i32 point
+mk i =
+  (point i)
+end
+
+--@ i32 point
+wrap i =
+  (mk i)
+end
+"#
+            ),
+            "wrap",
+        );
+        assert_eq!(summary.fresh_returns, BTreeSet::from([Origin::Local]));
+        assert!(summary.returns.is_empty());
+    }
+
+    #[test]
+    fn mixed_returns_record_both_kinds() {
+        let summary = summary(
+            &format!(
+                r#"{POINT_BOX}
+--@ i32 point
+mk-mixed i =
+  if true
+    (point i)
+  else
+    mut p := (new point i)
+    p
+  end
+end
+"#
+            ),
+            "mk-mixed",
+        );
+        assert_eq!(summary.fresh_returns, BTreeSet::from([Origin::Local]));
+        assert_eq!(summary.returns, BTreeSet::from([Origin::Local]));
+    }
+
+    #[test]
+    fn fresh_constructor_store_is_marked_fresh() {
+        let summary = summary(
+            &format!(
+                r#"{POINT_BOX}
+--@ box void
+stash b =
+  b.p = (point 1)
+end
+"#
+            ),
+            "stash",
+        );
+        let pair = (Origin::Param(0), Origin::Local);
+        assert_eq!(summary.fresh_stores, BTreeSet::from([pair]));
+        assert_eq!(summary.stores, BTreeSet::from([pair]));
+        assert!(summary.region_stores.is_empty());
+    }
+
+    #[test]
+    fn new_store_is_marked_region_backed() {
+        let summary = summary(
+            &format!(
+                r#"{POINT_BOX}
+--@ box void
+stash b =
+  p := (new point 1)
+  b.p = p
+end
+"#
+            ),
+            "stash",
+        );
+        let pair = (Origin::Param(0), Origin::Local);
+        assert_eq!(summary.region_stores, BTreeSet::from([pair]));
+        assert_eq!(summary.stores, BTreeSet::from([pair]));
+        assert!(summary.fresh_stores.is_empty());
+    }
+
+    #[test]
+    fn mixed_return_store_records_both_kinds() {
+        let summary = summary(
+            &format!(
+                r#"{POINT_BOX}
+--@ i32 point
+mk-mixed i =
+  if true
+    (point i)
+  else
+    mut p := (new point i)
+    p
+  end
+end
+
+--@ box void
+stash b =
+  b.p = (mk-mixed 1)
+end
+"#
+            ),
+            "stash",
+        );
+        let pair = (Origin::Param(0), Origin::Local);
+        assert_eq!(summary.fresh_stores, BTreeSet::from([pair]));
+        assert_eq!(summary.region_stores, BTreeSet::from([pair]));
+        assert_eq!(summary.stores, BTreeSet::from([pair]));
     }
 }

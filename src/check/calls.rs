@@ -37,7 +37,7 @@ impl<'a> Checker<'a> {
             }
             if let Some(def) = self.values.get(name).cloned() {
                 if let Some(sig) = def.sig {
-                    return self.call_sig(name, &sig, args, span);
+                    return self.call_sig(name, &sig, args, span, dest);
                 }
                 let ty = self.instantiate(&def.ty);
                 if self.report {
@@ -214,19 +214,29 @@ impl<'a> Checker<'a> {
         sig: &FnSig,
         args: &[Expr],
         caller_region: RegionId,
+        dest: Option<&[RegionId]>,
     ) -> Vec<RegionId> {
-        if !sig.summary.returns.is_empty() {
-            let mut regions = Vec::new();
-            for origin in &sig.summary.returns {
+        let mut regions = Vec::new();
+        for origin in &sig.summary.fresh_returns {
+            if *origin == Origin::Local {
+                for region in self.fresh_regions(dest) {
+                    Self::push_region(&mut regions, region);
+                }
+            } else {
                 for region in self.summary_origin_regions(*origin, args) {
                     Self::push_region(&mut regions, region);
                 }
             }
-            if !regions.is_empty() {
-                return regions;
+        }
+        for origin in &sig.summary.returns {
+            for region in self.summary_origin_regions(*origin, args) {
+                Self::push_region(&mut regions, region);
             }
         }
-        vec![self.return_region_id(&sig.ret_region, caller_region)]
+        if regions.is_empty() {
+            regions.push(self.return_region_id(&sig.ret_region, caller_region));
+        }
+        regions
     }
 
     pub(super) fn return_region_id(&mut self, region: &ReturnRegion, caller_region: RegionId) -> RegionId {
@@ -239,7 +249,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    pub(super) fn call_sig(&mut self, name: &str, sig: &FnSig, args: &[Expr], span: Span) -> Ty {
+    pub(super) fn call_sig(
+        &mut self,
+        name: &str,
+        sig: &FnSig,
+        args: &[Expr],
+        span: Span,
+        dest: Option<&[RegionId]>,
+    ) -> Ty {
         let caller_region = self.current_region();
         if args.len() != sig.params.len() {
             self.error(
@@ -301,7 +318,7 @@ impl<'a> Checker<'a> {
         }
         self.apply_summary_call(&sig.summary, args);
         self.apply_summary_stores(name, sig, args, &arg_tys, span);
-        let result_regions = self.call_result_regions(sig, args, caller_region);
+        let result_regions = self.call_result_regions(sig, args, caller_region, dest);
         self.set_last_regions(&result_regions);
         let ret = substitute(&sig.ret, &subst);
         let ret = self.instantiate_generic(&ret, &mut generics);

@@ -42,7 +42,13 @@ impl<'a> Checker<'a> {
         _expected: &Ty,
         dest: Option<&[RegionId]>,
     ) -> Ty {
-        let ty = self.expr_with_dest(value, &Ty::Unknown, dest.map(|d| d.to_vec()));
+        let fail = matches!(fallback.kind, ExprKind::Fail);
+        let value_dest = if fail {
+            Some(vec![CALL_REGION])
+        } else {
+            dest.map(|d| d.to_vec())
+        };
+        let ty = self.expr_with_dest(value, &Ty::Unknown, value_dest);
         let ty = self.resolved(&ty);
         let value_regions = self.last_regions.clone();
         let error_regions = self
@@ -52,7 +58,6 @@ impl<'a> Checker<'a> {
             .map(|info| info.stored.clone())
             .unwrap_or_else(|| value_regions.clone());
         let value_state = self.capture_state();
-        let fail = matches!(fallback.kind, ExprKind::Fail);
         let mut fallback_regions = None;
         let mut eval_fallback = false;
         let result = match ty {
@@ -183,7 +188,7 @@ impl<'a> Checker<'a> {
                 let mut sources = Vec::new();
                 let mut origins = Vec::new();
                 let mut origin_exact = true;
-                let mut summary_origins = BTreeSet::new();
+                let mut summary_origins = OriginSplit::default();
                 let mut invalidated = false;
                 let mut self_ref = false;
                 let mut ty = merged[si][&name].ty.clone();
@@ -238,7 +243,7 @@ impl<'a> Checker<'a> {
                             }
                             Self::extend_origins(&mut origins, &var.origins);
                             origin_exact &= var.origin_exact;
-                            summary_origins.extend(var.summary_origins.iter().copied());
+                            summary_origins.union(&var.summary_origins);
                             invalidated |= var.invalidated;
                             self_ref |= var.self_ref;
                             if first_storage {
@@ -304,7 +309,8 @@ impl<'a> Checker<'a> {
         let mut result_regions = Vec::new();
         let mut result_origins = Vec::new();
         let mut result_origins_exact = true;
-        let mut result_summary_origins = BTreeSet::new();
+        let mut result_summary_origins = OriginSplit::default();
+        let mut result_return_origins = OriginSplit::default();
         let expected = self.resolved(expected);
         let branch_expected = if matches!(self.whnf(&expected), Ty::Infer(_)) {
             Ty::Unknown
@@ -325,7 +331,8 @@ impl<'a> Checker<'a> {
             Self::push_regions(&mut result_regions, &self.last_regions);
             result_origins.push(self.last_origins.clone());
             result_origins_exact &= self.last_origins_exact;
-            result_summary_origins.extend(self.last_summary_origins.iter().copied());
+            result_summary_origins.union(&self.last_summary_origins);
+            result_return_origins.union(&self.last_return_origins);
             states.push(self.capture_state());
             result = Some(self.join(result, ty, branch.body.span, !failed));
         }
@@ -341,7 +348,8 @@ impl<'a> Checker<'a> {
             Self::push_regions(&mut result_regions, &self.last_regions);
             result_origins.push(self.last_origins.clone());
             result_origins_exact &= self.last_origins_exact;
-            result_summary_origins.extend(self.last_summary_origins.iter().copied());
+            result_summary_origins.union(&self.last_summary_origins);
+            result_return_origins.union(&self.last_return_origins);
             states.push(self.capture_state());
             result = Some(self.join(result, ty, otherwise.span, !failed));
         } else {
@@ -376,6 +384,7 @@ impl<'a> Checker<'a> {
         }
         self.last_origins_exact = result_origins_exact && !self.last_origins.is_empty();
         self.last_summary_origins = result_summary_origins;
+        self.last_return_origins = result_return_origins;
         ty
     }
 
@@ -494,7 +503,8 @@ impl<'a> Checker<'a> {
         let mut result_regions = Vec::new();
         let mut result_origins = Vec::new();
         let mut result_origins_exact = true;
-        let mut result_summary_origins = BTreeSet::new();
+        let mut result_summary_origins = OriginSplit::default();
+        let mut result_return_origins = OriginSplit::default();
         let mut failed = false;
         for arm in arms {
             self.restore_state(&base);
@@ -503,7 +513,10 @@ impl<'a> Checker<'a> {
             let mut bindings = Vec::new();
             let value_info = self.value_regions.get(&value.span).cloned();
             let value_summary_origins = self.summary_origins_of(value, None);
-            let binding_summary_origins = self.load_origins(value_summary_origins);
+            let binding_summary_origins = OriginSplit {
+                fresh: BTreeSet::new(),
+                region: self.load_origins(value_summary_origins.all()),
+            };
             let value_handle_origin = self.expr_handle_origin(value);
             let binding_refs = value_info.as_ref().map(|info| info.refs.clone()).unwrap_or_default();
             let binding_places = value_info.as_ref().map(|info| info.places.clone()).unwrap_or_default();
@@ -556,7 +569,7 @@ impl<'a> Checker<'a> {
                 let summary_origins = if self.has_handle(&binding_ty) {
                     binding_summary_origins.clone()
                 } else {
-                    BTreeSet::new()
+                    OriginSplit::default()
                 };
                 let self_ref = self.expr_self_ref(value);
                 self.bind(
@@ -604,7 +617,8 @@ impl<'a> Checker<'a> {
             Self::push_regions(&mut result_regions, &self.last_regions);
             result_origins.push(self.last_origins.clone());
             result_origins_exact &= self.last_origins_exact;
-            result_summary_origins.extend(self.last_summary_origins.iter().copied());
+            result_summary_origins.union(&self.last_summary_origins);
+            result_return_origins.union(&self.last_return_origins);
             result = Some(self.join(result, arm_ty, arm.body.span, !failed));
             self.scopes.pop();
             self.scopes.pop();
@@ -637,6 +651,7 @@ impl<'a> Checker<'a> {
             && !self.last_origins.is_empty()
             && !arms.is_empty();
         self.last_summary_origins = result_summary_origins;
+        self.last_return_origins = result_return_origins;
         ty
     }
 
@@ -721,21 +736,14 @@ impl<'a> Checker<'a> {
                 if fields.len() > 1 {
                     self.error(pattern.span, format!("variant `.{name}` takes one payload"));
                 }
-                let mut payload_places = places.to_vec();
-                if !self.is_unboxed_option(&ty) {
-                    for region in stored {
-                        Self::push_region(&mut payload_places, *region);
-                    }
-                }
-                let payload_stored = if self.is_unboxed_option(&ty) {
+                let payload_places = if self.is_unboxed_option(&ty) {
+                    places.to_vec()
+                } else if !stored.is_empty() {
                     stored.to_vec()
                 } else {
-                    let mut regions = stored.to_vec();
-                    for region in places {
-                        Self::push_region(&mut regions, *region);
-                    }
-                    regions
+                    places.to_vec()
                 };
+                let payload_stored = stored.to_vec();
                 match (payload, fields.first()) {
                     (None, Some(_)) => {
                         self.error(pattern.span, format!("variant `.{name}` has no payload"))

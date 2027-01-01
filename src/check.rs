@@ -316,6 +316,30 @@ const MAIN_REGION: RegionId = 0;
 const CALL_REGION: RegionId = 1;
 const CLOSURE_PARAM_ORIGIN: &str = "\0closure-param:";
 
+#[derive(Clone, Debug, Default)]
+struct OriginSplit {
+    fresh: BTreeSet<Origin>,
+    region: BTreeSet<Origin>,
+}
+
+impl OriginSplit {
+    fn union(&mut self, other: &OriginSplit) {
+        self.fresh.extend(other.fresh.iter().copied());
+        self.region.extend(other.region.iter().copied());
+    }
+
+    fn all(&self) -> BTreeSet<Origin> {
+        self.fresh.union(&self.region).copied().collect()
+    }
+
+    fn region_only(&self) -> OriginSplit {
+        OriginSplit {
+            fresh: BTreeSet::new(),
+            region: self.fresh.union(&self.region).copied().collect(),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Var {
     ty: Ty,
@@ -342,7 +366,7 @@ struct Var {
     callee_alloc: bool,
     origins: Vec<String>,
     origin_exact: bool,
-    summary_origins: BTreeSet<Origin>,
+    summary_origins: OriginSplit,
     invalidated: bool,
     self_ref: bool,
 }
@@ -365,8 +389,8 @@ struct RegionDeps {
     sources: Vec<String>,
     origins: Vec<String>,
     origin_exact: bool,
-    summary_origins: BTreeSet<Origin>,
-    inline_fresh: bool,
+    summary_origins: OriginSplit,
+    return_origins: OriginSplit,
 }
 
 struct RegionDepsSeed {
@@ -490,7 +514,9 @@ struct Checker<'a> {
     last_regions: Vec<RegionId>,
     last_origins: Vec<String>,
     last_origins_exact: bool,
-    last_summary_origins: BTreeSet<Origin>,
+    last_summary_origins: OriginSplit,
+    last_return_origins: OriginSplit,
+    returning_expr: bool,
     dest: Option<Vec<RegionId>>,
     summary_using: Vec<Option<usize>>,
     current_summary: Option<Summary>,
@@ -583,7 +609,9 @@ impl<'a> Checker<'a> {
             last_regions: vec![MAIN_REGION],
             last_origins: Vec::new(),
             last_origins_exact: false,
-            last_summary_origins: BTreeSet::new(),
+            last_summary_origins: OriginSplit::default(),
+            last_return_origins: OriginSplit::default(),
+            returning_expr: false,
             dest: None,
             summary_using: Vec::new(),
             current_summary: None,

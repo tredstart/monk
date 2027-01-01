@@ -95,110 +95,10 @@ impl<'a> Checker<'a> {
         }
     }
 
-    pub(super) fn inline_fresh_expr(&self, expr: &Expr, ty: &Ty) -> bool {
-        match &expr.kind {
-            ExprKind::Str(_) | ExprKind::List(_) => true,
-            ExprKind::Variant { name, payload } => {
-                if self.is_unboxed_option(ty) {
-                    if name == "none" {
-                        false
-                    } else {
-                        payload.first().map_or(false, |arg| {
-                            self.value_regions
-                                .get(&arg.span)
-                                .map_or(false, |info| info.inline_fresh)
-                        })
-                    }
-                } else {
-                    true
-                }
-            }
-            ExprKind::Call { callee, .. } => match &callee.kind {
-                ExprKind::Name(name) => {
-                    if matches!(
-                        name.as_str(),
-                        "new" | "format" | "clone" | "transmute/deep" | "map"
-                    ) {
-                        false
-                    } else if self.types.contains_key(name) {
-                        true
-                    } else if matches!(name.as_str(), "copy" | "transmute") {
-                        false
-                    } else {
-                        false
-                    }
-                }
-                ExprKind::Type(_) => true,
-                _ => false,
-            },
-            ExprKind::If {
-                branches,
-                otherwise,
-            } => {
-                let mut results: Vec<&Expr> = Vec::new();
-                for branch in branches {
-                    match Self::block_result_expr(&branch.body) {
-                        Some(result) => results.push(result),
-                        None => return false,
-                    }
-                }
-                if let Some(otherwise) = otherwise {
-                    match Self::block_result_expr(otherwise) {
-                        Some(result) => results.push(result),
-                        None => return false,
-                    }
-                }
-                !results.is_empty()
-                    && results.iter().all(|result| {
-                        self.value_regions
-                            .get(&result.span)
-                            .map_or(false, |info| info.inline_fresh)
-                    })
-            }
-            ExprKind::Match { arms, .. } => {
-                let mut results: Vec<&Expr> = Vec::new();
-                for arm in arms {
-                    match Self::block_result_expr(&arm.body) {
-                        Some(result) => results.push(result),
-                        None => return false,
-                    }
-                }
-                !results.is_empty()
-                    && results.iter().all(|result| {
-                        self.value_regions
-                            .get(&result.span)
-                            .map_or(false, |info| info.inline_fresh)
-                    })
-            }
-            ExprKind::Or { value, fallback } => {
-                let value_fresh = self
-                    .value_regions
-                    .get(&value.span)
-                    .map_or(false, |info| info.inline_fresh);
-                if matches!(fallback.kind, ExprKind::Fail) {
-                    value_fresh
-                } else {
-                    value_fresh
-                        && self
-                            .value_regions
-                            .get(&fallback.span)
-                            .map_or(false, |info| info.inline_fresh)
-                }
-            }
-            ExprKind::Using { body, .. } => Self::block_result_expr(body).map_or(false, |result| {
-                self.value_regions
-                    .get(&result.span)
-                    .map_or(false, |info| info.inline_fresh)
-            }),
-            _ => false,
-        }
-    }
-
     pub(super) fn record_value_regions(&mut self, expr: &Expr, ty: &Ty, own_regions: &[RegionId]) {
         if !self.region_value_ty(ty) {
             return;
         }
-        let inline_fresh = self.inline_fresh_expr(expr, ty);
         let mut owns = Vec::new();
         let mut refs = Vec::new();
         let mut places = Vec::new();
@@ -377,7 +277,6 @@ impl<'a> Checker<'a> {
                         expr,
                         ty,
                         own_regions,
-                        inline_fresh,
                         RegionDepsSeed {
                             refs,
                             places,
@@ -586,7 +485,9 @@ impl<'a> Checker<'a> {
                             .get(name)
                             .and_then(|def| def.sig.as_ref())
                         {
-                            if !sig.summary.returns.is_empty() {
+                            if !sig.summary.returns.is_empty()
+                                || !sig.summary.fresh_returns.is_empty()
+                            {
                                 let mut ret_places = Vec::new();
                                 let mut ret_stored = Vec::new();
                                 let mut ret_refs = Vec::new();
@@ -663,6 +564,18 @@ impl<'a> Checker<'a> {
                                             }
                                         }
                                     }
+                                }
+                                if !sig.summary.fresh_returns.is_empty() {
+                                    Self::push_regions(&mut ret_places, own_regions);
+                                    let mut regions = Vec::new();
+                                    for origin in &sig.summary.returns {
+                                        for region in
+                                            self.summary_origin_regions(*origin, args)
+                                        {
+                                            Self::push_region(&mut regions, region);
+                                        }
+                                    }
+                                    Self::push_regions(&mut ret_stored, &regions);
                                 }
                                 if !ret_places.is_empty() || !ret_stored.is_empty() {
                                     explicit_places = true;
@@ -825,7 +738,12 @@ impl<'a> Checker<'a> {
         let summary_origins = if self.has_handle(ty) {
             self.summary_origins_of(expr, Some(ty))
         } else {
-            BTreeSet::new()
+            OriginSplit::default()
+        };
+        let return_origins = if self.has_handle(ty) {
+            self.return_origins_of(expr, &summary_origins)
+        } else {
+            OriginSplit::default()
         };
         self.value_regions.insert(
             expr.span,
@@ -840,7 +758,7 @@ impl<'a> Checker<'a> {
                 origins,
                 origin_exact,
                 summary_origins,
-                inline_fresh,
+                return_origins,
             },
         );
     }
@@ -850,7 +768,6 @@ impl<'a> Checker<'a> {
         expr: &Expr,
         ty: &Ty,
         own_regions: &[RegionId],
-        inline_fresh: bool,
         seed: RegionDepsSeed,
     ) {
         let RegionDepsSeed {
@@ -886,7 +803,12 @@ impl<'a> Checker<'a> {
         let summary_origins = if self.has_handle(ty) {
             self.summary_origins_of(expr, Some(ty))
         } else {
-            BTreeSet::new()
+            OriginSplit::default()
+        };
+        let return_origins = if self.has_handle(ty) {
+            self.return_origins_of(expr, &summary_origins)
+        } else {
+            OriginSplit::default()
         };
         self.value_regions.insert(
             expr.span,
@@ -901,7 +823,7 @@ impl<'a> Checker<'a> {
                 origins,
                 origin_exact,
                 summary_origins,
-                inline_fresh,
+                return_origins,
             },
         );
     }
@@ -1071,25 +993,70 @@ impl<'a> Checker<'a> {
         }
     }
 
-    pub(super) fn summary_origins_of(&self, expr: &Expr, ty: Option<&Ty>) -> BTreeSet<Origin> {
+    pub(super) fn rewrite_fresh_origin(
+        &self,
+        origin: Origin,
+        args: &[BTreeSet<Origin>],
+    ) -> BTreeSet<Origin> {
+        match origin {
+            Origin::Local => BTreeSet::from([self.summary_alloc_origin()]),
+            other => self.rewrite_origin(other, args),
+        }
+    }
+
+    pub(super) fn return_origins_of(
+        &self,
+        expr: &Expr,
+        summary: &OriginSplit,
+    ) -> OriginSplit {
+        match &expr.kind {
+            ExprKind::Name(name) => self
+                .lookup_var(name)
+                .map(|var| var.summary_origins.clone())
+                .unwrap_or_else(|| summary.clone()),
+            ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Using { .. } => {
+                self.last_return_origins.clone()
+            }
+            ExprKind::Or { value, fallback } => {
+                let mut out = OriginSplit::default();
+                let value_origins = self
+                    .value_regions
+                    .get(&value.span)
+                    .map(|info| info.return_origins.clone())
+                    .unwrap_or_else(|| self.summary_origins_of(value, None));
+                out.union(&value_origins);
+                if !matches!(fallback.kind, ExprKind::Fail) {
+                    let fallback_origins = self
+                        .value_regions
+                        .get(&fallback.span)
+                        .map(|info| info.return_origins.clone())
+                        .unwrap_or_else(|| self.summary_origins_of(fallback, None));
+                    out.union(&fallback_origins);
+                }
+                out
+            }
+            _ => summary.clone(),
+        }
+    }
+
+    pub(super) fn summary_origins_of(&self, expr: &Expr, ty: Option<&Ty>) -> OriginSplit {
         if let Some(info) = self.value_regions.get(&expr.span) {
             return info.summary_origins.clone();
         }
-        let mut out = BTreeSet::new();
+        let mut out = OriginSplit::default();
         match &expr.kind {
             ExprKind::Name(name) => {
                 if let Some(var) = self.lookup_var(name) {
-                    out.extend(var.summary_origins.iter().copied());
+                    out = var.summary_origins.region_only();
                 } else if self.values.contains_key(name) {
-                    out.insert(Origin::Main);
+                    out.region.insert(Origin::Main);
                 }
             }
             ExprKind::Field { target, .. }
             | ExprKind::Index { target, .. }
             | ExprKind::Slice { target, .. } => {
-                out.extend(
-                    self.load_origins(self.summary_origins_of(target, None)),
-                );
+                let target_origins = self.summary_origins_of(target, None).all();
+                out.region.extend(self.load_origins(target_origins));
             }
             ExprKind::Variant { name, payload } => {
                 let unboxed = ty.map_or(false, |ty| self.is_unboxed_option(ty));
@@ -1100,31 +1067,47 @@ impl<'a> Checker<'a> {
                         }
                     }
                 } else {
-                    out.insert(self.summary_alloc_origin());
+                    let payload_ty = ty
+                        .and_then(|ty| self.variants_of(ty))
+                        .and_then(|variants| {
+                            variants
+                                .into_iter()
+                                .find(|(variant, _)| variant == name)
+                                .and_then(|(_, payload)| payload)
+                        });
+                    let payload_origins = payload
+                        .first()
+                        .map(|arg| self.summary_origins_of(arg, payload_ty.as_ref()))
+                        .unwrap_or_default();
+                    out.fresh.insert(self.summary_alloc_origin());
+                    out.region.extend(payload_origins.region);
                 }
             }
             ExprKind::Call { callee, args } => {
                 let ExprKind::Name(name) = &callee.kind else {
+                    if matches!(callee.kind, ExprKind::Type(_)) {
+                        out.fresh.insert(self.summary_alloc_origin());
+                    }
                     return out;
                 };
                 match name.as_str() {
                     "new" | "format" => {
-                        out.insert(self.summary_alloc_origin());
+                        out.region.insert(self.summary_alloc_origin());
                     }
                     "copy" | "transmute" | "escape" => {
                         if let Some(arg) = args.first() {
-                            out = self.summary_origins_of(arg, None);
+                            out.region = self.summary_origins_of(arg, None).all();
                         }
                     }
                     "clone" | "transmute/deep" | "map" => {
-                        out.insert(self.summary_alloc_origin());
+                        out.region.insert(self.summary_alloc_origin());
                     }
                     "as" | "len" | "invalidate" | "append" | "table-entries"
                     | "not" | "+" | "-" | "*" | "/" | "%" | "<" | "<=" | ">" | ">="
                     | "=" | "not=" | "and" | "or" | "abs" | "min" | "max" | "clamp"
                     | "mod" | "print" | "println" | "assert" => {}
                     _ if self.types.contains_key(name) => {
-                        out.insert(self.summary_alloc_origin());
+                        out.fresh.insert(self.summary_alloc_origin());
                     }
                     _ => {
                         let Some(sig) = self
@@ -1136,21 +1119,25 @@ impl<'a> Checker<'a> {
                         };
                         let arg_origins: Vec<BTreeSet<Origin>> = args
                             .iter()
-                            .map(|arg| self.summary_origins_of(arg, None))
+                            .map(|arg| self.summary_origins_of(arg, None).all())
                             .collect();
+                        for origin in &sig.summary.fresh_returns {
+                            out.fresh
+                                .extend(self.rewrite_fresh_origin(*origin, &arg_origins));
+                        }
                         for origin in &sig.summary.returns {
-                            out.extend(self.rewrite_origin(*origin, &arg_origins));
+                            out.region.extend(self.rewrite_origin(*origin, &arg_origins));
                         }
                     }
                 }
             }
             ExprKind::List(_) | ExprKind::Str(_) => {
-                out.insert(self.summary_alloc_origin());
+                out.fresh.insert(self.summary_alloc_origin());
             }
             ExprKind::Or { value, fallback } => {
-                out.extend(self.summary_origins_of(value, None));
+                out.union(&self.summary_origins_of(value, None));
                 if !matches!(fallback.kind, ExprKind::Fail) {
-                    out.extend(self.summary_origins_of(fallback, None));
+                    out.union(&self.summary_origins_of(fallback, None));
                 }
             }
             ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Using { .. } => {
@@ -1162,24 +1149,30 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn record_summary_store(&mut self, dest: &BTreeSet<Origin>, value: &BTreeSet<Origin>) {
-        self.record_summary_store_pair(dest, value, false);
-    }
-
-    pub(super) fn record_summary_store_pair(
-        &mut self,
-        dest: &BTreeSet<Origin>,
-        value: &BTreeSet<Origin>,
-        fresh: bool,
-    ) {
         let Some(summary) = self.current_summary.as_mut() else {
             return;
         };
         for dest in dest {
             for value in value {
                 summary.add_store(*dest, *value);
-                if fresh {
-                    summary.add_fresh_store(*dest, *value);
-                }
+            }
+        }
+    }
+
+    pub(super) fn record_summary_store_split(
+        &mut self,
+        dest: &BTreeSet<Origin>,
+        value: &OriginSplit,
+    ) {
+        let Some(summary) = self.current_summary.as_mut() else {
+            return;
+        };
+        for dest in dest {
+            for origin in &value.fresh {
+                summary.add_fresh_store(*dest, *origin);
+            }
+            for origin in &value.region {
+                summary.add_store(*dest, *origin);
             }
         }
     }
@@ -1194,7 +1187,7 @@ impl<'a> Checker<'a> {
             return;
         }
         let value_origins = self.summary_origins_of(value, Some(ty));
-        self.record_summary_store(dest, &value_origins);
+        self.record_summary_store_split(dest, &value_origins);
     }
 
     pub(super) fn record_alloc_summary_store(&mut self, value: &Expr, ty: &Ty) {
@@ -1219,15 +1212,33 @@ impl<'a> Checker<'a> {
         }
         let arg_origins: Vec<BTreeSet<Origin>> = args
             .iter()
-            .map(|arg| self.summary_origins_of(arg, None))
+            .map(|arg| self.summary_origins_of(arg, None).all())
             .collect();
         for &(dest_origin, value_origin) in &summary.stores {
             let dest = self.rewrite_origin(dest_origin, &arg_origins);
-            let value = self.rewrite_origin(value_origin, &arg_origins);
-            let fresh = summary
-                .fresh_stores
-                .contains(&(dest_origin, value_origin));
-            self.record_summary_store_pair(&dest, &value, fresh);
+            let pair = (dest_origin, value_origin);
+            let fresh = summary.fresh_stores.contains(&pair);
+            let region = summary.region_stores.contains(&pair) || !fresh;
+            if fresh {
+                let value = self.rewrite_fresh_origin(value_origin, &arg_origins);
+                self.record_summary_store_split(
+                    &dest,
+                    &OriginSplit {
+                        fresh: value,
+                        region: BTreeSet::new(),
+                    },
+                );
+            }
+            if region {
+                let value = self.rewrite_origin(value_origin, &arg_origins);
+                self.record_summary_store_split(
+                    &dest,
+                    &OriginSplit {
+                        fresh: BTreeSet::new(),
+                        region: value,
+                    },
+                );
+            }
         }
         let mut invalidates = BTreeSet::new();
         for &index in &summary.invalidates {
@@ -1351,6 +1362,13 @@ impl<'a> Checker<'a> {
         what: &str,
     ) {
         if self.is_inline_scalar_ty(ty) {
+            return;
+        }
+        if self.returning_expr
+            && !dests.is_empty()
+            && dests.iter().all(|dest| *dest == CALL_REGION)
+            && self.is_copyable_value_ty(ty, &mut Vec::new())
+        {
             return;
         }
         let Some(info) = self.value_regions.get(&value.span) else {
@@ -1679,29 +1697,26 @@ impl<'a> Checker<'a> {
             let value_span = Self::summary_param_index(value_origin)
                 .and_then(|index| args.get(index))
                 .map_or(span, |arg| arg.span);
-            let fresh = sig
-                .summary
-                .fresh_stores
-                .contains(&(dest_origin, value_origin));
+            let pair = (dest_origin, value_origin);
+            let fresh = sig.summary.fresh_stores.contains(&pair);
+            let region = sig.summary.region_stores.contains(&pair) || !fresh;
+            let mut fresh_dynamic = true;
             if fresh && !dest.regions.is_empty() {
                 if dest
                     .regions
                     .iter()
                     .any(|region| !self.is_dynamic_region(*region))
                 {
+                    fresh_dynamic = false;
                     self.error(
                         value_span,
                         format!(
                             "call to `{name}` stores a fresh literal into a value in a non-dynamic region; pass a dynamic argument"
                         ),
                     );
-                } else {
-                    value.deps = dest.regions.clone();
-                    value.places = dest.regions.clone();
-                    value.refs = dest.regions.clone();
                 }
             }
-            if !dest.regions.is_empty() {
+            if region && !dest.regions.is_empty() {
                 self.ensure_store_regions_outlive(
                     value_span,
                     &value.deps,
@@ -1710,6 +1725,19 @@ impl<'a> Checker<'a> {
                     dest.owner_storage,
                     &format!("call to {name}"),
                 );
+            }
+            if fresh && fresh_dynamic && !dest.regions.is_empty() {
+                if region {
+                    for region in &dest.regions {
+                        Self::push_region(&mut value.deps, *region);
+                        Self::push_region(&mut value.places, *region);
+                        Self::push_region(&mut value.refs, *region);
+                    }
+                } else {
+                    value.deps = dest.regions.clone();
+                    value.places = dest.regions.clone();
+                    value.refs = dest.regions.clone();
+                }
             }
             if let Some(index) = value.alias_arg {
                 if let (Some(arg), Some(ty)) =

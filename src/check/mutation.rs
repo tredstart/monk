@@ -253,7 +253,7 @@ impl<'a> Checker<'a> {
             _ => None,
         };
         let ty = self.invalidate_source(&args[0]);
-        let origins = self.summary_origins_of(&args[0], None);
+        let origins = self.summary_origins_of(&args[0], None).all();
         self.record_summary_invalidate(&origins);
         if self.errors.len() == before {
             if let Some((name, storage)) = owner {

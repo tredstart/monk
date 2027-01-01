@@ -453,7 +453,8 @@ impl<'a> Checker<'a> {
         }
         self.last_origins.clear();
         self.last_origins_exact = false;
-        self.last_summary_origins.clear();
+        self.last_summary_origins = OriginSplit::default();
+        self.last_return_origins = OriginSplit::default();
         ty
     }
 
@@ -513,8 +514,8 @@ impl<'a> Checker<'a> {
         };
         let using_param = self.lookup_var(name).and_then(|var| {
             let mut indices = BTreeSet::new();
-            for origin in &var.summary_origins {
-                if let Some(index) = Self::summary_param_index(*origin) {
+            for origin in var.summary_origins.all() {
+                if let Some(index) = Self::summary_param_index(origin) {
                     indices.insert(index);
                 }
             }
@@ -592,7 +593,7 @@ impl<'a> Checker<'a> {
                     callee_alloc: false,
                     origins: Vec::new(),
                     origin_exact: false,
-                    summary_origins: BTreeSet::new(),
+                    summary_origins: OriginSplit::default(),
                     invalidated: false,
                     self_ref: false,
                 },
