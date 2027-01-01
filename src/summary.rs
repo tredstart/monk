@@ -19,6 +19,8 @@ pub struct Summary {
     // Allocation effects include slice growth even when no handles are stored.
     pub allocates: BTreeSet<Origin>,
     pub allocates_named: BTreeSet<String>,
+    // Parameter, destination (None for a private region), and deep flag.
+    pub moves: BTreeSet<(usize, Option<String>, bool)>,
     pub invalidates: BTreeSet<usize>,
 }
 
@@ -35,6 +37,7 @@ impl Summary {
         self.allocates.extend(other.allocates.iter().copied());
         self.allocates_named
             .extend(other.allocates_named.iter().cloned());
+        self.moves.extend(other.moves.iter().cloned());
         self.invalidates.extend(other.invalidates.iter().copied());
     }
 

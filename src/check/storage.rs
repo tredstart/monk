@@ -353,31 +353,36 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
-                    "copy" | "clone" => {
+                    "copy" | "clone" | "transmute" | "transmute/deep" => {
+                        // Only the header gets a new place for shallow operations.
+                        // A deep move remaps source-region entries, while a clone
+                        // creates fresh entries for all children.
                         if let Some(arg) = args.first() {
-                            if let Some(info) = self.value_regions.get(&arg.span).cloned() {
-                                if name == "copy" {
-                                    self.append_expr_full(arg, &mut refs);
-                                    explicit_places = true;
-                                    for region in &info.places {
-                                        Self::push_region(&mut places, *region);
+                            if let Some(info) = self.value_regions.get(&arg.span) {
+                                let owner = self.arg_storage_region(arg);
+                                let remap = |regions: &[RegionId]| {
+                                    let mut mapped = Vec::new();
+                                    for &r in regions {
+                                        if name == "clone"
+                                            || (name == "transmute/deep" && info.owns.contains(&r))
+                                            || owner.is_some_and(|s| self.is_ancestor(s, r))
+                                        {
+                                            Self::push_regions(&mut mapped, own_regions);
+                                        } else {
+                                            Self::push_region(&mut mapped, r);
+                                        }
                                     }
-                                    for region in &info.stored {
-                                        Self::push_region(&mut stored, *region);
-                                    }
-                                    if places.is_empty() {
-                                        Self::push_regions(&mut places, own_regions);
-                                    }
-                                    field_places = info.field_places;
-                                    elem_places = info.elem_places;
-                                } else {
-                                    // clone reallocates its handle graph in the destination region
-                                    explicit_places = true;
-                                    Self::push_regions(&mut places, own_regions);
-                                    Self::push_regions(&mut stored, own_regions);
-                                    if !info.elem_places.is_empty() {
-                                        Self::push_regions(&mut elem_places, own_regions);
-                                    }
+                                    mapped
+                                };
+                                refs = remap(&info.refs);
+                                stored = remap(&info.stored);
+                                elem_places = remap(&info.elem_places);
+                                for (field, regions) in &info.field_places {
+                                    field_places.insert(field.clone(), remap(regions));
+                                }
+                                if name == "copy" && matches!(ty, Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..)) {
+                                    Self::push_regions(&mut places, &info.places);
+                                    Self::push_regions(&mut refs, &info.owns);
                                 }
                             }
                         }
@@ -439,38 +444,6 @@ impl<'a> Checker<'a> {
                         // The result's top-level places have already been mapped to
                         // the parent. Never copy retired checkpoint ids back in.
                         Self::push_regions(&mut places, own_regions);
-                    }
-                    "transmute" | "transmute/deep" => {
-                        explicit_places = true;
-                        if let Some(arg) = args.first() {
-                            if let Some(info) = self.value_regions.get(&arg.span).cloned() {
-                                for region in &info.refs {
-                                    Self::push_region(&mut refs, *region);
-                                }
-                                if name == "transmute/deep" {
-                                    Self::push_regions(&mut places, own_regions);
-                                    field_places = info.field_places;
-                                    elem_places = info.elem_places;
-                                    for region in &info.stored {
-                                        Self::push_region(&mut stored, *region);
-                                    }
-                                } else {
-                                    for region in &info.places {
-                                        Self::push_region(&mut places, *region);
-                                    }
-                                    if places.is_empty() {
-                                        Self::push_regions(&mut places, own_regions);
-                                    }
-                                    field_places = info.field_places;
-                                    elem_places = info.elem_places;
-                                    for region in &info.stored {
-                                        Self::push_region(&mut stored, *region);
-                                    }
-                                }
-                            } else {
-                                Self::push_regions(&mut places, own_regions);
-                            }
-                        }
                     }
                     _ if self.types.contains_key(name) => {
                         let resolved_ty = self.resolved(ty);
@@ -574,6 +547,14 @@ impl<'a> Checker<'a> {
                                                 Self::push_region(&mut ret_places, region);
                                             }
                                         }
+                                    }
+                                }
+                                // A new header returned by the callee can retain
+                                // an argument, even though its own region is local.
+                                for &(dest, value) in &sig.summary.stores {
+                                    if dest == Origin::Local && sig.summary.returns.contains(&dest) {
+                                        let children = self.summary_origin_regions(value, args);
+                                        Self::push_regions(&mut ret_stored, &children);
                                     }
                                 }
                                 if !sig.summary.fresh_returns.is_empty() {
@@ -1113,12 +1094,21 @@ impl<'a> Checker<'a> {
                     "new" | "format" => {
                         out.region.insert(self.summary_alloc_origin());
                     }
-                    "copy" | "transmute" | "escape" | "escape/deep" => {
+                    "copy" | "clone" | "transmute" | "transmute/deep" => {
+                        if let Some(Expr { kind: ExprKind::Name(dest), .. }) = args.get(1) {
+                            if dest == "main" {
+                                out.region.insert(Origin::Main);
+                            } else if !self.required_nodes.contains_key(dest) {
+                                out.region.insert(self.summary_alloc_origin());
+                            }
+                        }
+                    }
+                    "escape" | "escape/deep" => {
                         if let Some(arg) = args.first() {
                             out.region = self.summary_origins_of(arg, None).all();
                         }
                     }
-                    "clone" | "transmute/deep" | "map" => {
+                    "map" => {
                         out.region.insert(self.summary_alloc_origin());
                     }
                     "as" | "len" | "invalidate" | "append" | "table-entries"
@@ -1457,8 +1447,10 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            if is_index {
+            if stores_handle {
                 Self::extend_origins(&mut var.children, source_names);
+            }
+            if is_index {
                 let places = if table_target {
                     value_places_to_store
                 } else {

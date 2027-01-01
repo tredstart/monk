@@ -327,6 +327,7 @@ impl<'a> Checker<'a> {
                 self.consume_arg(arg);
             }
         }
+        self.apply_moves(&sig.summary, args, &arg_tys);
         self.apply_allocations(&sig.summary, args, span);
         self.apply_summary_call(&sig.summary, args);
         self.apply_summary_stores(name, sig, args, &arg_tys, span);

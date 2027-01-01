@@ -33,8 +33,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 }
                 "copy" => return self.lower_copy(args),
                 "clone" => return self.lower_clone(args),
-                "transmute" => return self.lower_transmute(args),
-                "transmute/deep" => return self.lower_transmute_deep(args),
+                "transmute" => return self.lower_transmute(args, false),
+                "transmute/deep" => return self.lower_transmute(args, true),
                 "cstr" => return self.lower_cstr(args),
                 "ffi-copy" => return self.lower_ffi_copy(args),
                 "invalidate" => return self.lower_invalidate(args),
@@ -824,114 +824,41 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         Ok(src)
     }
 
-    fn lower_transmute(&mut self, args: &[Expr]) -> Result<Val, String> {
-        if args.len() != 2 {
-            return Err("`transmute` takes a value and a destination region".to_string());
-        }
-        let src_ty = self.expr_ty(args[0].span)?;
+    fn lower_transmute(&mut self, args: &[Expr], deep: bool) -> Result<Val, String> {
+        let ty = self.expr_ty(args[0].span)?;
         let src = self.lower_expr(&args[0])?;
         let dest = self.region_arg(&args[1])?;
-        if is_slice_like(&src_ty) {
-            let src_ptr = match &src {
-                Val::Slice(ptr) => self.ptr_reg(ptr),
-                _ => return Err("expected slice value for transmute".to_string()),
-            };
-            let harg = self.handle_arg(&src_ptr);
-            let moved = self.call_handle(
-                "$bamm_transmute",
-                &[harg, format!("l {dest}")],
-            );
-            let out = self.alloc_slot(32);
-            self.copy_slice_bytes(&out, 0, &src_ptr, 0);
-            self.copy_handle_bytes(&out, 0, &moved, 0);
-            return Ok(Val::Slice(out));
+        if !self.md.needs_backing(&ty) {
+            return Ok(src);
         }
-        if self.md.is_unboxed_option(&src_ty) {
-            return self.option_handle_result(&src_ty, &src, |this, handle| {
+        let harg = self.handle_arg(src.str());
+        let moved = if deep {
+            let trace = self.md.ensure_trace(&ty, true);
+            self.call_handle(
+                "$bamm_transmute_graph",
+                &[harg, format!("l {dest}"), format!("l {trace}")],
+            )
+        } else if self.md.is_unboxed_option(&ty) {
+            return self.option_handle_result(&ty, &src, |this, handle| {
                 let harg = this.handle_arg(handle);
-                let out = this.call_handle(
-                    "$bamm_transmute",
-                    &[harg, format!("l {dest}")],
-                );
+                let out = this.call_handle("$bamm_transmute", &[harg, format!("l {dest}")]);
                 Ok(Val::Handle(out))
             });
-        }
-        if self.md.is_runtime_handle(&src_ty) {
-            let handle = self.ptr_reg(src.str());
-            let harg = self.handle_arg(&handle);
-            let out = self.call_handle(
-                "$bamm_transmute",
-                &[harg, format!("l {dest}")],
-            );
-            return Ok(Val::Handle(out));
-        }
-        Ok(src)
+        } else {
+            self.call_handle("$bamm_transmute", &[harg, format!("l {dest}")])
+        };
+        Ok(self.moved_value(&ty, &src, &moved))
     }
 
-    fn lower_transmute_deep(&mut self, args: &[Expr]) -> Result<Val, String> {
-        if args.len() != 2 {
-            return Err("`transmute/deep` takes a value and a destination region".to_string());
-        }
-        let src_ty = self.expr_ty(args[0].span)?;
-        let src = self.lower_expr(&args[0])?;
-        let dest = self.region_arg(&args[1])?;
-        if is_slice_like(&src_ty) {
-            let symbol = self.md.ensure_clone_slice(&src_ty);
-            let src_ptr = match &src {
-                Val::Slice(ptr) => self.ptr_reg(ptr),
-                _ => {
-                    return Err("expected slice value for transmute/deep".to_string());
-                }
-            };
-            let map = self.call_l("$bamm_clone_map_new", &[]);
+    fn moved_value(&mut self, ty: &Ty, src: &Val, moved: &str) -> Val {
+        if is_slice_like(ty) {
             let out = self.alloc_slot(32);
-            self.call_void(
-                &symbol,
-                &[
-                    format!("l {src_ptr}"),
-                    format!("l {dest}"),
-                    format!("l {out}"),
-                    format!("l {map}"),
-                ],
-            );
-            self.call_void(
-                "$bamm_clone_map_invalidate_sources",
-                &[format!("l {map}")],
-            );
-            return Ok(Val::Slice(out));
+            self.copy_slice_bytes(&out, 0, src.str(), 0);
+            self.copy_handle_bytes(&out, 0, moved, 0);
+            Val::Slice(out)
+        } else {
+            Val::Handle(moved.to_string())
         }
-        if self.md.is_unboxed_option(&src_ty) {
-            let symbol = self.md.ensure_clone_handle(&src_ty);
-            return self.option_handle_result(&src_ty, &src, |this, handle| {
-                let harg = this.handle_arg(handle);
-                let map = this.call_l("$bamm_clone_map_new", &[]);
-                let out = this.call_handle(
-                    &symbol,
-                    &[harg, format!("l {dest}"), format!("l {map}")],
-                );
-                this.call_void(
-                    "$bamm_clone_map_invalidate_sources",
-                    &[format!("l {map}")],
-                );
-                Ok(Val::Handle(out))
-            });
-        }
-        if self.md.is_runtime_handle(&src_ty) {
-            let symbol = self.md.ensure_clone_handle(&src_ty);
-            let old = self.ptr_reg(src.str());
-            let harg = self.handle_arg(&old);
-            let map = self.call_l("$bamm_clone_map_new", &[]);
-            let out = self.call_handle(
-                &symbol,
-                &[harg, format!("l {dest}"), format!("l {map}")],
-            );
-            self.call_void(
-                "$bamm_clone_map_invalidate_sources",
-                &[format!("l {map}")],
-            );
-            return Ok(Val::Handle(out));
-        }
-        Ok(src)
     }
 
     fn lower_invalidate(&mut self, args: &[Expr]) -> Result<Val, String> {
@@ -968,19 +895,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         // its leading handle and retains its offset and length.
         let harg = self.handle_arg(src.str());
         let moved = if deep {
-            let trace = self.md.ensure_trace(&src_ty);
+            let trace = self.md.ensure_trace(&src_ty, false);
             self.call_handle("$bamm_escape_deep", &[harg, format!("l {trace}")])
         } else {
             self.call_handle("$bamm_escape", &[harg])
         };
-        let result = if is_slice_like(&src_ty) {
-            let out = self.alloc_slot(32);
-            self.copy_slice_bytes(&out, 0, src.str(), 0);
-            self.copy_handle_bytes(&out, 0, &moved, 0);
-            Val::Slice(out)
-        } else {
-            Val::Handle(moved)
-        };
+        let result = self.moved_value(&src_ty, &src, &moved);
         let escaped_slot = self
             .subregion_escapes
             .last()

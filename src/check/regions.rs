@@ -786,45 +786,4 @@ impl<'a> Checker<'a> {
             _ => false,
         }
     }
-
-    /// A shallow `copy` of a scalar-only product copies its bytes and needs no
-    /// live source afterward; types containing handles still need the source
-    /// storage to outlive the destination.
-    pub(super) fn has_nested_handle(&self, ty: &Ty, seen: &mut Vec<String>) -> bool {
-        let ty = self.resolved(ty);
-        match &ty {
-            Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..) => true,
-            Ty::Option(item) => self.has_nested_handle(item, seen),
-            Ty::Result(ok, err) => {
-                self.has_nested_handle(ok, seen) || self.has_nested_handle(err, seen)
-            }
-            Ty::Named(name, args) => {
-                let Some(def) = self.types.get(name) else {
-                    return false;
-                };
-                if def.owning {
-                    return true;
-                }
-                if seen.contains(name) {
-                    return false;
-                }
-                seen.push(name.clone());
-                let subst = subst_for(&def.params, args);
-                let result = match &def.shape {
-                    TypeShape::Product(fields) => fields.iter().any(|(_, ty)| {
-                        self.has_nested_handle(&substitute(ty, &subst), seen)
-                    }),
-                    TypeShape::Union(variants) => variants.iter().any(|(_, payload)| {
-                        payload.as_ref().map_or(false, |ty| {
-                            self.has_nested_handle(&substitute(ty, &subst), seen)
-                        })
-                    }),
-                    TypeShape::Enum(_) | TypeShape::Fn(_, _) => false,
-                };
-                seen.pop();
-                result
-            }
-            _ => false,
-        }
-    }
 }

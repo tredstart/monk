@@ -355,123 +355,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    pub(super) fn movement(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
-        if args.len() != 2 {
-            self.error(
-                span,
-                format!("`{name}` takes a value and a destination region"),
-            );
-            for arg in args {
-                self.expr(arg, &Ty::Unknown);
-            }
-            self.set_last_region(self.current_region());
-            return Ty::Unknown;
-        }
-        let destination = self.check_destination(&args[1]);
-        if let Some(dest) = destination {
-            let action = match name {
-                "clone" => "cloning",
-                "copy" => "copying",
-                _ => "transmuting",
-            };
-            self.arena_allocation(dest, action, span);
-        }
-        let fallback_region = self.current_region();
-        match name {
-            "copy" => {
-                let ty = self.expr(&args[0], &Ty::Unknown);
-                let source_regions = self.last_regions.clone();
-                if self.has_owning(&ty) {
-                    self.error(
-                        span,
-                        format!("`copy` cannot copy owning type {ty}; use `clone`"),
-                    );
-                } else if self.has_nested_handle(&ty, &mut Vec::new()) {
-                    if let Some(dest) = destination {
-                        if source_regions
-                            .iter()
-                            .any(|region| !self.is_ancestor(*region, dest))
-                        {
-                            self.error(
-                                span,
-                                format!(
-                                    "`copy` cannot prove source storage outlives destination region; use `clone`"
-                                ),
-                            );
-                        }
-                    }
-                }
-                self.set_last_region(destination.unwrap_or(fallback_region));
-                ty
-            }
-            "clone" => {
-                let ty = self.expr(&args[0], &Ty::Unknown);
-                if matches!(self.resolved(&ty), Ty::Array(..)) {
-                    self.error(
-                        span,
-                        format!("`clone` is not supported for fixed array type {ty}"),
-                    );
-                }
-                self.set_last_region(destination.unwrap_or(fallback_region));
-                ty
-            }
-            "transmute" => {
-                if let Some(ty) = self.top_level_array_ty(&args[0]) {
-                    self.error(
-                        span,
-                        format!("`transmute` is not supported for fixed array type {ty}"),
-                    );
-                    self.set_last_region(destination.unwrap_or(fallback_region));
-                    return ty;
-                }
-                let ty = self.take_source(&args[0], name);
-                if matches!(self.resolved(&ty), Ty::Array(..)) {
-                    self.error(
-                        span,
-                        format!("`transmute` is not supported for fixed array type {ty}"),
-                    );
-                    self.set_last_region(destination.unwrap_or(fallback_region));
-                    return ty;
-                }
-                let source_regions = self.last_regions.clone();
-                if !self.owns(&ty)
-                    && self.needs_deep_move(&ty)
-                    && destination.map_or(false, |dest| {
-                        source_regions
-                            .iter()
-                            .any(|region| !self.is_ancestor(*region, dest))
-                    })
-                {
-                    self.error(
-                        span,
-                        "`transmute` would move a handle across regions; use `transmute/deep`",
-                    );
-                }
-                self.set_last_region(destination.unwrap_or(fallback_region));
-                ty
-            }
-            _ => {
-                if let Some(ty) = self.top_level_array_ty(&args[0]) {
-                    self.error(
-                        span,
-                        format!("`{name}` is not supported for fixed array type {ty}"),
-                    );
-                    self.set_last_region(destination.unwrap_or(fallback_region));
-                    return ty;
-                }
-                let ty = self.take_source(&args[0], name);
-                if matches!(self.resolved(&ty), Ty::Array(..)) {
-                    self.error(
-                        span,
-                        format!("`{name}` is not supported for fixed array type {ty}"),
-                    );
-                }
-                self.set_last_region(destination.unwrap_or(fallback_region));
-                ty
-            }
-        }
-    }
-
     pub(super) fn top_level_array_ty(&mut self, expr: &Expr) -> Option<Ty> {
         let ExprKind::Name(name) = &expr.kind else {
             return None;
@@ -631,7 +514,7 @@ impl<'a> Checker<'a> {
                 for region in info.places.iter().chain(info.stored.iter()) {
                     Self::push_region(&mut places, *region);
                 }
-                let children = self.escape_children(&args[1]);
+                let children = self.graph_children(&args[1]);
                 if let Some(var) = self.var_mut(&root) {
                     Self::extend_origins(&mut var.children, &children);
                     for region in refs {

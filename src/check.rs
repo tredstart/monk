@@ -13,6 +13,7 @@ mod calls;
 mod collect;
 mod control;
 mod escape;
+mod movement;
 mod mutation;
 mod regions;
 mod storage;
@@ -467,6 +468,7 @@ struct SubregionFrame {
 
 #[derive(Clone, Default)]
 struct CallbackEffects {
+    borrowed: Vec<String>,
     captures: BTreeSet<RegionId>,
     summary: Summary,
 }

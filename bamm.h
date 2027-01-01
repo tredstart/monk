@@ -151,16 +151,19 @@ bamm_handle bamm_clone(bamm_handle src, bamm_arena_id dest);
 // pointing at their original storage.
 bamm_handle bamm_transmute(bamm_handle src, bamm_arena_id dest);
 
-// transmute/deep: move the full owning graph into dest; source dies.
-// Runtime handles plain values; user owning types are lowered.
+// Deep moves use the compiler's type trace. The two-argument entry point
+// is for plain allocations without embedded handles.
+bamm_handle bamm_transmute_graph(bamm_handle root, bamm_arena_id dest, bamm_trace_fn trace);
 bamm_handle bamm_transmute_deep(bamm_handle src, bamm_arena_id dest);
 
 // Clone traversal map: old handle -> new handle. Generated clone helpers use
-// it to break cycles and preserve sharing; handles old_handle=0 are ignored.
-// The free form releases only metadata. The invalidate_sources form first
-// invalidates every still-live old handle, then releases metadata, for
-// transmute/deep.
+// it to break cycles and preserve sharing. Deep moves also use it to
+// rewrite references after allocating new entries. The invalidate_sources
+// form invalidates all old entries and is only safe on exclusively held maps.
 void *bamm_clone_map_new(void);
+// Return zero for a cycle, with out set to the view already being cloned.
+int bamm_clone_view_enter(void *map, void *slot, const bamm_slice *src, bamm_slice *out);
+void bamm_clone_view_leave(void *map);
 bamm_handle bamm_clone_map_get(const void *map, bamm_handle old_handle);
 void bamm_clone_map_put(void *map, bamm_handle old_handle, bamm_handle new_handle);
 void bamm_clone_map_free(void *map);

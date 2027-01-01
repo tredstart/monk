@@ -1016,3 +1016,201 @@ end
     let message = monk::lower(&program, &checked).unwrap_err();
     assert!(message.contains("function handles"), "{message}");
 }
+
+#[test]
+fn deep_transmute_preserves_external_children_and_shared_views() {
+    let source = r#"
+type point =
+  x i32
+end
+type graph =
+  outside point
+  full [..]point
+  first []point
+  tail []point
+end
+type holder =
+  saved graph
+end
+main =
+  region long
+    mut outside := (new point 15)
+    mut h := (new holder)
+    region scratch
+      mut root := (new graph (.outside outside))
+      (append root.full (new point 40))
+      (append root.full (new point 41))
+      (append root.full (new point 42))
+      root.first = root.full[0:1]
+      root.tail = root.full[1:3]
+      h.saved = (transmute/deep root long)
+    end
+    outside.x = 16
+    h.saved.tail[0] = (new point 99)
+    h.saved.first[0].x = 20
+    (println "{} {} {} {}" h.saved.outside.x h.saved.full[0].x h.saved.full[1].x h.saved.tail[1].x)
+  end
+end
+"#;
+    assert_eq!(build_and_run("move-views", source), "16 20 99 42\n");
+}
+
+#[test]
+fn deep_transmute_rewrites_a_cycle_through_owned_storage() {
+    let source = r#"
+type (owning node) =
+  x i32
+  next (option node)
+  children []node
+end
+type holder =
+  saved node
+end
+main =
+  region long
+    mut h := (new holder)
+    region scratch
+      mut n := (new node (.x 1))
+      n.next = (.some n)
+      using n
+        n.children = (new []node [n])
+      end
+      h.saved = (transmute/deep n long)
+    end
+    h.saved.children[0].x = 72
+    match h.saved.next
+    .some again
+      (println "{} {}" h.saved.x again.x)
+    .none
+      (println "missing")
+    end
+  end
+end
+"#;
+    assert_eq!(build_and_run("move-cycle", source), "72 72\n");
+}
+
+#[test]
+fn moves_trace_table_values_and_active_union_payloads() {
+    let source = r#"
+type point =
+  x i32
+end
+union item =
+  number i64
+  value point
+end
+type graph =
+  rows (table i32 item)
+  choice item
+end
+type holder =
+  saved graph
+end
+main =
+  region long
+    mut h := (new holder)
+    region short
+      mut g := (new graph (.choice (.value (new point 22))))
+      g.rows[1] = (.value (new point 31))
+      g.rows[2] = (.number 100)
+      h.saved = (transmute/deep g long)
+    end
+    match h.saved.choice
+    .number n
+      (println "wrong")
+    .value p
+      (println "{}" p.x)
+    end
+    match h.saved.rows[1]
+    .some row
+      match row
+      .number n
+        (println "wrong")
+      .value p
+        (println "{}" p.x)
+      end
+    .none
+      (println "missing")
+    end
+  end
+end
+"#;
+    assert_eq!(build_and_run("move-table", source), "22\n31\n");
+    assert_eq!(build_and_run("clone-table", &source.replace("transmute/deep", "clone")), "22\n31\n");
+}
+
+#[test]
+fn clone_reconnects_a_cycle_back_to_its_root_slice() {
+    let source = r#"
+type node =
+  x i32
+  next []node
+end
+main =
+  mut values := (new []node 1)
+  values[0].x = 10
+  values[0].next = values
+  region target
+    mut cloned := (clone values target)
+    cloned[0].next[0] = (new node (.x 20))
+    (println "{} {}" cloned[0].x values[0].x)
+  end
+end
+"#;
+    assert_eq!(build_and_run("clone-cycle-slice", source), "20 10\n");
+}
+
+#[test]
+fn deep_transmute_preserves_an_enclosing_stack_child() {
+    let source = r#"
+type point =
+  x i32
+end
+type pair =
+  left point
+  right point
+end
+main =
+  mut outer := (point 7)
+  region destination
+    p := (pair outer (point 2))
+    moved := (transmute/deep p destination)
+    outer.x = 8
+    (println "{} {}" moved.left.x moved.right.x)
+  end
+end
+"#;
+    assert_eq!(build_and_run("move-stack", source), "8 2\n");
+}
+
+#[test]
+fn shallow_movement_retains_an_older_child_after_the_source_closes() {
+    let source = r#"
+type point =
+  x i32
+end
+type pair =
+  left point
+  right point
+end
+type holder =
+  saved pair
+end
+main =
+  region long
+    mut h := (new holder)
+    mut old := (new point 15)
+    region short
+      p := (new pair old old)
+      h.saved = (OP p long)
+    end
+    old.x = 16
+    (println "{} {}" h.saved.left.x h.saved.right.x)
+  end
+end
+"#;
+    for form in ["copy", "transmute"] {
+        assert_eq!(build_and_run(form, &source.replace("OP", form)), "16 16\n");
+    }
+}

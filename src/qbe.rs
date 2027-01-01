@@ -543,7 +543,7 @@ enum Work {
     Closure(ClosureWork),
     CloneHandle { ty: Ty, symbol: String },
     CloneSlice { ty: Ty, symbol: String },
-    Trace { ty: Ty, symbol: String },
+    Trace { ty: Ty, symbol: String, moving: bool },
 }
 
 // An unused initializer may still call code or trap. Only discard values
@@ -778,8 +778,8 @@ impl<'a> Lowerer<'a> {
                     let out = self.emit_closure(work)?;
                     self.outputs.push(out);
                 }
-                Work::Trace { ty, symbol } => {
-                    let out = self.emit_trace(&ty, &symbol)?;
+                Work::Trace { ty, symbol, moving } => {
+                    let out = self.emit_trace(&ty, &symbol, moving)?;
                     self.outputs.push(out);
                 }
                 Work::CloneHandle { ty, symbol } => {

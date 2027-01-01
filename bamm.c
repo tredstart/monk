@@ -1692,7 +1692,17 @@ typedef struct bamm_clone_entry {
     bamm_handle new_handle;
 } bamm_clone_entry;
 
+// Source and destination descriptors live in generated clone frames.
+// Only a back edge to an active view should share the cloned backing.
+typedef struct clone_view {
+    const bamm_slice *source, *result;
+    struct clone_view *parent;
+} clone_view;
+
+_Static_assert(sizeof(clone_view) == 24, "update QBE clone view frame size");
+
 typedef struct bamm_clone_map {
+    clone_view *views;
     bamm_clone_entry *entries;
     size_t cap;
     size_t len;
@@ -1709,6 +1719,26 @@ static size_t clone_map_hash(bamm_handle h) {
 
 static int handle_same(bamm_handle a, bamm_handle b) {
     return a.entry == b.entry && a.serial == b.serial;
+}
+
+int bamm_clone_view_enter(void *ptr, void *slot, const bamm_slice *src, bamm_slice *out) {
+    bamm_clone_map *map = ptr;
+    for (clone_view *v = map->views; v; v = v->parent) {
+        if (handle_same(src->storage, v->source->storage) &&
+            src->offset == v->source->offset && src->len == v->source->len) {
+            *out = *v->result;
+            return 0;
+        }
+    }
+    clone_view *view = slot;
+    *view = (clone_view){src, out, map->views};
+    map->views = view;
+    return 1;
+}
+
+void bamm_clone_view_leave(void *ptr) {
+    bamm_clone_map *map = ptr;
+    map->views = map->views->parent;
 }
 
 static size_t clone_map_slot(const bamm_clone_entry *entries, size_t cap,
@@ -1806,19 +1836,82 @@ typedef struct {
 } trace_job;
 
 typedef struct {
-    bamm_context *checkpoint;
     trace_job *jobs;
     size_t count, capacity;
     trace_job local[16];
+} trace_queue;
+
+static void trace_push(trace_queue *q, bamm_handle_entry *e, bamm_trace_fn trace) {
+    if (!q->jobs) {
+        q->jobs = q->local;
+        q->capacity = sizeof q->local / sizeof q->local[0];
+    }
+    if (q->count == q->capacity) {
+        size_t bytes = checked_mul(q->capacity, sizeof(trace_job));
+        trace_job *jobs = sys_alloc(checked_mul(bytes, 2));
+        memcpy(jobs, q->jobs, bytes);
+        if (q->jobs != q->local) sys_free(q->jobs, bytes);
+        q->jobs = jobs;
+        q->capacity *= 2;
+    }
+    q->jobs[q->count++] = (trace_job){e, trace};
+}
+
+static void trace_free(trace_queue *q) {
+    if (q->jobs && q->jobs != q->local)
+        sys_free(q->jobs, q->capacity * sizeof(trace_job));
+}
+
+typedef struct {
+    bamm_context *checkpoint; // Non-null for escape.
+    trace_queue work;
+    // Deep transmutation discovers the entire graph before moving bytes.
+    bamm_handle_entry *source;
+    bamm_clone_map *map;
+    trace_queue pending;
+    int rewrite;
 } trace_state;
+
+static int same_move_region(const bamm_handle_entry *root, const bamm_handle_entry *e) {
+    if (entry_is_local(root))
+        return root->kind == e->kind && root->cleanup == e->cleanup;
+    return root->scope == e->scope;
+}
+
+static void visit_move_child(trace_state *state, const void *slot,
+                             bamm_handle h, bamm_trace_fn trace) {
+    bamm_handle mapped = bamm_clone_map_get(state->map, h);
+    if (state->rewrite) {
+        // Only destination objects and retained owned storage are visited
+        // during this pass. A slice's offset and length stay untouched.
+        if (!handle_none(mapped)) memcpy((void *)slot, &mapped, sizeof mapped);
+        return;
+    }
+    if (!handle_none(mapped)) return;
+    bamm_handle_entry *e = entry_required(h, "transmute/deep");
+    if (!same_move_region(state->source, e)) {
+        if (!e->region || e->region->kind != BAMM_ARENA_STORAGE) return;
+        // A field may refer to a backing before we see its owner.
+        if (handle_none(bamm_clone_map_get(state->map, e->region->owner))) {
+            trace_push(&state->pending, e, trace);
+            return;
+        }
+    }
+    bamm_clone_map_put(state->map, h, h);
+    trace_push(&state->work, e, trace);
+}
 
 void bamm_trace_child(void *ctx, const void *slot, bamm_trace_fn trace) {
     trace_state *state = ctx;
     bamm_context *top = state->checkpoint;
     bamm_handle h;
     memcpy(&h, slot, sizeof h);
-    // Missing option payloads and unused slice capacity are zeroed.
-    if (handle_none(h) || h.serial <= top->ckpt_serial) return;
+    if (handle_none(h)) return;
+    if (!top) {
+        visit_move_child(state, slot, h, trace);
+        return;
+    }
+    if (h.serial <= top->ckpt_serial) return;
     bamm_handle_entry *e = entry_required(h, "escape/deep");
     if (e->trace_gen == top->scope->active_gen) return;
 
@@ -1828,29 +1921,60 @@ void bamm_trace_child(void *ctx, const void *slot, bamm_trace_fn trace) {
     while (scope && scope != top->scope) scope = scope->parent;
     if (!scope) return;
     e->trace_gen = top->scope->active_gen;
-    if (!trace) return;
-    if (state->count == state->capacity) {
-        size_t bytes = checked_mul(state->capacity, sizeof(trace_job));
-        trace_job *jobs = sys_alloc(checked_mul(bytes, 2));
-        memcpy(jobs, state->jobs, bytes);
-        if (state->jobs != state->local) sys_free(state->jobs, bytes);
-        state->jobs = jobs;
-        state->capacity *= 2;
-    }
-    state->jobs[state->count++] = (trace_job){e, trace};
+    if (trace) trace_push(&state->work, e, trace);
 }
 
 static void trace_reachable(bamm_context *top, bamm_handle root, bamm_trace_fn trace) {
     trace_state state = {.checkpoint = top};
-    state.jobs = state.local;
-    state.capacity = sizeof state.local / sizeof state.local[0];
     bamm_trace_child(&state, &root, trace);
-    while (state.count) {
-        trace_job job = state.jobs[--state.count];
+    while (state.work.count) {
+        trace_job job = state.work.jobs[--state.work.count];
         job.trace(&state, job.entry->base, job.entry->size);
     }
-    if (state.jobs != state.local)
-        sys_free(state.jobs, state.capacity * sizeof(trace_job));
+    trace_free(&state.work);
+}
+
+bamm_handle bamm_transmute_graph(bamm_handle root, bamm_arena_id dest, bamm_trace_fn trace) {
+    require_init();
+    if (handle_none(root)) return root;
+    (void)movement_dest(root, dest, "transmute/deep");
+    trace_state state = {.source = root.entry, .map = bamm_clone_map_new()};
+    bamm_trace_child(&state, &root, trace);
+    size_t next = 0;
+    do {
+        while (next < state.work.count) {
+            trace_job job = state.work.jobs[next++];
+            if (job.trace) job.trace(&state, job.entry->base, job.entry->size);
+        }
+        size_t pending = state.pending.count;
+        state.pending.count = 0;
+        for (size_t i = 0; i < pending; i++) {
+            trace_job job = state.pending.jobs[i];
+            bamm_handle h = handle_make(job.entry);
+            bamm_trace_child(&state, &h, job.trace);
+        }
+    } while (next < state.work.count);
+    trace_free(&state.pending);
+
+    // Allocate before rewriting. Destination growth can relocate a whole
+    // arena, so retain entries across moves, never pointers into their bytes.
+    for (size_t i = 0; i < state.work.count; ++i) {
+        trace_job *job = &state.work.jobs[i];
+        if (!same_move_region(state.source, job->entry)) continue;
+        bamm_handle old = handle_make(job->entry);
+        bamm_handle moved = bamm_transmute(old, dest);
+        bamm_clone_map_put(state.map, old, moved);
+        job->entry = moved.entry;
+    }
+    state.rewrite = 1;
+    for (size_t i = 0; i < state.work.count; ++i) {
+        trace_job job = state.work.jobs[i];
+        if (job.trace) job.trace(&state, job.entry->base, job.entry->size);
+    }
+    bamm_handle out = bamm_clone_map_get(state.map, root);
+    trace_free(&state.work);
+    bamm_clone_map_free(state.map);
+    return out;
 }
 
 // The storage tree stays in place. Only checkpoint-local garbage loses

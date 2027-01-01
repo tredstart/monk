@@ -2600,7 +2600,7 @@ end
 --@ node
 bad =
     subregion scratch
-        n := (new node .none)
+        n := (new node (.some (new node .none)))
         (transmute n main)
     end
 end
@@ -4863,4 +4863,303 @@ end
 "#;
     assert_err(source, "does not outlive");
     assert_ok(&source.replace("(point 7)", "(new point 7)"));
+}
+
+const MOVE_TYPES: &str = r#"
+type point =
+  x i32
+end
+type pair =
+  a point
+  b point
+end
+type (owning packet) =
+  p point
+end
+"#;
+
+#[test]
+fn shallow_movement_checks_the_children_instead_of_the_header() {
+    for form in ["copy", "transmute"] {
+        let source = format!(r#"{MOVE_TYPES}
+main =
+  region long
+    older := (new point 1)
+    region short
+      p := (new pair older older)
+      result := ({form} p long)
+    end
+  end
+end
+"#);
+        assert_ok(&source);
+        for fields in ["older (new point 2)", "older", ""] {
+            assert_err(&source.replace("older older", fields), "outlives destination");
+        }
+    }
+}
+
+#[test]
+fn shallow_transmute_distinguishes_owned_storage_and_unrelated_children() {
+    let source = format!(r#"{MOVE_TYPES}
+main =
+  region long
+    region short
+      p := (new packet)
+      result := (transmute p long)
+    end
+  end
+end
+"#);
+    assert_ok(&source);
+    assert_err(&source.replace("(new packet)", "(new packet (new point 5))"), "outlives destination");
+}
+
+#[test]
+fn deep_transmute_requires_exclusive_access_to_moved_children() {
+    for (setup, alias) in [
+        ("p := (new pair)", "q := p.a"),
+        ("child := (new point 1)\n      p := (new pair child child)", ""),
+        ("p := (new pair)", "q := (new pair p.a p.b)"),
+        ("p := (new pair)", "q := (copy p short)"),
+    ] {
+        let source = format!(r#"{MOVE_TYPES}
+main =
+  region long
+    region short
+      {setup}
+      {alias}
+      result := (transmute/deep p long)
+    end
+  end
+end
+"#);
+        assert_err(&source, "aliased");
+    }
+}
+
+#[test]
+fn deep_transmute_checks_unmoved_children_and_accepts_internal_cycles() {
+    let source = format!(r#"{MOVE_TYPES}
+main =
+  region long
+    region middle
+      outer := (new point 1)
+      region short
+        p := (new pair outer outer)
+        result := (transmute/deep p long)
+      end
+    end
+  end
+end
+"#);
+    assert_err(&source, "outlives destination");
+    assert_ok(&source.replace("p long", "p middle"));
+    let cycle = r#"
+type node =
+  next (option node)
+end
+main =
+  region short
+    mut p := (new node)
+    p.next = (.some p)
+    moved := (transmute/deep p main)
+  end
+end
+"#;
+    assert_ok(cycle);
+    assert_err(&cycle.replace("moved :=", "alias := p\n    moved :="), "aliased");
+}
+
+#[test]
+fn move_checks_follow_consumed_arguments_through_calls() {
+    let source = format!(r#"{MOVE_TYPES}
+--@ pair pair
+move-pair (consume p) =
+  (transmute/deep p main)
+end
+--@ pair pair
+forward (consume x) =
+  (move-pair x)
+end
+main =
+  region short
+    p := (new pair)
+    saved := (forward p)
+  end
+end
+"#);
+    assert_ok(&source);
+    assert_err(&source.replace("saved :=", "alias := p.a\n    saved :="), "aliased");
+    assert_err(&source.replace("transmute/deep", "transmute"), "outlives destination");
+}
+
+#[test]
+fn shallow_and_deep_results_record_the_destination_region() {
+    let source = format!(r#"{MOVE_TYPES}
+--@ point
+make =
+  p := (new point 0)
+  (OP p main)
+end
+main =
+  p := (make)
+end
+"#);
+    for form in ["copy", "clone", "transmute", "transmute/deep"] {
+        let program = parse(&source.replace("OP", form)).unwrap();
+        let checked = monk::check_typed(&program).unwrap();
+        let summary = &checked.values["make"].sig.as_ref().unwrap().summary;
+        assert!(summary.returns.contains(&monk::summary::Origin::Main));
+    }
+}
+
+#[test]
+fn deep_transmute_rejects_borrowed_children_hidden_by_calls_and_views() {
+    let source = format!(r#"{MOVE_TYPES}
+--@ point pair
+wrap p =
+  (new pair p p)
+end
+main =
+  region scratch
+    child := (new point 0)
+    root := (wrap child)
+    moved := (transmute/deep root main)
+    (println "{{}}" child.x)
+  end
+end
+"#);
+    assert_err(&source, "aliased");
+    assert_err(r#"
+main =
+  region scratch
+    bytes := (new []u8 "hello")
+    view := (copy bytes scratch)
+    moved := (transmute/deep bytes main)
+    (println view)
+  end
+end
+"#, "aliased");
+}
+
+#[test]
+fn shallow_movement_rejects_a_short_lived_child_inside_an_owner() {
+    let source = format!(r#"{MOVE_TYPES}
+--@ packet packet
+forward (consume x) =
+  (transmute x main)
+end
+main =
+  region scratch
+    child := (new point 5)
+    p := (new packet child)
+    moved := (forward p)
+  end
+end
+"#);
+    assert_err(&source, "outlives destination");
+}
+
+#[test]
+fn deep_move_cannot_break_an_alias_left_by_a_shallow_move() {
+    let source = format!(r#"{MOVE_TYPES}
+main =
+  region scratch
+    root := (new pair)
+    saved := root.a
+    other := (transmute root scratch)
+    moved := (transmute/deep other main)
+    (println "{{}}" saved.x)
+  end
+end
+"#);
+    assert_err(&source, "aliased");
+}
+
+#[test]
+fn deep_move_cannot_break_a_closures_reference_to_a_cycle() {
+    assert_err(r#"
+type node =
+  x i32
+  next (option node)
+end
+main =
+  region scratch
+    mut p := (new node)
+    p.next = (.some p)
+    read := (fn = p.x end)
+    moved := (transmute/deep p main)
+    (println "{}" (read))
+  end
+end
+"#, "aliased");
+}
+
+#[test]
+fn deep_move_checks_external_references_when_the_caller_arena_may_be_main() {
+    let source = format!(r#"{MOVE_TYPES}
+main =
+  child := (clone (point 7) main)
+  p := (new pair child child)
+  region destination
+    result := (transmute/deep p destination)
+    (println "{{}}" child.x)
+  end
+end
+"#);
+    assert_err(&source, "aliased");
+}
+
+#[test]
+fn deep_move_into_a_callees_private_region_checks_caller_aliases() {
+    let source = format!(r#"{MOVE_TYPES}
+--@ pair void
+discard (consume p) =
+  region temp
+    moved := (transmute/deep p temp)
+  end
+end
+main =
+  p := (new pair)
+  alias := p.a
+  (discard p)
+  (println "{{}}" alias.x)
+end
+"#);
+    assert_err(&source, "aliased");
+}
+
+#[test]
+fn deep_move_allows_a_live_alias_to_a_retained_outer_child() {
+    let source = format!(r#"{MOVE_TYPES}
+main =
+  region long
+    older := (new point 7)
+    region short
+      p := (new pair older (new point 5))
+      alias := p.a
+      saved := (transmute/deep p long)
+      (println "{{}} {{}}" alias.x saved.b.x)
+    end
+  end
+end
+"#);
+    assert_ok(&source);
+}
+
+#[test]
+fn a_shallow_slice_copy_keeps_the_backing_aliased() {
+    for name in ["bytes", "view"] {
+        let source = format!(r#"
+main =
+  region scratch
+    bytes := (new []u8 "hello")
+    view := (copy bytes scratch)
+    moved := (transmute {name} main)
+  end
+end
+"#);
+        assert_err(&source, "aliased");
+    }
 }

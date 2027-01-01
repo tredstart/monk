@@ -19,35 +19,6 @@ impl<'a> Checker<'a> {
             .then_some(arg)
     }
 
-    // Keep the names behind constructor arguments so later mutations of a
-    // child are visible when checking the graph at the checkpoint.
-    pub(super) fn escape_children(&self, expr: &Expr) -> Vec<String> {
-        let mut children = Vec::new();
-        if self.subregions.is_empty() {
-            return children;
-        }
-        let mut work = vec![expr];
-        while let Some(value) = work.pop() {
-            if let Some(info) = self.value_regions.get(&value.span) {
-                Self::extend_origins(&mut children, &info.sources);
-            }
-            match &value.kind {
-                ExprKind::Call { callee, args } => {
-                    if let ExprKind::Name(name) = &callee.kind {
-                        if name == "new" || self.types.contains_key(name) {
-                            work.extend(args);
-                        }
-                    }
-                }
-                ExprKind::List(values) => work.extend(values),
-                ExprKind::NamedFields(fields) => work.extend(fields.iter().map(|(_, v)| v)),
-                ExprKind::Variant { payload, .. } => work.extend(payload),
-                _ => {}
-            }
-        }
-        children
-    }
-
     fn short_escape_child(&self, root: &Var, frame: &SubregionFrame) -> Option<RegionId> {
         let mut work = vec![root];
         let mut seen = HashSet::new();
@@ -81,7 +52,7 @@ impl<'a> Checker<'a> {
 
     // These are the fields stored in the allocation itself. Even a product
     // of scalars is a handle when it appears as a field or slice element.
-    fn escape_fields(&self, ty: &Ty) -> Vec<Ty> {
+    pub(super) fn handle_fields(&self, ty: &Ty) -> Vec<Ty> {
         match self.resolved(ty) {
             Ty::Array(_, item) | Ty::Growable(item) | Ty::Slice(item) | Ty::Option(item) => {
                 vec![*item]
@@ -117,7 +88,7 @@ impl<'a> Checker<'a> {
             return true;
         }
         seen.push(ty.clone());
-        self.escape_fields(&ty)
+        self.handle_fields(&ty)
             .iter()
             .all(|field| self.traceable(field, seen))
     }
@@ -163,7 +134,7 @@ impl<'a> Checker<'a> {
             );
         } else if !deep
             && self
-                .escape_fields(&ty)
+                .handle_fields(&ty)
                 .iter()
                 .any(|field| !self.is_inline_scalar_ty(field))
         {

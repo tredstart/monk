@@ -398,6 +398,7 @@ impl<'a> Checker<'a> {
         let (origins, origin_exact) = self.value_origins(value);
         let summary_origins = self.summary_origins_of(value, Some(&ty));
         let self_ref = self.expr_self_ref(value);
+        let unique = creator && !self_ref && !self.copied_view(value, &ty);
         let callee_alloc = self.callee_alloc_expr(value, &ty);
         let (ty, generalized) = if mutable {
             (ty, Vec::new())
@@ -419,7 +420,7 @@ impl<'a> Checker<'a> {
             creator,
             alive: true,
             dead: false,
-            unique: creator && !self_ref,
+            unique,
             home,
             regions,
             storage,
@@ -428,7 +429,7 @@ impl<'a> Checker<'a> {
             stored,
             field_places,
             field_sources: HashMap::new(),
-            children: self.escape_children(value),
+            children: self.graph_children(value),
             elem_places,
             sources,
             handle_param: false,
@@ -590,7 +591,7 @@ impl<'a> Checker<'a> {
                 self.mark_aliased(value, &value_ty);
                 let regions = self.last_regions.clone();
                 let source = self.escape_alias(value).unwrap_or(value);
-                let creator = creates_value(source);
+                let creator = creates_value(source) && !self.copied_view(value, &value_ty);
                 self.typed_handle_value(value, &ty);
                 self.refine(target, &value_ty);
                 let primary_region = regions.first().copied().unwrap_or_else(|| self.current_region());
@@ -676,7 +677,7 @@ impl<'a> Checker<'a> {
                 };
                 let value_deps = self.value_regions.get(&value.span).cloned();
                 let value_self_ref = self.expr_self_ref(value);
-                let children = self.escape_children(value);
+                let children = self.graph_children(value);
                 if matches!(target.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) {
                     if let Some(root) = lvalue_root(target) {
                         if expr_references_name(value, &root) {
@@ -867,6 +868,7 @@ impl<'a> Checker<'a> {
         for frame in &mut self.closure_frames {
             if scope < frame.base {
                 frame.captured = true;
+                Self::push_origin(&mut frame.effects.borrowed, name);
                 captured = true;
             }
         }

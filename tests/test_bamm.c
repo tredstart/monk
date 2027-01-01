@@ -438,6 +438,13 @@ static void test_deep_escape_worklist(void) {
     (void)bamm_alloc(sizeof link, 8);
     for (size_t i = 0; i < DEPTH; ++i) bamm_handle_read(link, 0, &link, sizeof link);
     CHECK(same_handle(link, root));
+    bamm_arena_id target = bamm_arena_open("worklist-destination");
+    bamm_handle moved = bamm_transmute_graph(root, target, trace_links);
+    CHECK(!bamm_handle_is_alive(root));
+    bamm_handle_read(moved, (WIDTH - 1) * sizeof link, &link, sizeof link);
+    for (size_t i = 0; i < DEPTH; ++i) bamm_handle_read(link, 0, &link, sizeof link);
+    CHECK(same_handle(link, moved));
+    bamm_arena_close(target);
     bamm_arena_close(arena);
     check_clean("escape_worklist");
 }
@@ -947,6 +954,56 @@ static void test_movement(void) {
     check_clean("movement");
 }
 
+static void test_transmute_graph(void) {
+    bamm_arena_id dest = bamm_arena_open("dest");
+    bamm_handle older = bamm_alloc(3, 1); // Must never be traced as links.
+    bamm_arena_id src = bamm_arena_open("source");
+    bamm_handle root = bamm_alloc(5 * sizeof(bamm_handle), 32);
+    bamm_handle owner = bamm_alloc_owner(sizeof(bamm_handle), 8);
+    bamm_arena_id storage = bamm_owner_storage(owner);
+    bamm_handle held = bamm_alloc_in(storage, sizeof(bamm_handle), 8);
+    bamm_handle child = bamm_alloc(sizeof(bamm_handle), 64);
+    bamm_handle unrelated = bamm_alloc(7, 1);
+    // Encounter owned storage before the owner. Its only link leads to a
+    // cycle through a child, which must acquire a new destination entry.
+    bamm_handle links[] = {held, owner, older, owner, BAMM_HANDLE_NONE};
+    bamm_handle_write(root, 0, links, sizeof links);
+    bamm_handle_write(held, 0, &child, sizeof child);
+    bamm_handle_write(child, 0, &root, sizeof root);
+
+    bamm_handle moved = bamm_transmute_graph(root, dest, trace_links);
+    CHECK(!bamm_handle_is_alive(root) && !bamm_handle_is_alive(owner));
+    CHECK(!bamm_handle_is_alive(child) && bamm_handle_is_alive(unrelated));
+    CHECK(bamm_handle_is_alive(older) && bamm_handle_is_alive(held));
+    CHECK(moved.entry != root.entry && moved.serial != root.serial);
+    bamm_arena_close(src);
+    bamm_handle_read(moved, 0, links, sizeof links);
+    CHECK(same_handle(links[0], held) && same_handle(links[2], older));
+    CHECK(same_handle(links[1], links[3]) && is_none(links[4]));
+    CHECK(bamm_owner_storage(links[1]) == storage);
+    bamm_handle new_child, back;
+    bamm_handle_read(held, 0, &new_child, sizeof new_child);
+    CHECK(new_child.entry != child.entry && bamm_handle_region(new_child) == dest);
+    CHECK((uintptr_t)bamm_handle_at(new_child, 0, 0) % 64 == 0);
+    bamm_handle_read(new_child, 0, &back, sizeof back);
+    CHECK(same_handle(back, moved));
+    CHECK(is_none(bamm_transmute_graph(BAMM_HANDLE_NONE, dest, trace_links)));
+
+    // A subregion and its parent share an arena but have distinct scopes.
+    bamm_subarena_open("sub");
+    bamm_handle sub = bamm_alloc(sizeof(bamm_handle), 8);
+    bamm_handle_write(sub, 0, &older, sizeof older);
+    bamm_arena_id temporary = bamm_arena_open("temporary");
+    bamm_handle out = bamm_transmute_graph(sub, temporary, trace_links);
+    bamm_handle_read(out, 0, &back, sizeof back);
+    CHECK(same_handle(back, older) && bamm_handle_is_alive(older));
+    bamm_arena_close(temporary);
+    bamm_subarena_close(dest);
+    CHECK(bamm_handle_is_alive(older));
+    bamm_arena_close(dest);
+    check_clean("transmute_graph");
+}
+
 static void test_clone_map(void) {
     void *map = bamm_clone_map_new();
     CHECK(is_none(bamm_clone_map_get(map, BAMM_HANDLE_NONE)));
@@ -1438,6 +1495,7 @@ int main(int argc, char **argv) {
     test_scope_generations();
     test_owning_storage();
     test_movement();
+    test_transmute_graph();
     test_clone_map();
     test_slices_and_bytes();
     test_slice_append();

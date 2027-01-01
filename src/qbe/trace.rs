@@ -1,26 +1,32 @@
 use super::*;
 
 impl<'a> Lowerer<'a> {
-    pub(super) fn ensure_trace(&mut self, ty: &Ty) -> String {
+    pub(super) fn ensure_trace(&mut self, ty: &Ty, moving: bool) -> String {
         // An unboxed option uses the payload's entry, or a null handle.
         if self.is_unboxed_option(ty) {
             let Ty::Option(item) = ty else { unreachable!() };
-            return self.ensure_trace(item);
+            return self.ensure_trace(item, moving);
         }
         let key = type_key(ty);
-        let symbol = format!("$monk_trace_{}_{:016x}", escape_ident(&key), fnv1a(&key));
+        let operation = if moving { "move" } else { "escape" };
+        let symbol = format!(
+            "$monk_trace_{operation}_{}_{:016x}",
+            escape_ident(&key),
+            fnv1a(&key)
+        );
         self.enqueue_work(Work::Trace {
             ty: ty.clone(),
             symbol: symbol.clone(),
+            moving,
         });
         symbol
     }
 
-    fn trace_slot(&mut self, b: &mut Builder, base: &str, offset: u64, ty: &Ty) {
+    fn trace_slot(&mut self, b: &mut Builder, base: &str, offset: u64, ty: &Ty, moving: bool) {
         if !self.needs_backing(ty) {
             return;
         }
-        let trace = self.ensure_trace(ty);
+        let trace = self.ensure_trace(ty, moving);
         let slot = if offset == 0 {
             base.to_string()
         } else {
@@ -35,11 +41,20 @@ impl<'a> Lowerer<'a> {
         ));
     }
 
-    pub(super) fn emit_trace(&mut self, ty: &Ty, symbol: &str) -> Result<Output, String> {
+    pub(super) fn emit_trace(
+        &mut self,
+        ty: &Ty,
+        symbol: &str,
+        moving: bool,
+    ) -> Result<Output, String> {
         let mut b = Builder::new();
         // Type parameters can hide an unsupported payload until specialization.
-        let unsupported = "escape/deep does not support closures, function handles or tables";
-        if self.table_args(ty).is_some() {
+        let unsupported = if moving {
+            "transmute/deep does not support closures or function handles"
+        } else {
+            "escape/deep does not support closures, function handles or tables"
+        };
+        if !moving && self.table_args(ty).is_some() {
             return Err(unsupported.into());
         }
         if let Ty::Array(_, item) | Ty::Slice(item) | Ty::Growable(item) = ty {
@@ -60,7 +75,7 @@ impl<'a> Lowerer<'a> {
                 b.branch("%more", &body, &done);
                 b.start_label(&body);
                 b.emit("%item =l add %bytes, %off");
-                self.trace_slot(&mut b, "%item", 0, item);
+                self.trace_slot(&mut b, "%item", 0, item, moving);
                 b.emit(format!("%next =l add %off, {stride}"));
                 b.jump(&test);
                 b.start_label(&done);
@@ -79,7 +94,7 @@ impl<'a> Lowerer<'a> {
                 return Err(unsupported.into());
             }
             for (_, offset, field) in &info.fields {
-                self.trace_slot(&mut b, "%bytes", *offset, field);
+                self.trace_slot(&mut b, "%bytes", *offset, field, moving);
             }
             if info
                 .variants
@@ -100,7 +115,7 @@ impl<'a> Lowerer<'a> {
                     b.emit(format!("{active} =w ceqw %tag, {index}"));
                     b.branch(&active, &hit, &next);
                     b.start_label(&hit);
-                    self.trace_slot(&mut b, "%bytes", info.payload_offset, payload);
+                    self.trace_slot(&mut b, "%bytes", info.payload_offset, payload, moving);
                     b.jump(&done);
                     b.start_label(&next);
                 }

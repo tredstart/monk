@@ -71,13 +71,15 @@ one module per commit, into `src/check/` using line-range cuts.
   `scan_expr_regions`, `region_expr`, `subregion_expr`, `using_expr`,
   `require_region`, `closure_expr`, `check_error_propagation`,
   `check_error_region`, `region_outlives_fn`, `owns`, `has_owning`,
-  `has_owning_seen`, `has_handle`, `has_nested_handle`.
-- `src/check/values.rs` — special forms, casts, constructors, `new`, movement,
+  `has_owning_seen`, `has_handle`.
+- `src/check/values.rs` — special forms, casts, constructors, `new`,
   append/map: `special_form`, `cast_expr`, `product_fields`,
   `check_initializer_value`, `new_expr`, `check_initializer_arg_unknown`,
-  `movement`, `top_level_array_ty`, `append_expr`, `map_expr`.
+  `top_level_array_ty`, `append_expr`, `map_expr`.
+- `src/check/movement.rs` — movement forms, child lifetimes, graph alias
+  checks and movement effects at call sites.
 - `src/check/mutation.rs` — destinations, moves, invalidation:
-  `check_destination`, `handle_storage_ty`, `needs_deep_move`, `take_source`,
+  `check_destination`, `take_source`,
   `var_points_into_storage`, `var_stores_into_storage`, `invalidate_storage`,
   `invalidate_source`, `invalidate_expr`.
 - `src/check/escape.rs` — flatness, traceability, child lifetimes, escape
@@ -166,9 +168,32 @@ Unrelated pre-existing working-tree edits in `bamm.c`, `proposals.md`, and
   UBSan. Sanitizer runs used `free_fill_byte=165:max_free_fill_size=1048576`.
   `git diff --check` passed.
 
+## Task 5 (done)
+
+- Committed Tasks 3 and 4 as `852835f`.
+- The checker validates child lifetimes for shallow copies and moves,
+  including implicit defaults and tied storage. A shallow slice copy keeps
+  the backing shared. Function summaries carry movement checks through
+  consuming wrappers, including moves to callee-private regions.
+- Deep moves reject possible outside references, including named children,
+  captured aliases, views and shallow copies. This check is conservative.
+  A live binding can block a move even if its last use has passed.
+- `bamm_transmute_graph` uses generated traces to discover entries in the
+  source scope. It transfers owned storage, moves source entries and then
+  rewrites handles through an old-to-new map. Outer children and slice
+  offsets survive. Stack cleanup slots distinguish enclosing blocks.
+- Deep moves trace tables and active payloads. Function handles and
+  closures inside a deep move remain unsupported by trace generation.
+  Clone tracks active slice views to reconnect cycles while keeping
+  separate sibling views independent.
+- Full `cargo test` passed (289 passed, one ignored). The separate
+  10,000-program checker fuzzer accepted 7,894 with no counterexamples.
+  `make -B CC=clang test test-sanitize` passed, including a 20,000-entry
+  cyclic graph. The profiling runtime and all 29 handle tests passed
+  under Clang ASan and UBSan with 0xA5 free fill. `git diff --check` passed.
+
 ## Remaining tasks
 
-- Task 5: other move operations (`copy`, `clone`, `transmute`, `transmute/deep`).
 - Task 6: O(1) subregion close / scope tokens.
 - Task 7: whole-language fuzzer (`tests/fuzz_run.rs`, `MONK_POISON=1`) and tests
   for tasks 3-6.

@@ -17,48 +17,6 @@ impl<'a> Checker<'a> {
         None
     }
 
-    pub(super) fn handle_storage_ty(&self, ty: &Ty) -> bool {
-        match self.resolved(ty) {
-            Ty::Slice(_) | Ty::Growable(_) | Ty::Array(..) | Ty::Option(_) | Ty::Result(..) => {
-                true
-            }
-            Ty::Named(name, _) => self.types.get(&name).map_or(false, |def| {
-                def.owning || matches!(def.shape, TypeShape::Product(_) | TypeShape::Union(_))
-            }),
-            _ => false,
-        }
-    }
-
-    pub(super) fn needs_deep_move(&self, ty: &Ty) -> bool {
-        let ty = self.resolved(ty);
-        match &ty {
-            Ty::Slice(item) | Ty::Growable(item) | Ty::Array(_, item) | Ty::Option(item) => {
-                self.handle_storage_ty(item)
-            }
-            Ty::Result(ok, err) => {
-                self.handle_storage_ty(ok) || self.handle_storage_ty(err)
-            }
-            Ty::Named(name, args) => {
-                let Some(def) = self.types.get(name) else {
-                    return false;
-                };
-                let subst = subst_for(&def.params, args);
-                match &def.shape {
-                    TypeShape::Product(fields) => fields.iter().any(|(_, field)| {
-                        self.handle_storage_ty(&substitute(field, &subst))
-                    }),
-                    TypeShape::Union(variants) => variants.iter().any(|(_, payload)| {
-                        payload.as_ref().map_or(false, |payload| {
-                            self.handle_storage_ty(&substitute(payload, &subst))
-                        })
-                    }),
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
-    }
-
     pub(super) fn take_source(&mut self, expr: &Expr, form: &str) -> Ty {
         let ExprKind::Name(name) = &expr.kind else {
             self.error(expr.span, format!("`{form}` needs a local binding"));
@@ -100,7 +58,7 @@ impl<'a> Checker<'a> {
                 expr.span,
                 format!("`{form}` needs creator rights; `{name}` is not uniquely owned"),
             );
-        } else if !var.unique {
+        } else if !var.unique && !(form == "transmute/deep" && var.self_ref) {
             if var.self_ref {
                 self.error(
                     expr.span,

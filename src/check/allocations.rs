@@ -7,6 +7,14 @@ impl<'a> Checker<'a> {
             && !self.is_unboxed_option(expected)
     }
 
+    pub(super) fn may_share_arena(&self, a: RegionId, b: RegionId) -> bool {
+        a == b || matches!(
+            (self.regions[a].kind, self.regions[b].kind),
+            (RegionKind::Caller, RegionKind::Root | RegionKind::Required)
+                | (RegionKind::Root | RegionKind::Required, RegionKind::Caller)
+        )
+    }
+
     // A subregion freezes its dynamic parent, not every lexical ancestor.
     // The caller's arena may coincide with main or a required named region.
     fn check_allocation(&mut self, regions: &[RegionId], action: &str, span: Span) {
@@ -16,14 +24,7 @@ impl<'a> Checker<'a> {
                 .escape_block
                 .is_some_and(|block| self.is_ancestor(block, self.current_lifetime()));
             !escaped
-                && regions.iter().any(|&dest| {
-                    dest == frame.parent
-                        || matches!(
-                            (self.regions[frame.parent].kind, self.regions[dest].kind),
-                            (RegionKind::Caller, RegionKind::Root | RegionKind::Required)
-                                | (RegionKind::Root | RegionKind::Required, RegionKind::Caller)
-                        )
-                })
+                && regions.iter().any(|&dest| self.may_share_arena(frame.parent, dest))
         }) {
             self.error(
                 span,
