@@ -1004,4 +1004,5 @@ fn fuzz() {
         println!("\n=== {why} [{kinds}] x{count}{text}");
     }
     println!("{} distinct shapes", groups.len());
+    assert_eq!(unsound, 0, "checker accepted unsound programs");
 }

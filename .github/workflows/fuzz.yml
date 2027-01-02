@@ -1,8 +1,12 @@
 name: fuzz
 on:
+  push:
   schedule:
     - cron: "0 2 * * *"
   workflow_dispatch:
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   fuzz:
     runs-on: ubuntu-latest
@@ -17,17 +21,30 @@ jobs:
         run: |
           curl -fsSL https://c9x.me/compile/release/qbe-1.2.tar.xz | tar xJ
           make -C qbe-1.2 && sudo make -C qbe-1.2 install
-      - run: cargo test --release --test fuzz --no-run
+      - run: cargo test --release --test fuzz --test fuzz_run --no-run
       - name: Fuzz
         env:
           FUZZ_RUN: 1
           FUZZ_SEED: ${{ github.run_number }}${{ matrix.seed }}
-          FUZZ_ITERS: 50000
+          FUZZ_ITERS: 200000
           FUZZ_SHARDS: 4
         run: |
           seq 0 3 | xargs -P 4 -I{} sh -c 'FUZZ_SHARD={} cargo test --release --test fuzz -- --ignored --nocapture > fuzz-{}.log 2>&1'
+      - name: Whole-language fuzzer
+        if: ${{ !cancelled() }}
+        env:
+          FUZZ_SEED: ${{ github.run_number }}${{ matrix.seed }}
+          FUZZ_ITERS: 200000
+          FUZZ_SHARDS: 4
+        run: |
+          seq 0 3 | xargs -P 4 -I{} sh -c 'FUZZ_SHARD={} cargo test --release --test fuzz_run -- --nocapture > run-{}.log 2>&1'
+      - name: Show results
+        if: ${{ !cancelled() }}
+        run: |
+          grep -h "^seed" fuzz-*.log run-*.log || true
+          grep -h -A3 -E "panicked|=== FAILURE" fuzz-*.log run-*.log | head -n 150
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: fuzz-logs-${{ matrix.seed }}
-          path: fuzz-*.log
+          path: "*.log"

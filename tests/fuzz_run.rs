@@ -233,7 +233,14 @@ fn whole_language_fuzzer() {
     for (tag, src) in generator::special_cases() {
         report.check_one(&runner, &src, tag, None);
     }
-    for plan in generator::random_plans(seed, iters) {
+    // Every shard runs the curated cases; the random ones are split between shards.
+    let shard = env_number("FUZZ_SHARD", 0) as usize;
+    let shards = env_number("FUZZ_SHARDS", 1).max(1) as usize;
+    for plan in generator::random_plans(seed, iters)
+        .into_iter()
+        .skip(shard)
+        .step_by(shards)
+    {
         let (tag, src) = run_case(&plan);
         report.check_one(&runner, &src, &tag, Some(&plan));
     }
