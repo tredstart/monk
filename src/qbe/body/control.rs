@@ -137,9 +137,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         self.store_result(slot, ty, &body_val)?;
                     }
                 }
+                self.pop_scope_keep(&Val::Void);
                 self.b.jump(&end);
+            } else {
+                self.pop_scope();
             }
-            self.pop_scope();
             self.b.start_label(&next);
         }
         self.storage.bytes = high;

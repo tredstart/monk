@@ -116,7 +116,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         } else {
             None
         };
-        self.result_args(&mut call_args, &info.ret, Some(&symbol))?;
+        let backing = self.result_args(&mut call_args, &info.ret, Some(&symbol))?;
         for region in sig.required_regions.iter() {
             let id = self.region_id(region)?;
             call_args.push(format!("l {id}"));
@@ -126,7 +126,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         call_args.extend(value_args);
         let ret_qty = self.call_ret_qty(&info.ret);
         let result = self.emit_call_raw(&symbol, &call_args, ret_qty);
-        self.finish_call_result(result, &info.ret, out_slot)
+        let value = self.finish_call_result(result, &info.ret, out_slot)?;
+        if let (Some(backing), Some(key)) = (backing, Self::value_slot(&value)) {
+            let key = key.to_string();
+            self.link_dep(&key, &backing);
+        }
+        Ok(value)
     }
 
     fn lower_indirect_call(
@@ -160,7 +165,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         } else {
             None
         };
-        self.result_args(&mut call_args, &info.ret, None)?;
+        let backing = self.result_args(&mut call_args, &info.ret, None)?;
         let target = self.target_id();
         call_args.push(format!("l {target}"));
         for (index, arg) in args.iter().enumerate() {
@@ -176,7 +181,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         let ret_qty = self.call_ret_qty(&info.ret);
         let result = self.emit_call_raw(&code, &call_args, ret_qty);
-        self.finish_call_result(result, &info.ret, out_slot)
+        let value = self.finish_call_result(result, &info.ret, out_slot)?;
+        if let (Some(backing), Some(key)) = (backing, Self::value_slot(&value)) {
+            let key = key.to_string();
+            self.link_dep(&key, &backing);
+        }
+        Ok(value)
     }
 
     fn call_arg(&mut self, ty: &Ty, val: &Val) -> String {

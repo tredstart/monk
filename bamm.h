@@ -36,6 +36,10 @@ extern char **bamm_argv;
 
 void bamm_init(int argc, char **argv);
 
+// MONK_POISON=1 fills dead stack slots and destroyed arena storage with 0xA5.
+// Generated code calls this when a local scope ends; it is a no-op otherwise.
+void bamm_poison(void *ptr, size_t size);
+
 // Process arguments captured by bamm_init. Exposed through accessors because
 // Monk FFI binds functions, not foreign global variables.
 int bamm_get_argc(void);

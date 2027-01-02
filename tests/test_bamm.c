@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1554,14 +1555,46 @@ static void test_builtin_write_stdout(void) {
     check_clean("builtin_write_stdout");
 }
 
+static void test_poison_disabled(void) {
+    uint8_t bytes[8];
+    for (size_t i = 0; i < sizeof bytes; ++i) bytes[i] = (uint8_t)(i + 1);
+    bamm_poison(bytes, sizeof bytes);
+    for (size_t i = 0; i < sizeof bytes; ++i)
+        CHECK(bytes[i] == (uint8_t)(i + 1));
+}
+
+static void test_poison_enabled(void) {
+    uint8_t bytes[16];
+    memset(bytes, 0x11, sizeof bytes);
+    bamm_poison(bytes, sizeof bytes);
+    for (size_t i = 0; i < sizeof bytes; ++i) CHECK(bytes[i] == 0xA5);
+
+    bamm_arena_id a = bamm_arena_open("poison");
+    bamm_handle kept = bamm_alloc(8, 8);
+    uint8_t *kept_bytes = bamm_handle_at(kept, 0, 8);
+    memset(kept_bytes, 0x11, 8);
+    bamm_subarena_open("poison-sub");
+    bamm_handle dead = bamm_alloc(64, 8);
+    uint8_t *dead_bytes = bamm_handle_at(dead, 0, 64);
+    memset(dead_bytes, 0x22, 64);
+    bamm_subarena_close(a);
+    CHECK(dead_bytes[0] == 0xA5 && dead_bytes[63] == 0xA5);
+    CHECK(kept_bytes[0] == 0x11 && kept_bytes[7] == 0x11);
+    bamm_arena_close(a);
+    check_clean("poison_enabled");
+}
+
 int main(int argc, char **argv) {
+    unsetenv("MONK_POISON");
     bamm_init(argc, argv);
+    test_poison_disabled();
     bamm_arena_id probe = bamm_arena_open("before-restart");
     bamm_handle first = bamm_alloc(1, 1);
     test_entry before, after;
     memcpy(&before, first.entry, sizeof before);
     bamm_arena_close(probe);
     CHECK(bamm_shutdown() == 1);
+    setenv("MONK_POISON", "1", 1);
     bamm_init(argc, argv);
     probe = bamm_arena_open("after-restart");
     bamm_handle second = bamm_alloc(1, 1);
@@ -1575,6 +1608,7 @@ int main(int argc, char **argv) {
     CHECK(bamm_get_argv(0) == argv[0]);
     CHECK(bamm_get_argv(-1) == NULL);
     CHECK(bamm_get_argv(argc) == NULL);
+    test_poison_enabled();
     bamm_stats baseline;
     bamm_stats_get(&baseline);
     CHECK(baseline.live_arenas == 1);
