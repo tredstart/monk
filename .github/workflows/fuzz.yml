@@ -1,0 +1,33 @@
+name: fuzz
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build qbe
+        run: |
+          curl -fsSL https://c9x.me/compile/release/qbe-1.2.tar.xz | tar xJ
+          make -C qbe-1.2 && sudo make -C qbe-1.2 install
+      - run: cargo test --release --test fuzz --no-run
+      - name: Fuzz
+        env:
+          FUZZ_RUN: 1
+          FUZZ_SEED: ${{ github.run_number }}${{ matrix.seed }}
+          FUZZ_ITERS: 50000
+          FUZZ_SHARDS: 4
+        run: |
+          seq 0 3 | xargs -P 4 -I{} sh -c 'FUZZ_SHARD={} cargo test --release --test fuzz -- --ignored --nocapture > fuzz-{}.log 2>&1'
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-logs-${{ matrix.seed }}
+          path: fuzz-*.log

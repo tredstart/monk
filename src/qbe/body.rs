@@ -19,6 +19,10 @@ pub(crate) struct FnBuilder<'m, 'a> {
     pub(crate) ret_ty: Ty,
     pub(crate) slice_out_slot: Option<String>,
     pub(crate) subregion_escapes: Vec<String>,
+    slot_scopes: Vec<Vec<(String, Size)>>,
+    deferred_slots: Vec<(String, Size)>,
+    value_deps: HashMap<String, Vec<String>>,
+    block_depth: usize,
 }
 
 impl<'m, 'a> FnBuilder<'m, 'a> {
@@ -39,6 +43,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             ret_ty,
             slice_out_slot: None,
             subregion_escapes: Vec::new(),
+            slot_scopes: vec![Vec::new()],
+            deferred_slots: Vec::new(),
+            value_deps: HashMap::new(),
+            block_depth: 0,
         }
     }
 
@@ -116,7 +124,22 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     }
 
     pub(crate) fn alloc_slot(&mut self, size: u64) -> String {
-        self.b.alloc_slot(size)
+        let slot = self.b.alloc_slot(size);
+        let computed = Size::Fixed(align_up(size.max(1), 8));
+        self.record_slot(&slot, computed);
+        slot
+    }
+
+    pub(crate) fn reserve_slot(&mut self, size: Size) -> String {
+        let slot = self.b.reserve_slot(size);
+        self.record_slot(&slot, size);
+        slot
+    }
+
+    pub(crate) fn record_slot(&mut self, slot: &str, size: Size) {
+        if let Some(scope) = self.slot_scopes.last_mut() {
+            scope.push((slot.to_string(), size));
+        }
     }
 
     pub(crate) fn handle_arg(&mut self, addr: &str) -> String {
@@ -190,6 +213,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     }
 
     pub(crate) fn copy_handle_bytes(&mut self, dst: &str, dst_off: u64, src: &str, src_off: u64) {
+        if let Some(deps) = self.value_deps.get(src).cloned() {
+            for dep in deps {
+                self.link_dep(dst, &dep);
+            }
+        }
         for i in 0..2u64 {
             let off = i * 8;
             let v = self.load_raw_l(src, src_off + off);
@@ -199,6 +227,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     }
 
     pub(crate) fn copy_slice_bytes(&mut self, dst: &str, dst_off: u64, src: &str, src_off: u64) {
+        if let Some(deps) = self.value_deps.get(src).cloned() {
+            for dep in deps {
+                self.link_dep(dst, &dep);
+            }
+        }
         for i in 0..4u64 {
             let off = i * 8;
             let v = self.load_raw_l(src, src_off + off);
@@ -471,10 +504,77 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
 
     pub(crate) fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
+        self.slot_scopes.push(Vec::new());
+    }
+
+    fn keep_set(&self, key: Option<&str>) -> HashSet<String> {
+        let mut keep = HashSet::new();
+        let Some(key) = key else { return keep };
+        let mut stack = vec![key.to_string()];
+        while let Some(name) = stack.pop() {
+            if !keep.insert(name.clone()) {
+                continue;
+            }
+            if let Some(deps) = self.value_deps.get(&name) {
+                stack.extend(deps.iter().cloned());
+            }
+        }
+        keep
+    }
+
+    fn link_dep(&mut self, key: &str, dep: &str) {
+        if key.starts_with('%') && dep.starts_with("%s") {
+            self.value_deps
+                .entry(key.to_string())
+                .or_default()
+                .push(dep.to_string());
+        }
+    }
+
+    fn poison_slots(&mut self, slots: &[(String, Size)], keep: Option<&str>) {
+        if !self.b.open {
+            return;
+        }
+        let keep = self.keep_set(keep);
+        for (slot, size) in slots {
+            if keep.contains(slot) {
+                continue;
+            }
+            self.b.lines.push(Line::Poison(slot.clone(), *size));
+        }
+    }
+
+    fn value_slot(val: &Val) -> Option<&str> {
+        match val {
+            Val::Handle(slot) | Val::Slice(slot) => Some(slot.as_str()),
+            _ => None,
+        }
     }
 
     pub(crate) fn pop_scope(&mut self) {
         self.scopes.pop();
+        if let Some(slots) = self.slot_scopes.pop() {
+            self.poison_slots(&slots, None);
+        }
+    }
+
+    pub(crate) fn pop_scope_keep(&mut self, result: &Val) {
+        self.scopes.pop();
+        if let Some(slots) = self.slot_scopes.pop() {
+            self.poison_slots(&slots, Self::value_slot(result));
+        }
+    }
+
+    pub(crate) fn pop_root_scope(&mut self, result: &Val) {
+        self.scopes.pop();
+        let keep = self.keep_set(Self::value_slot(result));
+        if let Some(slots) = self.slot_scopes.pop() {
+            for (slot, size) in slots {
+                if !keep.contains(&slot) {
+                    self.deferred_slots.push((slot, size));
+                }
+            }
+        }
     }
 
     pub(crate) fn bind_local(&mut self, name: &str, local: Local) {
@@ -587,9 +687,22 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     }
 
     pub(crate) fn lower_block(&mut self, block: &Block, result_ty: &Ty) -> Result<Val, String> {
+        let root = self.block_depth == 0;
+        self.block_depth += 1;
         self.push_scope();
         let result = self.lower_block_in_place(block, result_ty);
-        self.pop_scope();
+        self.block_depth -= 1;
+        if root {
+            match &result {
+                Ok(val) => self.pop_root_scope(val),
+                Err(_) => self.pop_scope(),
+            }
+        } else {
+            match &result {
+                Ok(val) => self.pop_scope_keep(val),
+                Err(_) => self.pop_scope(),
+            }
+        }
         result
     }
 
@@ -1143,7 +1256,7 @@ impl<'a> Lowerer<'a> {
         if is_slice_like(ret) {
             args.push(format!("l {}", fb.alloc_slot(32)));
         }
-        fb.result_args(&mut args, ret, Some(main_symbol))?;
+        let _ = fb.result_args(&mut args, ret, Some(main_symbol))?;
         args.push(format!("l {main_arena}"));
         fb.emit_call_raw(main_symbol, &args, fb.return_header_qty(ret));
         if let Some(scope) = &fb.storage.scope {
@@ -1244,6 +1357,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.emit_return(result, &ret_ty, &mut dummy)
     }
 
+    fn poison_return_slots(&mut self, keep: Option<&str>) {
+        let mut slots = self.deferred_slots.clone();
+        for scope in &self.slot_scopes {
+            slots.extend(scope.iter().cloned());
+        }
+        self.poison_slots(&slots, keep);
+    }
+
     fn emit_return(
         &mut self,
         result: &Val,
@@ -1257,6 +1378,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.b.emit(format!("call $bamm_scope_end(l {scope})"));
         }
         if matches!(ret_ty, Ty::Void) {
+            self.poison_return_slots(None);
             self.b.ret(None);
             return Ok(());
         }
@@ -1270,6 +1392,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 Val::Slice(p) => self.copy_slice_bytes(&out_ptr, 0, p, 0),
                 _ => return Err("expected slice return value".to_string()),
             }
+            self.poison_return_slots(None);
             self.b.ret(None);
             return Ok(());
         }
@@ -1280,6 +1403,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             } else {
                 return Err(format!("return value type mismatch for {ret_ty}"));
             };
+            self.poison_return_slots(None);
             self.b.ret(Some(val.str()));
             return Ok(());
         }
@@ -1288,9 +1412,21 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 Val::Handle(s) => s.clone(),
                 _ => return Err(format!("expected handle return value for {ret_ty}")),
             };
+            let keep = if addr.starts_with("%s") {
+                Some(addr.as_str())
+            } else {
+                None
+            };
+            self.poison_return_slots(keep);
             self.b.ret(Some(&addr));
             return Ok(());
         }
+        let keep = if result.str().starts_with("%s") {
+            Some(result.str())
+        } else {
+            None
+        };
+        self.poison_return_slots(keep);
         self.b.ret(Some(result.str()));
         Ok(())
     }

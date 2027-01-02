@@ -120,7 +120,9 @@ impl FnBuilder<'_, '_> {
         if let Some(scope) = &self.storage.scope {
             return scope.clone();
         }
-        let slot = self.alloc_slot(8);
+        // The cleanup-list head is internal scope bookkeeping, not a value
+        // slot; it must stay readable until bamm_scope_end has consumed it.
+        let slot = self.b.alloc_slot(8);
         self.b
             .allocs
             .push(Line::Text(format!("  storel 0, {slot}")));
@@ -162,7 +164,7 @@ impl FnBuilder<'_, '_> {
             )
         } else {
             (
-                self.b.reserve_slot(bytes),
+                self.reserve_slot(bytes),
                 self.scope_slot(),
                 dest.unwrap_or_else(|| "0".into()),
             )
@@ -209,7 +211,8 @@ impl FnBuilder<'_, '_> {
             .checked_mul(count)
             .filter(|&n| n <= i32::MAX as u64)
             .ok_or("array backing size overflow")?;
-        let (mut slot, scope, dest) = self.storage_slot(Size::Fixed(bytes.max(8)));
+        let (base_slot, scope, dest) = self.storage_slot(Size::Fixed(bytes.max(8)));
+        let mut slot = base_slot.clone();
         if let Some((_, index)) = &self.storage.elements {
             let offset = self.b.temp();
             self.b.emit(format!("{offset} =l mul {index}, {stride}"));
@@ -217,7 +220,7 @@ impl FnBuilder<'_, '_> {
             self.b.emit(format!("{element} =l add {slot}, {offset}"));
             slot = element;
         }
-        Ok(self.call_handle(
+        let handle = self.call_handle(
             "$bamm_local_init",
             &[
                 format!("l {slot}"),
@@ -227,7 +230,11 @@ impl FnBuilder<'_, '_> {
                 format!("l {scope}"),
                 format!("w {}", owning as u8),
             ],
-        ))
+        );
+        if dest == "0" && base_slot.starts_with("%s") {
+            self.link_dep(&handle, &base_slot);
+        }
+        Ok(handle)
     }
 
     pub(super) fn result_args(
@@ -235,19 +242,20 @@ impl FnBuilder<'_, '_> {
         args: &mut Vec<String>,
         ty: &Ty,
         symbol: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         if !self.md.needs_backing(ty) {
-            return Ok(());
+            return Ok(None);
         }
         let key = symbol.map(str::to_owned).unwrap_or_else(|| type_key(ty));
         let size = self.md.frames.call(key);
         let (slot, scope, dest) = self.storage_slot(size);
+        let link = (dest == "0" && slot.starts_with("%s")).then(|| slot.clone());
         args.extend([
             format!("l {slot}"),
             format!("l {scope}"),
             format!("l {dest}"),
         ]);
-        Ok(())
+        Ok(link)
     }
 
     pub(super) fn lower_in_arena(

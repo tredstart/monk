@@ -214,6 +214,31 @@ Unrelated pre-existing working-tree edits in `bamm.c`, `proposals.md`, and
   passed `make -B CC=clang test`. The C suites and all 29 handle integration
   tests passed under Clang ASan and UBSan with 0xA5 free fill.
 
+## Task 7 (done)
+
+- `MONK_POISON=1` fills dead stack slots and destroyed arena storage with
+  `0xA5`. `bamm_poison` is a no-op unless enabled; arena destruction, subarena
+  close and escape-tail trimming poison reclaimed bytes. QBE emits
+  `bamm_poison` calls at lexical scope exits, keeping live results and the
+  stack backing they depend on (including call results and copied slice
+  headers) unpoisoned. The root scope is poisoned just before return.
+- Added `tests/fuzz_run.rs` and `tests/fuzz_run/{value,interp,gen}.rs`. The
+  driver parses, checks, skips rejected programs, predicts stdout with an
+  interpreter that never frees, lowers, builds, and runs each accepted program
+  with `MONK_POISON=1`. Failures to lower, crashes and stdout mismatches are
+  reported as counterexamples. It reports accepted counts for every source,
+  destination, context, type, move and callee argument choice and fails if any
+  count is zero. `tests/fuzz.rs` is unchanged.
+- Added poison tests in `tests/test_bamm.c` and `tests/qbe_stack.rs`, including
+  a regression for stack-backed call results surviving branch-scope poison.
+- Verified `FUZZ_ITERS=120` with seeds 1 and 2 (0 failures, all choices
+  accepted). On a temporary pre-Task 2 checker build (`7fb8e9a` checker with
+  current lowering/runtime/poison), the three special cases were accepted and
+  reported as runtime failures with tags `task2-fresh-call-loop-append`,
+  `task2-bound-call-result-param-field` and
+  `task2-direct-call-result-stack-param-field`.
+- Full `cargo test`, `make -B test test-sanitize` and `git diff --check` pass.
+
 ## Remaining tasks
 
-- Task 7: whole-language fuzzer (`tests/fuzz_run.rs`, `MONK_POISON=1`).
+- None.

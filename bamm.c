@@ -134,6 +134,7 @@ typedef struct bamm_context {
 
 typedef struct bamm_state {
     int initialized;
+    int poison;
     size_t page_size;
 
     bamm_entry_chunk *entry_chunks;
@@ -1225,6 +1226,7 @@ static void arena_destroy(bamm_arena *a) {
                 "committed accounting underflow");
     g.live_arena_bytes -= a->reserve;
     g.live_committed_bytes -= a->committed;
+    if (g.poison && a->used != 0) memset(a->base, 0xA5, a->used);
     if (munmap(a->base, a->reserve) != 0)
         bamm_panic("munmap arena failed");
     a->base = NULL;
@@ -1308,6 +1310,8 @@ void bamm_init(int argc, char **argv) {
     memset(&g, 0, sizeof g);
     bamm_argc = argc;
     bamm_argv = argv;
+    const char *poison = getenv("MONK_POISON");
+    g.poison = poison && poison[0] != '\0' && strcmp(poison, "0") != 0;
     long ps = sysconf(_SC_PAGESIZE);
     if (ps <= 0) bamm_panic("sysconf page size failed");
     g.page_size = (size_t)ps;
@@ -1416,6 +1420,11 @@ int bamm_shutdown(void) {
     return clean;
 }
 
+void bamm_poison(void *ptr, size_t size) {
+    if (!g.poison || !ptr || size == 0) return;
+    memset(ptr, 0xA5, size);
+}
+
 // --- public arenas, subarenas, using ---------------------------------------
 
 bamm_arena_id bamm_main_arena(void) {
@@ -1472,9 +1481,13 @@ void bamm_subarena_close(bamm_arena_id id) {
     bamm_arena *a = top->arena;
     bamm_scope *scope = top->scope;
     bamm_scope *parent = scope->parent;
+    size_t old_used = a->used;
+    size_t ckpt_used = top->ckpt_used;
     scope_close_token(scope);
     arena_entries_discard(a, top->ckpt_entries);
-    arena_rewind(a, top->ckpt_used);
+    arena_rewind(a, ckpt_used);
+    if (g.poison && old_used > ckpt_used)
+        memset(a->base + ckpt_used, 0xA5, old_used - ckpt_used);
     a->scope = parent;
     context_pop();
     scope_release(scope);
@@ -2054,6 +2067,7 @@ static bamm_handle escape_value(bamm_handle value, bamm_trace_fn trace) {
         return value;
     }
     if (trace) trace_reachable(top, value, trace);
+    size_t old_used = a->used;
     arena_rewind(a, top->ckpt_used);
     size_t keep = root->index + 1;
     if (!trace) {
@@ -2073,6 +2087,8 @@ static bamm_handle escape_value(bamm_handle value, bamm_trace_fn trace) {
     // Closing the token invalidates all unmarked entries, including holes.
     scope_close_token(scope);
     arena_entries_discard(a, keep);
+    if (g.poison && old_used > a->used)
+        memset(a->base + a->used, 0xA5, old_used - a->used);
     a->scope = scope->parent;
     context_pop();
     scope_release(scope);

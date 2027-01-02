@@ -365,6 +365,7 @@ enum Line {
     Slot(String, Size),
     Offset(String, Size),
     Region(String, String, Size),
+    Poison(String, Size),
 }
 
 impl Line {
@@ -379,6 +380,10 @@ impl Line {
             Self::Region(dest, handle, size) => match size.get(sizes) {
                 0 => format!("  {dest} =l copy 0"),
                 _ => format!("  {dest} =l call $bamm_handle_region({handle})"),
+            },
+            Self::Poison(slot, size) => match size.get(sizes) {
+                0 => String::new(),
+                n => format!("  call $bamm_poison(l {slot}, l {n})"),
             },
         }
     }

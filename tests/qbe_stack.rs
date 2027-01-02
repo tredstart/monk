@@ -25,6 +25,30 @@ fn qbe(src: &str) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+fn run_poisoned(src: &str) -> std::process::Output {
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("monk-poison-{}-{id}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("poison.mk"), src).unwrap();
+    let compile = Command::new(env!("CARGO_BIN_EXE_monk"))
+        .arg("poison.mk")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let run = Command::new(dir.join("build/poison"))
+        .current_dir(&dir)
+        .env("MONK_POISON", "1")
+        .output()
+        .unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    run
+}
+
 #[test]
 fn stack_only_programs_do_not_call_bamm_alloc() {
     let qbe = qbe(
@@ -254,6 +278,86 @@ fn tour_skips_unreachable_functions_and_overwritten_defaults() {
     let add = add.split_once("\n}").unwrap().0;
     assert_eq!(add.matches("call $bamm_alloc_in(").count(), 2);
     assert!(!add.contains("call $bamm_handle_region("));
+}
+
+#[test]
+fn dead_stack_slots_are_poisoned_and_live_results_survive() {
+    let src = r#"
+type point =
+  x i32
+  y i32
+end
+
+--@ i32 point
+mk i =
+  p := (point i (+ i 1))
+  p
+end
+
+--@ i32 i32
+add-one x =
+  y := (+ x 1)
+  y
+end
+
+main =
+  q := (mk 2)
+  (println "{} {}" (add-one 3) q.y)
+  0
+end
+"#;
+    let text = qbe(src);
+    assert!(text.contains("call $bamm_poison("), "expected stack poisoning in QBE:\n{text}");
+    let add = text
+        .split_once("$monk_fn_add_2Done_")
+        .expect("add-one function")
+        .1;
+    let add = add.split_once("\n}").unwrap().0;
+    assert!(add.contains("call $bamm_poison("), "dead local not poisoned:\n{add}");
+
+    let run = run_poisoned(src);
+    assert!(
+        run.status.success(),
+        "poisoned run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "4 3\n");
+}
+
+#[test]
+fn call_result_backing_survives_branch_scope_poison() {
+    let src = r#"
+type (cell t) =
+  value t
+end
+
+--@ i32 []u8
+mk-str i = "abc" end
+
+main =
+  mut holder := (new (cell (option []u8)) .none)
+  src := if true
+    (mk-str 2)
+  else
+    ""
+  end
+  holder.value = (.some (transmute src main))
+  out := match holder.value
+    .some s
+      s
+    .none
+      ""
+  end
+  (println "{}" (as i32 out[1]))
+end
+"#;
+    let run = run_poisoned(src);
+    assert!(
+        run.status.success(),
+        "poisoned run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "98\n");
 }
 
 #[test]
